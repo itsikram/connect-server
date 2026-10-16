@@ -4,6 +4,15 @@ const {addMessageReact,removeMessageReact,getMedia,getChatList,getChatHistory,ge
 const uploadAttachment = require('../middlewares/photosUpload')
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
 
+// Message data changes constantly; never let browsers, PWAs or proxies cache it.
+Router.use((req, res, next) => {
+    res.set({
+        'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+        'Pragma': 'no-cache',
+        'Expires': '0'
+    });
+    next();
+});
 
 Router.post('/addReact',isAuth,addMessageReact);
 Router.get('/media',isAuth,getMedia);
