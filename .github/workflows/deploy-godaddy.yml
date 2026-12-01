@@ -29,7 +29,18 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-      - run: npm ci --no-audit --no-fund
+      # On failure, npm's errors go into an annotation: annotations can be read
+      # through the API without signing in, job logs cannot.
+      - name: Install dependencies
+        run: |
+          set -o pipefail
+          LOG="$RUNNER_TEMP/npm-ci.log"
+          if ! npm ci --no-audit --no-fund 2>&1 | tee "$LOG"; then
+            lines=$(grep -E '^npm (ERR!|error)' "$LOG" | tail -n 30)
+            [ -n "$lines" ] || lines=$(tail -n 30 "$LOG")
+            echo "::error title=npm ci failed::$(printf '%s\n' "$lines" | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')"
+            exit 1
+          fi
       - run: npm run test:ci
 
   deploy:
