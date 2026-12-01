@@ -19,6 +19,10 @@ const { guessMimeType } = require('./mediaStorage')
 const CLOUDINARY_URL_RE = /https?:\/\/(?:res\.cloudinary\.com|[a-z0-9-]+\.res\.cloudinary\.com)\/[^\s"'<>()\\]+/gi
 const CONCURRENCY = Math.max(1, Number(process.env.CLOUDINARY_DRIVE_MIGRATION_CONCURRENCY || 3))
 const TEMP_DIR = path.join(os.tmpdir(), 'connect-cloudinary-to-drive')
+// A download that sends nothing for this long fails (headers, then each chunk)
+const DOWNLOAD_TIMEOUT_MS = Math.max(5000, Number(process.env.CLOUDINARY_DRIVE_DOWNLOAD_TIMEOUT_MS || 60000))
+// Unrecorded copies younger than this may belong to a run still in progress
+const ORPHAN_MIN_AGE_MS = 60 * 60 * 1000
 
 let tableReady = null
 const ensureTable = () => {
@@ -104,7 +108,7 @@ const copyOne = async (url, base) => {
     fs.mkdirSync(TEMP_DIR, { recursive: true })
     const tempPath = path.join(TEMP_DIR, `${crypto.randomUUID()}.bin`)
     try {
-        const response = await axios.get(url, { responseType: 'stream', timeout: 0, validateStatus: () => true })
+        const response = await axios.get(url, { responseType: 'stream', timeout: DOWNLOAD_TIMEOUT_MS, validateStatus: () => true })
         // 401/403: the Cloudinary account no longer serves it (e.g. an old or closed account)
         if ([401, 403, 404, 410].includes(response.status)) {
             response.data.resume()
@@ -116,9 +120,19 @@ const copyOne = async (url, base) => {
         }
         await new Promise((resolve, reject) => {
             const out = fs.createWriteStream(tempPath)
-            response.data.on('error', reject)
-            out.on('error', reject)
-            out.on('finish', resolve)
+            // A download that stops sending data fails this file instead of
+            // hanging the worker, which kept the job "running" until a restart
+            let stall
+            const armStall = () => {
+                clearTimeout(stall)
+                stall = setTimeout(() => response.data.destroy(new Error('Cloudinary download stalled')), DOWNLOAD_TIMEOUT_MS)
+            }
+            const fail = (error) => { clearTimeout(stall); out.destroy(); reject(error) }
+            response.data.on('data', armStall)
+            response.data.on('error', fail)
+            out.on('error', fail)
+            out.on('finish', () => { clearTimeout(stall); resolve() })
+            armStall()
             response.data.pipe(out)
         })
         const size = (await fs.promises.stat(tempPath)).size
@@ -134,15 +148,24 @@ const copyOne = async (url, base) => {
 }
 
 // Files named migrated-* that no recorded copy points to
+// - Keyed on the Drive file id alone: one Google account set up under two names
+//   lists the same file twice, and the second name is not the recorded one.
+// - Recent files are left alone: another run (a double click, or another
+//   server process) may have uploaded them and not recorded them yet.
 const removeOrphans = async (mapping, state) => {
     const recorded = new Set()
     for (const row of mapping.values()) {
         const parsed = row.status === 'done' && parseDriveMediaUrl(row.driveUrl)
-        if (parsed) recorded.add(`${parsed.account}:${parsed.fileId}`)
+        if (parsed) recorded.add(parsed.fileId)
     }
+    const cutoff = Date.now() - ORPHAN_MIN_AGE_MS
+    const seen = new Set()
     let removed = 0
     for (const file of await listAppFiles('migrated-')) {
-        if (!file.name.startsWith('migrated-') || recorded.has(`${file.account}:${file.fileId}`)) continue
+        if (!file.name.startsWith('migrated-') || recorded.has(file.fileId) || seen.has(file.fileId)) continue
+        seen.add(file.fileId)
+        const created = Date.parse(file.createdTime || '')
+        if (!Number.isFinite(created) || created > cutoff) continue
         try {
             await deleteFromDrive(file.account, file.fileId)
             removed += 1
@@ -164,14 +187,24 @@ const startMigration = async ({ dryRun = false, baseUrl = null } = {}) => {
         error.status = 409
         throw error
     }
-    if (!dryRun && !(await isDriveStorageEnabled())) {
-        const error = new Error('Turn on Google Drive storage (with at least one account) before moving files')
-        error.status = 400
+    // Claim the slot before the first await, so a second click cannot start a
+    // parallel run while the checks below are still waiting
+    const previous = job
+    job = { phase: 'starting', dryRun, startedAt: new Date().toISOString(), finishedAt: null, errors: [] }
+    let base
+    try {
+        if (!dryRun && !(await isDriveStorageEnabled())) {
+            const error = new Error('Turn on Google Drive storage (with at least one account) before moving files')
+            error.status = 400
+            throw error
+        }
+        await ensureTable()
+        // Resolve the link address up front: no file is uploaded if links cannot be built
+        base = dryRun ? null : await resolveMediaBase(baseUrl)
+    } catch (error) {
+        job = previous
         throw error
     }
-    await ensureTable()
-    // Resolve the link address up front: no file is uploaded if links cannot be built
-    const base = dryRun ? null : await resolveMediaBase(baseUrl)
 
     job = {
         id: crypto.randomUUID(),
@@ -226,7 +259,7 @@ const run = async (state, base) => {
     // 2. Remove Drive copies an earlier run uploaded but never recorded (they were
     //    never linked anywhere), so retries do not leave duplicates behind
     state.phase = 'cleaning'
-    state.orphansRemoved = await removeOrphans(mapping, state)
+    state.orphansRemoved = await removeOrphans(await loadMapping(), state)
 
     // 3. Copy each file to Drive (a few at a time), recording each copy
     state.phase = 'copying'

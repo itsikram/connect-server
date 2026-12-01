@@ -5,6 +5,7 @@ const {
   extractYouTubeVideoId,
 } = require("../services/ytDownloadService");
 const { prisma } = require("../utils/db");
+const { requestOrigin } = require("../utils/requestOrigin");
 
 const getPublicBaseUrl = (req) => {
   const fromEnv =
@@ -17,10 +18,9 @@ const getPublicBaseUrl = (req) => {
     )
       .split(",")[0]
       .trim();
-    const host = String(req.get("x-forwarded-host") || req.get("host") || "")
-      .split(",")[0]
-      .trim();
-    base = `${proto}://${host}`;
+    // The request's own origin, never a client-sent X-Forwarded-Host: this
+    // base ends up in the stored media links of the finished download.
+    base = requestOrigin(req) || `${proto}://${req.get("host") || ""}`;
   }
 
   if (process.env.RENDER === "true" || /\.onrender\.com$/i.test(base)) {

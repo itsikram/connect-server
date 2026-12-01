@@ -60,6 +60,27 @@ test("account-changing admin routes need the admin role, not just any admin logi
   assert.ok(hasAny(findRoute(adminRoutes, "POST", "/signup"), [canCreateAdmin]), "POST /signup");
 });
 
+test("storage, APK, server and AI settings changes need the admin role", () => {
+  const adminRoutes = require("./adminRoutes");
+  for (const [method, path] of [
+    ["POST", "/cloudinary/resources/delete"],
+    ["PUT", "/ai-settings"],
+    ["POST", "/ai-settings/test"],
+    ["PUT", "/server-settings"],
+    ["POST", "/server-settings/check"],
+    ["PUT", "/gdrive"],
+    ["POST", "/gdrive/connect"],
+    ["PATCH", "/gdrive/accounts/:name"],
+    ["DELETE", "/gdrive/accounts/:name"],
+    ["POST", "/gdrive/migrate-cloudinary"],
+    ["POST", "/apk/upload-session"],
+    ["POST", "/apk/complete"],
+    ["POST", "/apk/from-url"],
+  ]) {
+    assert.ok(hasAny(findRoute(adminRoutes, method, path), [isAdminRole]), `${method} ${path}`);
+  }
+});
+
 test("app-wide settings and paid phone calls are admin only", () => {
   const connectRoutes = require("./connectRoutes");
   assert.ok(hasAny(findRoute(connectRoutes, "PUT", "/"), [isAdminRole]), "PUT /api/connect");

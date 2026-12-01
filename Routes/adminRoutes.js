@@ -60,7 +60,7 @@ Router.post('/upload', isAdminAuth, upload.single('image'), uploadImage)
 // Admin summary stats and recent activities
 Router.get('/stats', isAdminAuth, getStats)
 Router.get('/cloudinary/resources', isAdminAuth, listResources)
-Router.post('/cloudinary/resources/delete', isAdminAuth, deleteResources)
+Router.post('/cloudinary/resources/delete', isAdminRole, deleteResources)
 Router.post('/cloudinary/migrate', isAdminAuth, (req, res, next) => {
   if (!['superAdmin', 'admin'].includes(req.admin.role)) {
     return res.status(403).json({ message: 'Only administrators can migrate Cloudinary assets' });
@@ -99,9 +99,9 @@ const {
 const aiAutoPostController = require('../controllers/aiAutoPostController');
 
 Router.get('/ai-settings', isAdminAuth, getAdminAiSettings);
-Router.put('/ai-settings', isAdminAuth, updateAdminAiSettings);
+Router.put('/ai-settings', isAdminRole, updateAdminAiSettings);
 Router.get('/ai-settings/models', isAdminAuth, listAdminCursorModels);
-Router.post('/ai-settings/test', isAdminAuth, testAdminAiProvider);
+Router.post('/ai-settings/test', isAdminRole, testAdminAiProvider);
 
 const {
   getAdminServerSettings,
@@ -109,17 +109,17 @@ const {
   checkAdminServers,
 } = require('../controllers/serverSettingsController');
 Router.get('/server-settings', isAdminAuth, getAdminServerSettings);
-Router.put('/server-settings', isAdminAuth, updateAdminServerSettings);
-Router.post('/server-settings/check', isAdminAuth, checkAdminServers);
+Router.put('/server-settings', isAdminRole, updateAdminServerSettings);
+Router.post('/server-settings/check', isAdminRole, checkAdminServers);
 
 const driveSettings = require('../controllers/driveSettingsController');
 Router.get('/gdrive', isAdminAuth, driveSettings.getDriveSettings);
-Router.put('/gdrive', isAdminAuth, driveSettings.updateDriveSettings);
-Router.post('/gdrive/connect', isAdminAuth, driveSettings.startConnect);
+Router.put('/gdrive', isAdminRole, driveSettings.updateDriveSettings);
+Router.post('/gdrive/connect', isAdminRole, driveSettings.startConnect);
 // Google redirects the browser here, so no admin token; the signed state authenticates it
 Router.get('/gdrive/callback', driveSettings.connectCallback);
-Router.patch('/gdrive/accounts/:name', isAdminAuth, driveSettings.setAccountEnabled);
-Router.delete('/gdrive/accounts/:name', isAdminAuth, driveSettings.removeAccount);
+Router.patch('/gdrive/accounts/:name', isAdminRole, driveSettings.setAccountEnabled);
+Router.delete('/gdrive/accounts/:name', isAdminRole, driveSettings.removeAccount);
 
 // Copy every Cloudinary file the database links to into Google Drive and relink it
 const cloudinaryToDrive = require('../utils/cloudinaryToDrive');
@@ -127,7 +127,7 @@ Router.get('/gdrive/migrate-cloudinary', isAdminAuth, (req, res) => {
     res.set('Cache-Control', 'no-store');
     res.json({ job: cloudinaryToDrive.getMigrationStatus() });
 });
-Router.post('/gdrive/migrate-cloudinary', isAdminAuth, async (req, res) => {
+Router.post('/gdrive/migrate-cloudinary', isAdminRole, async (req, res) => {
     try {
         const job = await cloudinaryToDrive.startMigration({ dryRun: req.body?.dryRun === true, baseUrl: req });
         res.status(202).json({ job });
@@ -139,9 +139,9 @@ Router.post('/gdrive/migrate-cloudinary', isAdminAuth, async (req, res) => {
 // Latest APK, stored in Google Drive: the browser uploads straight to Drive,
 // or the server copies it from a link
 const apk = require('../controllers/apkController');
-Router.post('/apk/upload-session', isAdminAuth, apk.startApkUpload);
-Router.post('/apk/complete', isAdminAuth, apk.finishApkUpload);
-Router.post('/apk/from-url', isAdminAuth, apk.copyApkFromUrl);
+Router.post('/apk/upload-session', isAdminRole, apk.startApkUpload);
+Router.post('/apk/complete', isAdminRole, apk.finishApkUpload);
+Router.post('/apk/from-url', isAdminRole, apk.copyApkFromUrl);
 Router.get('/apk/status', isAdminAuth, apk.getApkJob);
 
 Router.get('/ai-auto-post/config', isAdminRole, aiAutoPostController.getConfig);

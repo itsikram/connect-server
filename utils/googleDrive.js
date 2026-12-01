@@ -3,6 +3,7 @@ const { Readable } = require('stream')
 const { drive: createDrive, auth: driveAuth } = require('@googleapis/drive')
 
 const { getEffectiveDriveConfig } = require('./driveSettingsStore')
+const { requestOrigin } = require('./requestOrigin')
 
 // User uploads can be stored across several Google Drive accounts. Each
 // account is a personal Google account that granted this app the
@@ -247,18 +248,14 @@ const parseDriveMediaUrl = (value) => {
 // (YouTube downloads, AI posts, the Cloudinary move) that have no request.
 let lastRequestBase = ''
 
-const baseFromRequest = (req) => {
-    const host = String(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim()
-    if (!host) return ''
-    const local = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host)
-    const proto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim()
-    return `${local ? proto : 'https'}://${host}`
-}
+// Never the client-sent X-Forwarded-Host: a forged one used to be saved here
+// and then written into every later background job's media links.
+const baseFromRequest = (req) => requestOrigin(req)
 
 /**
  * Base URL for /api/media links. `source` is a request, a base URL string, or
- * null. Order: admin setting / MEDIA_PUBLIC_BASE_URL, then the given request
- * or URL, then PUBLIC_SERVER_URL, then the last address this server was reached at.
+ * null. Order: admin setting / MEDIA_PUBLIC_BASE_URL, then PUBLIC_SERVER_URL,
+ * then the given request or URL, then the last address this server was reached at.
  */
 const resolveMediaBase = async (source = null) => {
     const { publicBaseUrl } = await getEffectiveDriveConfig()
@@ -269,7 +266,7 @@ const resolveMediaBase = async (source = null) => {
     } else if (typeof source === 'string') {
         given = source
     }
-    const base = String(publicBaseUrl || given || process.env.PUBLIC_SERVER_URL || lastRequestBase || '').replace(/\/+$/, '')
+    const base = String(publicBaseUrl || process.env.PUBLIC_SERVER_URL || given || lastRequestBase || '').replace(/\/+$/, '')
     if (!base) throw new Error('Set the Drive public base URL (admin) or MEDIA_PUBLIC_BASE_URL to build media links')
     return base
 }
@@ -291,12 +288,12 @@ const listAppFiles = async (text) => {
         do {
             const { data } = await account.drive.files.list({
                 q: `name contains '${escaped}' and trashed = false`,
-                fields: 'nextPageToken, files(id,name)',
+                fields: 'nextPageToken, files(id,name,createdTime)',
                 spaces: 'drive',
                 pageSize: 1000,
                 pageToken,
             })
-            for (const file of data.files || []) files.push({ account: account.name, fileId: file.id, name: file.name })
+            for (const file of data.files || []) files.push({ account: account.name, fileId: file.id, name: file.name, createdTime: file.createdTime })
             pageToken = data.nextPageToken
         } while (pageToken)
     }
