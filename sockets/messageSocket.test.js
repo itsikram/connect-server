@@ -14,7 +14,14 @@ const B = 'b'.repeat(24);
 const QUERY_DELAY_MS = 25;
 
 // ── in-memory database ──────────────────────────────────────────────────
-const db = { blocks: [], messages: [], failBlocks: false, failProfile: false };
+const db = {
+    blocks: [],
+    messages: [],
+    failBlocks: false,
+    failProfile: false,
+    connects: [],
+    emotionWrites: [],
+};
 const calls = [];
 let inFlight = 0;
 let maxInFlight = 0;
@@ -106,6 +113,16 @@ const prisma = {
             return profile;
         }),
         updateMany: query('profile.updateMany', () => ({ count: 1 })),
+        update: query('profile.update', ({ where, data }) => {
+            db.emotionWrites.push({ id: where.id, data });
+            return { id: where.id, ...data };
+        }),
+    },
+    profileConnect: {
+        findMany: query('profileConnect.findMany', ({ where }) =>
+            db.connects
+                .filter((row) => row.profile === where.profile)
+                .map((row) => ({ connect: row.connect }))),
     },
 };
 
@@ -379,4 +396,85 @@ test('HTTP send refuses blocked conversations', async () => {
     assert.equal(status, 403);
     assert.equal(payload.reason, 'You blocked this user');
     assert.equal(callsOf('message.create').length, 0);
+});
+
+// ── emotion_change (real-time expressions) ──────────────────────────────
+const C = 'd'.repeat(24);
+const emotion = (socket, payload) =>
+    new Promise((resolve) => socket.emit('emotion_change', payload, resolve));
+const expression = (label, emoji) => ({
+    connectId: B,
+    emotion: `${emoji} ${label}`,
+    emotionText: label,
+    emoji,
+    confidence: 0.8,
+    quality: 0.8,
+    expression: 'none',
+    source: 'device',
+});
+
+test('an expression reaches the friend before anything is saved', async () => {
+    db.connects = [{ profile: A, connect: B }];
+    db.emotionWrites = [];
+    const received = once(bob, 'emotion_change');
+    const ack = await emotion(alice, expression('Smiling', '😄'));
+    const data = await received;
+
+    assert.equal(ack.ok, true);
+    assert.equal(ack.connectedRecipients, 1);
+    assert.equal(data.profileId, A, 'the sender is the socket, not the payload');
+    assert.equal(data.emotion, '😄 Smiling');
+    assert.equal(data.expression, 'none');
+    // The only database work before delivery was the connect list.
+    assert.deepEqual(calls.map((call) => call.name), ['profileConnect.findMany']);
+
+    await sleep(QUERY_DELAY_MS * 3);
+    assert.deepEqual(db.emotionWrites.map((write) => write.data.lastEmotion), ['😄 Smiling']);
+});
+
+test('rapid changes reuse the connect list and save only the latest one', async () => {
+    db.connects = [{ profile: A, connect: B }];
+    db.emotionWrites = [];
+    const seen = [];
+    const onEmotion = (data) => seen.push(data.emotion);
+    bob.on('emotion_change', onEmotion);
+    try {
+        const labels = [
+            ['Speaking', '🗣️'],
+            ['Laughing', '😂'],
+            ['Surprised', '😲'],
+            ['Neutral', '😐'],
+        ];
+        for (const [label, emoji] of labels) {
+            const ack = await emotion(alice, expression(label, emoji));
+            assert.equal(ack.ok, true);
+        }
+        // Each one went straight through: no lookup, and at most one save
+        // (only if the last one was long enough ago on a slow machine).
+        assert.equal(callsOf('profileConnect.findMany').length, 0, 'connect list came from the cache');
+        assert.ok(callsOf('profile.update').length <= 1, 'saves are coalesced');
+        await sleep(50);
+        assert.deepEqual(seen, ['🗣️ Speaking', '😂 Laughing', '😲 Surprised', '😐 Neutral']);
+
+        // After the interval the latest expression is what is saved.
+        await sleep(3200);
+        const saved = db.emotionWrites.map((write) => write.data.lastEmotion);
+        assert.ok(saved.length >= 1 && saved.length <= 2, `saved ${saved.length} times`);
+        assert.equal(saved[saved.length - 1], '😐 Neutral');
+    } finally {
+        bob.off('emotion_change', onEmotion);
+    }
+});
+
+test('an expression is never sent to someone who is not a connect', async () => {
+    db.connects = [{ profile: A, connect: B }];
+    const carol = await connect(C);
+    let leaked = false;
+    carol.on('emotion_change', () => {
+        leaked = true;
+    });
+    const ack = await emotion(alice, { ...expression('Sad', '😢'), connectId: C });
+    await sleep(100);
+    assert.equal(ack.ok, false);
+    assert.equal(leaked, false);
 });

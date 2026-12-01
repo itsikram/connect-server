@@ -25,6 +25,7 @@ const {
 } = require("../utils/secureMessages");
 const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
 const { findConversationPage, latestMessageIdsByPeer } = require("../utils/conversationPage");
+const { createConnectCache, createThrottledWriter } = require("../utils/emotionRelay");
 
 // Message rows with `parent` populated (Mongoose .populate("parent")).
 const findMessageWithParent = async (where) =>
@@ -70,6 +71,24 @@ const findReplyParent = async (parent, a, b) =>
         select: { id: true },
       })
     : null;
+
+// emotion_change: connect lists cached across sockets, "last emotion"
+// writes coalesced per profile (see utils/emotionRelay.js).
+const emotionConnectCache = createConnectCache({
+  load: async (senderId) => {
+    if (!isValidObjectId(senderId)) return [];
+    const rows = await prisma.profileConnect.findMany({
+      where: { profile: String(senderId) },
+      select: { connect: true },
+    });
+    return rows.map((row) => row.connect);
+  },
+});
+const emotionProfileWriter = createThrottledWriter({
+  write: (senderId, data) => prisma.profile.update({ where: { id: senderId }, data }),
+  onError: (senderId, error) =>
+    console.error("Failed to persist emotion profile:", senderId, error?.message || error),
+});
 
 module.exports = function messageSocket(io, socket, profileId) {
   const me = String(profileId || "");
@@ -763,14 +782,17 @@ module.exports = function messageSocket(io, socket, profileId) {
         return;
       }
 
-      // Resolve target recipients (always among this profile's connects)
-      const connects = isValidObjectId(profileId)
-        ? await prisma.profileConnect.findMany({
-            where: { profile: String(profileId) },
-            select: { connect: true },
-          })
-        : [];
-      const connectSet = new Set(connects.map((row) => String(row.connect)));
+      // Resolve target recipients (always among this profile's connects).
+      // The list is cached briefly: expressions change several times a
+      // second and must not wait on the database each time.
+      const requested = Array.isArray(connectIds) && connectIds.length > 0
+        ? connectIds.map(String)
+        : connectId && connectId !== "all"
+          ? [String(connectId)]
+          : [];
+      const connectSet = await emotionConnectCache.get(String(profileId), {
+        mustInclude: requested,
+      });
       let targets = [];
       if (Array.isArray(connectIds) && connectIds.length > 0) {
         targets = [...new Set(connectIds.map(String))].filter((id) => connectSet.has(id));
@@ -859,31 +881,6 @@ module.exports = function messageSocket(io, socket, profileId) {
         processingMs: Date.now() - receivedAt,
       });
 
-      const toNumber = (v) => (v == null || Number.isNaN(Number(v)) ? null : Number(v));
-      const updateProfile = isValidObjectId(profileId)
-        ? await prisma.profile
-            .update({
-              where: { id: String(profileId) },
-              data: {
-                lastEmotion: String(emotion),
-                lastEmotionText: String(emotionText || emotion),
-                lastEmotionEmoji: emoji == null ? null : String(emoji),
-                lastEmotionConfidence: toNumber(confidence),
-                lastEmotionQuality: toNumber(quality),
-              },
-            })
-            .catch(() => null)
-        : null;
-      if (!updateProfile) {
-        console.error("Failed to persist emotion profile:", profileId);
-      } else {
-        console.info("[realtime_detection_persisted]", {
-          senderProfileId: String(updateProfile._id),
-          emotion: updateProfile.lastEmotion,
-          confidence: updateProfile.lastEmotionConfidence,
-          processingMs: Date.now() - receivedAt,
-        });
-      }
       if (typeof ack === "function") {
         ack({
           ok: true,
@@ -891,6 +888,19 @@ module.exports = function messageSocket(io, socket, profileId) {
           connectedRecipients: recipients.filter(
             ({ connectedSockets }) => connectedSockets > 0,
           ).length,
+        });
+      }
+
+      // "Last emotion" (shown when a friend opens the chat later) is saved
+      // after delivery and at most every few seconds, with the latest value.
+      if (isValidObjectId(profileId)) {
+        const toNumber = (v) => (v == null || Number.isNaN(Number(v)) ? null : Number(v));
+        emotionProfileWriter.schedule(String(profileId), {
+          lastEmotion: String(emotion),
+          lastEmotionText: String(emotionText || emotion),
+          lastEmotionEmoji: emoji == null ? null : String(emoji),
+          lastEmotionConfidence: toNumber(confidence),
+          lastEmotionQuality: toNumber(quality),
         });
       }
     } catch (error) {
