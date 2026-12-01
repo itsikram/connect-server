@@ -8,9 +8,12 @@
 // rows are stored as { model, vector } and only those are matched.
 
 const FACE_MODEL = "dlib_resnet_v1";
-// Same threshold the Python service used: lower is stricter.
-// face_recognition's own default is 0.6.
-const MATCH_TOLERANCE = 0.5;
+// Largest distance that counts as the same face: lower is stricter
+// (face_recognition's own default is 0.6). Measured on local photos: the same
+// face under dim, bright, tilted, small or blurred conditions stayed within
+// 0.39, while two different people came as close as 0.47, so 0.5 could sign
+// one of them into the other's account.
+const MATCH_TOLERANCE = 0.45;
 const VECTOR_LENGTH = 128;
 
 const toVector = (value) => {

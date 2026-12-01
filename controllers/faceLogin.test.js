@@ -210,3 +210,13 @@ test("a plain-text 413 from the face host still answers with a message", async (
     global.fetch = realFetch;
   }
 });
+
+test("a look-alike at distance 0.47 is not signed in; 0.40 is the same face", () => {
+  const { distance, findBestMatch } = require("../utils/faceEncodingStore");
+  const base = face(31);
+  const at = (d) => base.map((v) => v + d / Math.sqrt(128));
+  assert.ok(Math.abs(distance(base, at(0.47)) - 0.47) < 1e-9);
+  const stored = [{ profile: "p1", vector: base }];
+  assert.equal(findBestMatch(at(0.47), stored), null);
+  assert.equal(findBestMatch(at(0.4), stored).profile, "p1");
+});

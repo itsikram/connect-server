@@ -8,7 +8,9 @@ const faceLoginRateLimit = (req, res, next) => {
     const key = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
     const windowMs = 15 * 60 * 1000;
-    const maxAttempts = 10;
+    // Mobile carriers put many people behind one address, successful logins
+    // count too, and the web retries a missed blink by itself.
+    const maxAttempts = 30;
     for (const [fingerprint, timestamp] of faceLoginFingerprints) {
         if (now - timestamp >= windowMs) faceLoginFingerprints.delete(fingerprint);
     }
