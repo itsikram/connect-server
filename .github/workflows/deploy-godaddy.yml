@@ -32,6 +32,10 @@ jobs:
       # On failure, npm's errors go into an annotation: annotations can be read
       # through the API without signing in, job logs cannot.
       - name: Install dependencies
+        # youtube-dl-exec's postinstall fetches yt-dlp through the GitHub API;
+        # without a token the shared runner IP hits the anonymous rate limit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
           LOG="$RUNNER_TEMP/npm-ci.log"
