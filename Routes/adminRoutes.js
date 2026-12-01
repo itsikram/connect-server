@@ -143,6 +143,10 @@ Router.post('/apk/upload-session', isAdminRole, apk.startApkUpload);
 Router.post('/apk/complete', isAdminRole, apk.finishApkUpload);
 Router.post('/apk/from-url', isAdminRole, apk.copyApkFromUrl);
 Router.get('/apk/status', isAdminAuth, apk.getApkJob);
+// Every uploaded version; the latest is the one Android apps update to
+Router.get('/apk/versions', isAdminAuth, apk.listVersionsAdmin);
+Router.post('/apk/versions/:id/latest', isAdminRole, apk.makeVersionLatest);
+Router.delete('/apk/versions/:id', isAdminRole, apk.deleteVersion);
 
 Router.get('/ai-auto-post/config', isAdminRole, aiAutoPostController.getConfig);
 Router.get('/ai-auto-post/author-profiles', isAdminRole, aiAutoPostController.searchAuthorProfiles);

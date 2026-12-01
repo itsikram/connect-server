@@ -1,9 +1,14 @@
 // Latest Android APK (admin → Settings → General). APKs are stored in the
-// connected Google Drive accounts (admin → Google Drive) and served through
+// admin Drive (admin → Settings → Admin Drive), or in the user-upload Drive
+// accounts (admin → Google Drive) until one is connected, and served through
 // /api/media. They never pass through this server's request body: Cloudflare
 // rejects bodies over 100 MB and cuts responses slower than 100 s. So a file
 // is uploaded by the browser straight to Google, and a link is copied by a
 // background job the admin page polls.
+//
+// Every version is kept (utils/apkVersionStore.js) as connect-app-<version>.apk
+// so users can pick one on the web download page; "latest" is the Connect
+// row's apkUrl / appVersion, which Android apps auto-update to.
 
 const fs = require('fs')
 const os = require('os')
@@ -20,43 +25,68 @@ const {
     deleteFromDrive,
 } = require('../utils/googleDrive')
 const { getEffectiveDriveConfig } = require('../utils/driveSettingsStore')
+const {
+    cleanVersion,
+    isValidVersion,
+    apkFileName,
+    findCurrentConnect,
+    listApkVersions,
+    getApkVersion,
+    saveApkVersion,
+    deleteApkVersion,
+} = require('../utils/apkVersionStore')
 
 const APK_MIME = 'application/vnd.android.package-archive'
 const MAX_APK_BYTES = 500 * 1024 * 1024
 const URL_JOB_TIMEOUT_MS = 30 * 60 * 1000
-
-// Same row connectController reads and updates
-const findCurrent = () => prisma.connect.findFirst({ orderBy: { updatedAt: 'desc' } })
-
-const apkName = (value) => {
-    const base = path.basename(String(value || '')).replace(/[^\w.\- ()]/g, '_').trim()
-    if (/\.apk$/i.test(base)) return base
-    return `${base.replace(/\.[^.]*$/, '') || 'Connect'}.apk`
-}
 
 const httpError = (status, message) => Object.assign(new Error(message), { status })
 
 const assertDriveConnected = async () => {
     const config = await getEffectiveDriveConfig()
     if (!config.clientId || !config.clientSecret || !config.accounts.some((a) => a.enabled)) {
-        throw httpError(400, 'Connect a Google Drive account first (admin → Google Drive)')
+        throw httpError(400, 'Connect a Google Drive account first (admin → Settings → Admin Drive)')
     }
 }
 
-// Makes a stored Drive file the APK URL and removes the previous uploaded APK.
-const setLatestApk = async (req, stored) => {
-    const apkUrl = await buildMediaUrl(req, stored)
-    const current = await findCurrent()
-    const connect = current?.id
-        ? await prisma.connect.update({ where: { id: current.id }, data: { apkUrl } })
-        : await prisma.connect.create({ data: { apkUrl } })
+// Version and "make latest" sent with an upload or a copy-from-link
+const readVersionInput = (body = {}) => {
+    const version = cleanVersion(body.version)
+    if (!isValidVersion(version)) throw httpError(400, 'Enter the APK version, e.g. 2.1.8 (letters, numbers, . - _)')
+    return { version, makeLatest: body.makeLatest !== false }
+}
 
-    const previous = parseDriveMediaUrl(current?.apkUrl)
-    if (previous && previous.fileId !== stored.fileId) {
-        deleteFromDrive(previous.account, previous.fileId).catch((error) =>
-            console.error('[apk] could not delete previous APK', { ...previous, error: error?.message || error }))
-    }
-    return connect
+const deleteDriveCopy = (url, label) => {
+    const file = parseDriveMediaUrl(url)
+    if (!file) return
+    deleteFromDrive(file.account, file.fileId).catch((error) =>
+        console.error(`[apk] could not delete ${label}`, { ...file, error: error?.message || error }))
+}
+
+// Points the Connect row (apps' auto-update target) at a version
+const makeLatestVersion = async (row) => {
+    const current = await findCurrentConnect()
+    const data = { apkUrl: row.url, appVersion: row.version }
+    return current?.id
+        ? prisma.connect.update({ where: { id: current.id }, data })
+        : prisma.connect.create({ data })
+}
+
+const apkState = async (connect) => ({
+    apkUrl: connect?.apkUrl || '',
+    appVersion: connect?.appVersion || '',
+    versions: await listApkVersions(),
+})
+
+// Saves a stored Drive file as a version (replacing that version's old file)
+// and, when asked, makes it the latest. A replaced latest stays the latest.
+const saveUploadedApk = async (req, stored, { version, makeLatest }) => {
+    const url = await buildMediaUrl(req, stored)
+    const { row, replaced } = await saveApkVersion({ version, url, fileName: stored.name, size: stored.size })
+    let connect = await findCurrentConnect()
+    if (makeLatest || (replaced && connect?.apkUrl === replaced.url)) connect = await makeLatestVersion(row)
+    if (replaced && replaced.url !== url) deleteDriveCopy(replaced.url, `replaced APK ${version}`)
+    return { ...(await apkState(connect)), saved: row }
 }
 
 const sendApkError = (res, error, fallback) => {
@@ -72,12 +102,14 @@ exports.startApkUpload = async (req, res) => {
         if (!/\.apk$/i.test(name)) throw httpError(400, 'Only .apk files can be uploaded')
         if (!(size > 0)) throw httpError(400, 'The APK file is empty')
         if (size > MAX_APK_BYTES) throw httpError(400, 'The APK is larger than 500 MB')
+        const { version } = readVersionInput(req.body)
         await assertDriveConnected()
         const session = await createResumableUpload({
-            name: apkName(name),
+            name: apkFileName(version),
             mimeType: APK_MIME,
             size,
             origin: req.get('Origin'),
+            pool: 'admin',
         })
         return res.status(200).json(session)
     } catch (error) {
@@ -91,10 +123,12 @@ exports.finishApkUpload = async (req, res) => {
         const account = String(req.body?.account || '')
         const fileId = String(req.body?.fileId || '')
         if (!/^[a-z0-9_-]{10,}$/i.test(fileId)) throw httpError(400, 'Missing Drive file id')
+        const input = readVersionInput(req.body)
         const meta = await getDriveFileMeta(account, fileId)
         if (!meta) throw httpError(404, 'Uploaded APK not found in Google Drive')
         if (!/\.apk$/i.test(meta.name || '')) throw httpError(400, 'Uploaded file is not an APK')
-        return res.status(200).json(await setLatestApk(req, { account, fileId, name: meta.name }))
+        const stored = { account, fileId, name: meta.name, size: Number(meta.size) || null }
+        return res.status(200).json(await saveUploadedApk(req, stored, input))
     } catch (error) {
         return sendApkError(res, error, 'Could not save the uploaded APK')
     }
@@ -114,16 +148,7 @@ const toDirectDownloadUrl = (value) => {
     return url.toString()
 }
 
-const nameFromResponse = (response) => {
-    const disposition = response.headers.get('content-disposition') || ''
-    const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition) || /filename="?([^";]+)"?/i.exec(disposition)
-    if (match) {
-        try { return decodeURIComponent(match[1]) } catch (_) { return match[1] }
-    }
-    try { return decodeURIComponent(path.basename(new URL(response.url).pathname)) } catch (_) { return '' }
-}
-
-const runApkUrlJob = async (req, sourceUrl) => {
+const runApkUrlJob = async (req, sourceUrl, input) => {
     const tempPath = path.join(os.tmpdir(), `connect-apk-${Date.now()}.part`)
     try {
         const response = await fetch(toDirectDownloadUrl(sourceUrl), {
@@ -136,7 +161,7 @@ const runApkUrlJob = async (req, sourceUrl) => {
         }
         const total = Number(response.headers.get('content-length')) || 0
         if (total > MAX_APK_BYTES) throw new Error('The APK is larger than 500 MB')
-        const name = apkName(nameFromResponse(response))
+        const name = apkFileName(input.version)
 
         let written = 0
         const counter = new Transform({
@@ -156,9 +181,9 @@ const runApkUrlJob = async (req, sourceUrl) => {
         if (buffer.toString('binary') !== 'PK\x03\x04') throw new Error('The link did not return an APK file')
 
         apkJob = { ...apkJob, state: 'uploading', progress: 100, name, size: written }
-        const stored = await uploadToDrive({ filePath: tempPath, size: written, mimeType: APK_MIME, name })
-        const connect = await setLatestApk(req, { ...stored, name })
-        apkJob = { ...apkJob, state: 'done', apkUrl: connect.apkUrl, finishedAt: Date.now() }
+        const stored = await uploadToDrive({ filePath: tempPath, size: written, mimeType: APK_MIME, name, pool: 'admin' })
+        const result = await saveUploadedApk(req, { ...stored, name }, input)
+        apkJob = { ...apkJob, state: 'done', apkUrl: result.apkUrl, appVersion: result.appVersion, finishedAt: Date.now() }
     } catch (error) {
         console.error('[apk] copy from link failed', error?.message || error)
         const message = error?.name === 'TimeoutError' ? 'Download timed out' : error?.message || 'Copy failed'
@@ -175,9 +200,10 @@ exports.copyApkFromUrl = async (req, res) => {
         if (!/^https?:\/\//i.test(url)) throw httpError(400, 'Enter an http(s) link to the APK')
         try { new URL(url) } catch (_) { throw httpError(400, 'That link is not valid') }
         if (isJobRunning()) throw httpError(409, 'An APK is already being copied')
+        const input = readVersionInput(req.body)
         await assertDriveConnected()
-        apkJob = { state: 'downloading', progress: 0, url, startedAt: Date.now() }
-        runApkUrlJob(req, url)
+        apkJob = { state: 'downloading', progress: 0, url, version: input.version, startedAt: Date.now() }
+        runApkUrlJob(req, url, input)
         return res.status(202).json(apkJob)
     } catch (error) {
         return sendApkError(res, error, 'Could not start copying the APK')
@@ -185,3 +211,50 @@ exports.copyApkFromUrl = async (req, res) => {
 }
 
 exports.getApkJob = (req, res) => res.set('Cache-Control', 'no-store').json(apkJob)
+
+/** Admin: every version plus the current latest. */
+exports.listVersionsAdmin = async (req, res) => {
+    try {
+        return res.set('Cache-Control', 'no-store').json(await apkState(await findCurrentConnect()))
+    } catch (error) {
+        return sendApkError(res, error, 'Could not load APK versions')
+    }
+}
+
+/** Admin: make a version the latest, so Android apps update (or roll back) to it. */
+exports.makeVersionLatest = async (req, res) => {
+    try {
+        const row = await getApkVersion(req.params.id)
+        if (!row) throw httpError(404, 'APK version not found')
+        return res.status(200).json(await apkState(await makeLatestVersion(row)))
+    } catch (error) {
+        return sendApkError(res, error, 'Could not change the latest APK')
+    }
+}
+
+/** Admin: delete a version and its Drive file (never the latest one). */
+exports.deleteVersion = async (req, res) => {
+    try {
+        const row = await getApkVersion(req.params.id)
+        if (!row) throw httpError(404, 'APK version not found')
+        const connect = await findCurrentConnect()
+        if (connect?.apkUrl === row.url) throw httpError(400, 'This is the latest version. Make another version the latest first.')
+        await deleteApkVersion(row.id)
+        deleteDriveCopy(row.url, `APK ${row.version}`)
+        return res.status(200).json(await apkState(connect))
+    } catch (error) {
+        return sendApkError(res, error, 'Could not delete the APK version')
+    }
+}
+
+/** Public: versions users can pick on the download page, newest first. */
+exports.listVersionsPublic = async (req, res) => {
+    try {
+        const versions = (await listApkVersions()).map(({ id, version, fileName, url, size, createdAt, latest }) => ({
+            id, version, fileName, url, size, createdAt, latest,
+        }))
+        return res.set('Cache-Control', 'public, max-age=60').json({ versions })
+    } catch (error) {
+        return sendApkError(res, error, 'Could not load app versions')
+    }
+}

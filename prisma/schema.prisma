@@ -837,6 +837,20 @@ model DriveSettings {
   @@map("drivesettings")
 }
 
+/// Every uploaded Android APK, one per version (admin → Settings → General).
+/// The table is also created on first use by utils/apkVersionStore.js.
+model ApkVersion {
+  id        String   @id @default(cuid()) @db.VarChar(32)
+  version   String   @unique @db.VarChar(64)
+  fileName  String   @db.VarChar(191)
+  url       String   @db.Text
+  size      Int?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("apkversions")
+}
+
 /// Singleton (singletonKey = "default").
 model ExpoControlAccess {
   id              String   @id @default(cuid()) @db.VarChar(32)

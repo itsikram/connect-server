@@ -35,7 +35,8 @@ const getResourceType = (mimeType) => {
 
 // Uploads a multer file to Google Drive and returns a Cloudinary-like result,
 // since clients read secure_url / url from the upload response.
-const uploadUserMediaToDrive = async (req, file, { kind = 'file', transcodeAudio = false } = {}) => {
+// `pool: 'admin'` stores admin assets in the admin Drive
+const uploadUserMediaToDrive = async (req, file, { kind = 'file', transcodeAudio = false, pool = 'media' } = {}) => {
     let buffer = file.buffer
     let mimeType = file.mimetype || 'application/octet-stream'
     const parsed = path.parse(String(file.originalname || 'file'))
@@ -49,7 +50,7 @@ const uploadUserMediaToDrive = async (req, file, { kind = 'file', transcodeAudio
 
     const base = (parsed.name || kind).replace(/[^a-z0-9_-]/gi, '_').slice(0, 60) || kind
     const name = `${kind}-${Date.now()}-${uuidv4().slice(0, 8)}-${base}${ext ? `.${ext}` : ''}`
-    const stored = await uploadToDrive({ buffer, mimeType, name })
+    const stored = await uploadToDrive({ buffer, mimeType, name, pool })
     const url = await buildMediaUrl(req, stored)
 
     return {

@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const {
   ACCOUNT_NAME_PATTERN,
+  normalizePool,
   loadDriveSettings,
   getEffectiveDriveConfig,
   updateDriveSettings,
@@ -14,6 +15,7 @@ const {
   getGoogleErrorReason,
   getDriveStorageStatus,
   isDriveStorageEnabled,
+  isAdminDriveConnected,
 } = require("../utils/googleDrive");
 
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
@@ -41,6 +43,8 @@ exports.getDriveSettings = async (req, res) => {
       uploadsEnabled: doc.uploadsEnabled,
       envMediaStorage: process.env.MEDIA_STORAGE || "",
       active: await isDriveStorageEnabled(),
+      // APKs and admin assets have their own Drive (admin → Settings → Admin Drive)
+      adminActive: await isAdminDriveConnected(),
       clientId: doc.clientId,
       hasClientSecret: Boolean(doc.clientSecret),
       // Where the OAuth client in use comes from when not saved here
@@ -49,11 +53,12 @@ exports.getDriveSettings = async (req, res) => {
       publicBaseUrl: doc.publicBaseUrl,
       envPublicBaseUrl: process.env.MEDIA_PUBLIC_BASE_URL || "",
       redirectUri: getRedirectUri(req),
-      accounts: status.map(({ name, email, enabled, source, limit, usage, free, error }) => ({
+      accounts: status.map(({ name, email, enabled, source, pool, limit, usage, free, error }) => ({
         name,
         email,
         enabled,
         source,
+        pool: pool || "media",
         ...(error ? { error } : { limit, usage, free: free === Number.MAX_SAFE_INTEGER ? null : free }),
       })),
       updatedAt: doc.updatedAt,
@@ -83,9 +88,16 @@ exports.startConnect = async (req, res) => {
     if (!config.clientId || !config.clientSecret) {
       return res.status(400).json({ message: "Save the Google OAuth client ID and secret first" });
     }
+    const pool = normalizePool(req.body?.pool);
     const existing = config.accounts.find((a) => a.name === name);
     if (existing?.source === "env") {
       return res.status(400).json({ message: `"${name}" is set in the server .env; pick another name` });
+    }
+    // Names are unique across both Drives, since file links only carry the name
+    if (existing && normalizePool(existing.pool) !== pool) {
+      return res.status(400).json({
+        message: `"${name}" is already used by the ${existing.pool === "admin" ? "admin" : "user uploads"} Drive; pick another name`,
+      });
     }
 
     const redirectUri = getRedirectUri(req);
@@ -93,6 +105,7 @@ exports.startConnect = async (req, res) => {
       {
         purpose: STATE_PURPOSE,
         name,
+        pool,
         admin_id: req.admin?.id,
         returnTo: String(req.body?.returnTo || ""),
         redirectUri,
@@ -159,8 +172,8 @@ exports.connectCallback = async (req, res) => {
     client.setCredentials(tokens);
     const { data } = await createDrive({ version: "v3", auth: client }).about.get({ fields: "user(emailAddress)" });
     const email = data.user?.emailAddress || "";
-    await saveAccount({ name: state.name, email, refreshToken: tokens.refresh_token });
-    console.log("[gdrive] account connected", { name: state.name, email, admin: state.admin_id });
+    await saveAccount({ name: state.name, email, refreshToken: tokens.refresh_token, pool: normalizePool(state.pool) });
+    console.log("[gdrive] account connected", { name: state.name, pool: normalizePool(state.pool), email, admin: state.admin_id });
     return finish(res, returnTo, { gdrive: "connected", account: state.name, email });
   } catch (error) {
     const message = getGoogleErrorReason(error);

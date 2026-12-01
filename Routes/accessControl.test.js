@@ -76,6 +76,8 @@ test("storage, APK, server and AI settings changes need the admin role", () => {
     ["POST", "/apk/upload-session"],
     ["POST", "/apk/complete"],
     ["POST", "/apk/from-url"],
+    ["POST", "/apk/versions/:id/latest"],
+    ["DELETE", "/apk/versions/:id"],
   ]) {
     assert.ok(hasAny(findRoute(adminRoutes, method, path), [isAdminRole]), `${method} ${path}`);
   }

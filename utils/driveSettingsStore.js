@@ -6,6 +6,10 @@ const { prisma } = require("./db");
 // Each server re-reads the settings this often, so changes reach all servers
 const CACHE_TTL_MS = 30000;
 const ACCOUNT_NAME_PATTERN = /^[a-z0-9_-]{1,32}$/i;
+// "media": user uploads. "admin": app files (APKs) and admin assets, kept in a
+// separate Google account picked in admin → Settings → Admin Drive.
+const DRIVE_POOLS = ["media", "admin"];
+const normalizePool = (value) => (value === "admin" ? "admin" : "media");
 const BASE_URL_PATTERN = /^(https:\/\/[A-Za-z0-9.-]+|http:\/\/(localhost|127\.0\.0\.1))(?::\d{1,5})?$/;
 
 let cache = { at: 0, doc: null };
@@ -47,6 +51,7 @@ const normalizeAccounts = (value) => {
       email: String(a.email || ""),
       refreshToken: String(a.refreshToken),
       enabled: a.enabled !== false,
+      pool: normalizePool(a.pool),
       addedAt: a.addedAt || null,
     }));
 };
@@ -85,7 +90,7 @@ const parseEnvAccounts = () =>
       const name = entry.slice(0, index).trim();
       const refreshToken = entry.slice(index + 1).trim();
       return ACCOUNT_NAME_PATTERN.test(name) && refreshToken
-        ? { name, email: "", refreshToken, enabled: true, source: "env" }
+        ? { name, email: "", refreshToken, enabled: true, pool: "media", source: "env" }
         : null;
     })
     .filter(Boolean);
@@ -151,7 +156,7 @@ const updateDriveSettings = async (patch = {}) => {
   return writeSettings(data);
 };
 
-const saveAccount = async ({ name, email, refreshToken }) => {
+const saveAccount = async ({ name, email, refreshToken, pool }) => {
   if (!ACCOUNT_NAME_PATTERN.test(name || "")) throw badRequest("Invalid account name");
   const current = await loadDriveSettings({ fresh: true });
   const existing = current.accounts.find((a) => a.name === name);
@@ -160,6 +165,7 @@ const saveAccount = async ({ name, email, refreshToken }) => {
     email,
     refreshToken,
     enabled: existing ? existing.enabled : true,
+    pool: normalizePool(pool ?? existing?.pool),
     addedAt: existing?.addedAt || new Date().toISOString(),
   };
   const accounts = existing
@@ -188,6 +194,8 @@ const removeAccount = async (name) => {
 
 module.exports = {
   ACCOUNT_NAME_PATTERN,
+  DRIVE_POOLS,
+  normalizePool,
   loadDriveSettings,
   getEffectiveDriveConfig,
   updateDriveSettings,

@@ -17,8 +17,13 @@ const { requestOrigin } = require('./requestOrigin')
 // GDRIVE_ACCOUNTS: comma separated "name:refreshToken" pairs
 // GDRIVE_FOLDER_NAME: folder created in each account (default connect-uploads)
 // MEDIA_STORAGE=gdrive switches user uploads from Cloudinary to Drive
+//
+// Accounts belong to a pool: "media" (user uploads, admin → Google Drive) or
+// "admin" (APKs and admin assets, admin → Settings → Admin Drive). Admin files
+// go to the media pool until an admin account is connected.
 
 const FOLDER_NAME = process.env.GDRIVE_FOLDER_NAME || 'connect-uploads'
+const ADMIN_FOLDER_NAME = process.env.GDRIVE_ADMIN_FOLDER_NAME || 'connect-app-files'
 const QUOTA_TTL_MS = 5 * 60 * 1000
 
 // Drive clients by client id + account + token, kept across settings reloads
@@ -31,7 +36,7 @@ const createOAuthClient = (clientId, clientSecret, redirectUri) =>
 const getAccounts = async () => {
     const config = await getEffectiveDriveConfig()
     if (!config.clientId || !config.clientSecret) return []
-    return config.accounts.map(({ name, refreshToken, enabled, email, source }) => {
+    return config.accounts.map(({ name, refreshToken, enabled, email, source, pool = 'media' }) => {
         const key = `${config.clientId}|${name}|${refreshToken}`
         let account = clients.get(key)
         if (!account) {
@@ -48,14 +53,26 @@ const getAccounts = async () => {
             }
             clients.set(key, account)
         }
-        return Object.assign(account, { enabled, email, source })
+        // A folder id belongs to the pool's folder; forget it if the pool changed
+        if (account.pool && account.pool !== pool) account.folderId = null
+        return Object.assign(account, { enabled, email, source, pool })
     })
 }
 
+// User uploads: the admin's Drive/Cloudinary switch and an enabled media account
 const isDriveStorageEnabled = async () => {
     const config = await getEffectiveDriveConfig()
-    return config.enabled && Boolean(config.clientId && config.clientSecret) && config.accounts.some((a) => a.enabled)
+    return config.enabled && Boolean(config.clientId && config.clientSecret) && config.accounts.some((a) => a.enabled && (a.pool || 'media') === 'media')
 }
+
+// An enabled admin-pool account exists, so app files and admin assets go there
+const isAdminDriveConnected = async () => {
+    const config = await getEffectiveDriveConfig()
+    return Boolean(config.clientId && config.clientSecret) && config.accounts.some((a) => a.enabled && a.pool === 'admin')
+}
+
+// The pool an upload really uses: "admin" only once an admin account is enabled
+const resolvePool = async (pool) => (pool === 'admin' && await isAdminDriveConnected() ? 'admin' : 'media')
 
 // Disabled accounts still serve and delete their existing files
 const getAccount = async (name) => (await getAccounts()).find((account) => account.name === name) || null
@@ -74,7 +91,7 @@ const refreshQuota = async (account) => {
 
 const ensureFolder = async (account) => {
     if (account.folderId) return account.folderId
-    const escaped = FOLDER_NAME.replace(/'/g, "\\'")
+    const escaped = (account.pool === 'admin' ? ADMIN_FOLDER_NAME : FOLDER_NAME).replace(/'/g, "\\'")
     const { data } = await account.drive.files.list({
         q: `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
         fields: 'files(id)',
@@ -86,7 +103,7 @@ const ensureFolder = async (account) => {
         return account.folderId
     }
     const created = await account.drive.files.create({
-        requestBody: { name: FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' },
+        requestBody: { name: account.pool === 'admin' ? ADMIN_FOLDER_NAME : FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' },
         fields: 'id',
     })
     account.folderId = created.data.id
@@ -104,8 +121,9 @@ const getGoogleErrorReason = (error) => {
 
 // Accounts with the most free space first, skipping ones that cannot hold the file.
 // `failures` lists accounts whose quota could not be read (bad credentials, network).
-const pickAccounts = async (size) => {
-    const accounts = (await getAccounts()).filter((account) => account.enabled)
+const pickAccounts = async (size, pool = 'media') => {
+    const usePool = await resolvePool(pool)
+    const accounts = (await getAccounts()).filter((account) => account.enabled && account.pool === usePool)
     const failures = []
     const ranked = await Promise.all(accounts.map(async (account) => {
         try {
@@ -131,8 +149,9 @@ const isQuotaError = (error) => {
 }
 
 // Pass `buffer`, or `filePath` + `size` for large files (APKs) kept on disk
-const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType, name }) => {
-    const { candidates, failures } = await pickAccounts(size)
+// `pool: 'admin'` stores it in the admin Drive (APKs, admin assets)
+const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType, name, pool = 'media' }) => {
+    const { candidates, failures } = await pickAccounts(size, pool)
     if (!candidates.length) {
         // Only call it full when every account answered; otherwise Google rejected us
         const unreachable = failures.length > 0
@@ -173,8 +192,8 @@ const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType
 // Starts a resumable upload the browser sends straight to Google, so big
 // files (APKs) skip our proxy's body size and response time limits. Google
 // only allows the browser's PUT when the session names the page's Origin.
-const createResumableUpload = async ({ name, mimeType, size, origin }) => {
-    const { candidates, failures } = await pickAccounts(size)
+const createResumableUpload = async ({ name, mimeType, size, origin, pool = 'media' }) => {
+    const { candidates, failures } = await pickAccounts(size, pool)
     const account = candidates[0]
     if (!account) {
         const error = new Error(failures.length
@@ -303,9 +322,9 @@ const listAppFiles = async (text) => {
 const getDriveStorageStatus = async () => Promise.all((await getAccounts()).map(async (account) => {
     try {
         const quota = await refreshQuota(account)
-        return { name: account.name, email: account.email, enabled: account.enabled, source: account.source, ...quota }
+        return { name: account.name, email: account.email, enabled: account.enabled, source: account.source, pool: account.pool, ...quota }
     } catch (error) {
-        return { name: account.name, email: account.email, enabled: account.enabled, source: account.source, error: getGoogleErrorReason(error) }
+        return { name: account.name, email: account.email, enabled: account.enabled, source: account.source, pool: account.pool, error: getGoogleErrorReason(error) }
     }
 }))
 
@@ -314,6 +333,7 @@ module.exports = {
     createDrive,
     getGoogleErrorReason,
     isDriveStorageEnabled,
+    isAdminDriveConnected,
     uploadToDrive,
     createResumableUpload,
     getDriveFileStream,

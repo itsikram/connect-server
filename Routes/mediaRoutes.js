@@ -57,9 +57,10 @@ const serveMedia = async (req, res) => {
 // Quick public health check for the Drive setup (full details are on the admin page)
 Router.get('/status', async (req, res) => {
     try {
-        const accounts = (await getDriveStorageStatus()).map(({ name, enabled, free, error }) => ({
+        const accounts = (await getDriveStorageStatus()).map(({ name, enabled, pool, free, error }) => ({
             name,
             enabled,
+            pool,
             ...(error ? { error } : { freeGB: free === Number.MAX_SAFE_INTEGER ? 'unlimited' : +(free / 1024 ** 3).toFixed(2) }),
         }))
         res.set('Cache-Control', 'no-store')

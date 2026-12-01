@@ -1,6 +1,6 @@
 const streamifier = require('streamifier');
 const { withCloudinaryAccount } = require('../utils/cloudinary')
-const { isDriveStorageEnabled } = require('../utils/googleDrive')
+const { isDriveStorageEnabled, isAdminDriveConnected } = require('../utils/googleDrive')
 const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
 
 const sendDriveUpload = async (req, res, options, extra = () => ({})) => {
@@ -89,6 +89,17 @@ exports.uploadImage = async (req, res, next) => {
         console.error('[upload] image upload handler failed', error?.message || error);
         if (!res.headersSent) return res.status(500).json({ error: error?.message || 'Upload failed' });
     }
+};
+// Admin assets (site logo, portfolio images): the admin Drive when one is
+// connected, otherwise the same storage as user images.
+exports.uploadAdminAsset = async (req, res, next) => {
+    if (!req.file?.buffer?.length) {
+        return res.status(400).json({ error: req.file ? 'Uploaded file is empty' : 'No file uploaded' });
+    }
+    if (await isAdminDriveConnected()) {
+        return sendDriveUpload(req, res, { kind: 'asset', pool: 'admin' });
+    }
+    return exports.uploadImage(req, res, next);
 };
 exports.uploadVideo = async (req, res, next) => {
 

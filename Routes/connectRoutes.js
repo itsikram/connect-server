@@ -14,6 +14,8 @@ Router.get('/',getData)
 Router.put('/', isAdminRole, updateData)
 // Live servers the web and Expo clients should use (set in admin → Settings → Servers).
 Router.get('/server-config', getClientServerConfig)
+// Every Android APK version, newest first, for the web download page
+Router.get('/apk-versions', require('../controllers/apkController').listVersionsPublic)
 
 // Serve iOS configuration profile with the MIME type Safari requires
 // so it appears under Settings → Profile Downloaded (not Files).
