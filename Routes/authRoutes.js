@@ -1,5 +1,5 @@
 const Router = require("express").Router();
-const {signUp,login,googleSignIn,changePass,deleteAccount,changeEmail,forgotPassword,resetPassword,faceRegister,faceRemove,faceLogin,faceWarmup,logout} = require('../controllers/authControllers')
+const {signUp,login,googleSignIn,changePass,deleteAccount,changeEmail,forgotPassword,resetPassword,faceRegister,faceRemove,faceLogin,faceWarmup,logout,deviceEnroll,deviceLogin,deviceRemove} = require('../controllers/authControllers')
 const isAuth = require('../middlewares/isAuth')
 
 const faceLoginAttempts = new Map();
@@ -44,6 +44,32 @@ const faceLoginRateLimit = (req, res, next) => {
     next();
 };
 
+// Device sign-in secrets are 256-bit random values, so this only stops a
+// client from hammering the endpoint.
+const deviceLoginAttempts = new Map();
+const deviceLoginRateLimit = (req, res, next) => {
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const windowMs = 15 * 60 * 1000;
+    const recent = (deviceLoginAttempts.get(key) || []).filter((timestamp) => now - timestamp < windowMs);
+    if (recent.length >= 60) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((windowMs - (now - recent[0])) / 1000));
+        res.set('Retry-After', String(retryAfterSeconds));
+        return res.status(429).json({
+            success: false,
+            message: `Too many sign-in attempts. Please try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`,
+        });
+    }
+    recent.push(now);
+    deviceLoginAttempts.set(key, recent);
+    if (deviceLoginAttempts.size > 5000) {
+        for (const [ip, stamps] of deviceLoginAttempts) {
+            if (!stamps.length || now - stamps[stamps.length - 1] >= windowMs) deviceLoginAttempts.delete(ip);
+        }
+    }
+    next();
+};
+
 Router.post('/signup',signUp)
 Router.post('/login',login)
 Router.post('/logout', logout)
@@ -51,6 +77,9 @@ Router.post('/face/register', isAuth, faceRegister)
 Router.post('/face/remove', isAuth, faceRemove)
 Router.post('/face/login', faceLoginRateLimit, faceLogin)
 Router.post('/face/warmup', faceWarmup)
+Router.post('/device/enroll', isAuth, deviceEnroll)
+Router.post('/device/login', deviceLoginRateLimit, deviceLogin)
+Router.post('/device/remove', isAuth, deviceRemove)
 Router.post('/google-signin',googleSignIn)
 Router.post('/forgot-password', forgotPassword)
 Router.post('/reset-password/:token', resetPassword)

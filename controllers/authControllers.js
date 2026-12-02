@@ -17,6 +17,13 @@ const {
     removeEncodings,
     saveEncoding,
 } = require('../utils/faceEncodingStore');
+const {
+    enrollDevice,
+    verifyDevice,
+    removeDevice,
+    revokeAllDevices,
+    isValidDeviceId,
+} = require('../utils/deviceCredentials');
 
 // JWTs are stateless; clearing the client token completes logout.
 exports.logout = async (req, res) => {
@@ -276,6 +283,8 @@ exports.resetPassword = async (req, res, next) => {
                 resetPasswordExpire: null,
             },
         });
+        // Whoever had the old password may have enrolled a device too.
+        await revokeAllDevices(user.id);
 
         return res.status(200).json({ message: 'Password reset successful. Please login.' });
     } catch (e) {
@@ -393,6 +402,9 @@ exports.changePass = async (req, res, next) => {
         })
 
         if (updatedUser) {
+            // Device sign-in on every phone ends with the old password; the
+            // app enrolls this device again when the user asks.
+            await revokeAllDevices(userId);
             let profile = await prisma.profile.findUnique({ where: { id: myProfile._id } })
             let accessToken = jwt.sign({ user_id: userId.toString() }, SECRET_KEY, {
                 expiresIn: '30d'
@@ -727,6 +739,71 @@ exports.faceLogin = async (req, res, next) => {
     }
 };
 
+// ---- Device sign-in (fingerprint / face / screen lock in the app) ----
+
+// Turns on device sign-in for the signed-in account on this device. The
+// secret is returned once; the app stores it behind the phone's lock.
+exports.deviceEnroll = async (req, res, next) => {
+    const userId = req.profile?.user?._id?.toString();
+    if (!userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    const { deviceId, deviceName, platform } = req.body || {};
+    if (!isValidDeviceId(deviceId)) {
+        return res.status(400).json({ success: false, message: 'A valid device id is required' });
+    }
+    try {
+        const { id, secret } = await enrollDevice({ userId, deviceId, name: deviceName, platform });
+        return res.status(201).json({ success: true, credentialId: id, secret });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+exports.deviceLogin = async (req, res, next) => {
+    const { credentialId, secret } = req.body || {};
+    try {
+        const userId = await verifyDevice({ credentialId, secret });
+        const user = userId ? await prisma.user.findUnique({ where: { id: userId } }) : null;
+        if (!user) {
+            return res.status(401).json({
+                success: false,
+                code: 'device_not_recognized',
+                message: 'Device sign-in is no longer active for this account. Log in with your password and turn it on again.',
+            });
+        }
+
+        const accessToken = jwt.sign({ user_id: user._id }, SECRET_KEY, {
+            expiresIn: '30d',
+        });
+
+        return res.status(202).json({
+            firstName: user.firstName,
+            user_id: user._id,
+            surname: user.surname,
+            profile: user.profile,
+            language: user.language || 'eng',
+            faceLoginEnabled: Boolean(user.faceLoginEnabled),
+            accessToken,
+        });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+exports.deviceRemove = async (req, res, next) => {
+    const userId = req.profile?.user?._id?.toString();
+    if (!userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    try {
+        const removed = await removeDevice({
+            userId,
+            credentialId: req.body?.credentialId,
+            deviceId: req.body?.deviceId,
+        });
+        return res.status(200).json({ success: true, removed });
+    } catch (error) {
+        return next(error);
+    }
+};
+
 exports.googleSignIn = async (req, res, next) => {
     const { googleId, idToken } = req.body || {};
     const startedAt = Date.now();
@@ -870,6 +947,8 @@ exports.deleteAccount = async (req, res, next) => {
 
         if (getUser) {
             let profileId = getUser.profile || req.profile?._id
+
+            await revokeAllDevices(userId)
 
             if (profileId) {
                 // Deletes the profile, this user row and everything they own.

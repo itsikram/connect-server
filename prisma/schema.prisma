@@ -285,6 +285,24 @@ model FaceEncoding {
   @@map("faceencodings")
 }
 
+// Device sign-in (utils/deviceCredentials.js): the app keeps the secret behind
+// the phone's own lock; only its SHA-256 hash is stored. The table is created
+// on first use, so live databases need no migration.
+model DeviceCredential {
+  id         String    @id @default(cuid()) @db.VarChar(32)
+  userId     String    @db.VarChar(32)
+  deviceId   String    @db.VarChar(64)
+  secretHash String    @db.VarChar(64)
+  name       String?   @db.VarChar(191)
+  platform   String?   @db.VarChar(16)
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([userId, deviceId])
+  @@index([userId])
+  @@map("devicecredentials")
+}
+
 // ───────────────────────────── Social content ─────────────────────────────
 
 model Post {
