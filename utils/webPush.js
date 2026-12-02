@@ -3,7 +3,9 @@
  * Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT in server env.
  */
 const webpush = require('web-push');
-const Profile = require('../models/Profile');
+const { prisma, jsonArray, editProfileJsonArray } = require('./db');
+const { resolvePushImageUrl, lookupSenderImage } = require('./pushImage');
+const { isProfileFocused } = require('../sockets/presence');
 
 const VAPID_PUBLIC = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const VAPID_PRIVATE = (process.env.VAPID_PRIVATE_KEY || '').trim();
@@ -42,9 +44,17 @@ async function sendWebPushToProfile(profileId, payload = {}) {
   if (!ensureConfigured() || !profileId) {
     return { successCount: 0, failureCount: 0, skipped: true };
   }
+  // The user is in the app right now; calls still ring, `force` always sends.
+  const type = payload.type || payload.data?.type;
+  if (payload.force !== true && type !== 'incoming_call' && isProfileFocused(profileId)) {
+    return { successCount: 0, failureCount: 0, skipped: 'focused' };
+  }
 
-  const profile = await Profile.findById(profileId).select('webPushSubscriptions');
-  const subs = profile?.webPushSubscriptions || [];
+  const profile = await prisma.profile.findUnique({
+    where: { id: String(profileId) },
+    select: { webPushSubscriptions: true },
+  });
+  const subs = jsonArray(profile?.webPushSubscriptions);
   if (!subs.length) {
     return { successCount: 0, failureCount: 0 };
   }
@@ -52,7 +62,12 @@ async function sendWebPushToProfile(profileId, payload = {}) {
   const title = payload.title || 'Connect';
   const body = payload.body || payload.text || 'You have a new notification';
   const link = payload.link || '/';
-  const icon = payload.icon || '/apple-touch-icon.png';
+  // Person-related alerts show that person's avatar instead of the app logo.
+  const icon =
+    resolvePushImageUrl(payload.icon) ||
+    (await lookupSenderImage(payload.data)) ||
+    payload.icon ||
+    '/apple-touch-icon.png';
   const tag = payload.tag || payload.type || 'connect';
 
   const notificationPayload = JSON.stringify({
@@ -112,9 +127,8 @@ async function sendWebPushToProfile(profileId, payload = {}) {
   );
 
   if (staleEndpoints.length) {
-    await Profile.updateOne(
-      { _id: profileId },
-      { $pull: { webPushSubscriptions: { endpoint: { $in: staleEndpoints } } } }
+    await editProfileJsonArray(profileId, 'webPushSubscriptions', (list) =>
+      list.filter((sub) => !staleEndpoints.includes(sub?.endpoint))
     );
   }
 

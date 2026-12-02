@@ -1,19 +1,18 @@
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { DriveConnection, DriveConsent, DriveFile } = require('../models/PersonalDrive');
-const Message = require('../models/Message');
-const Profile = require('../models/Profile');
+const { prisma, isValidId } = require('../utils/db');
+const ensureTables = require('../utils/personalDriveTables');
 const drive = require('../services/personalDrive');
 const { uploadImage, uploadFile } = require('./uploadControllers');
 
-const ownerId = (req) => String(req.profile._id);
-const stillValid = () => ({ $gt: new Date() });
+const ownerId = (req) => String(req.profile.id);
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/heic', 'image/heif']);
 const safeName = (value) => String(value || 'attachment').split(/[\\/]/).pop()
     .replace(/[\x00-\x1f\x7f]/g, '').trim() || 'attachment';
 
 exports.status = async (req, res) => {
-    const connection = await DriveConnection.findById(ownerId(req)).lean();
+    await ensureTables();
+    const connection = await prisma.personalDriveConnection.findUnique({ where: { id: ownerId(req) }, select: { enabled: true, email: true } });
     res.json({
         available: Boolean(drive.settings()),
         connected: Boolean(connection),
@@ -27,12 +26,14 @@ exports.start = async (req, res) => {
     if (!config) return res.status(503).json({ error: 'Google Drive storage is unavailable.' });
     const state = drive.randomId();
     const verifier = drive.randomId() + drive.randomId();
-    await DriveConsent.create({
-        _id: drive.hash(state),
+    await ensureTables();
+    await prisma.personalDriveConsent.deleteMany({ where: { OR: [{ owner: ownerId(req) }, { expiresAt: { lte: new Date() } }] } });
+    await prisma.personalDriveConsent.create({ data: {
+        id: drive.hash(state),
         owner: ownerId(req),
         verifier,
         expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-    });
+    } });
     res.json({ authorizationUrl: drive.consentUrl(config, state, verifier) });
 };
 
@@ -41,15 +42,19 @@ exports.callback = async (req, res) => {
     const { state, code } = req.query;
     try {
         if (!config || typeof state !== 'string') throw new Error('Invalid consent');
-        const consent = await DriveConsent.findOneAndDelete({ _id: drive.hash(state), expiresAt: stillValid() });
-        if (!consent || typeof code !== 'string') throw new Error('Invalid consent');
+        await ensureTables();
+        const id = drive.hash(state);
+        const consent = await prisma.personalDriveConsent.findUnique({ where: { id } });
+        const claimed = await prisma.personalDriveConsent.deleteMany({ where: { id, expiresAt: { gt: new Date() } } });
+        if (!consent || claimed.count !== 1 || typeof code !== 'string') throw new Error('Invalid consent');
         const account = await drive.authorize(config, code, consent.verifier);
-        await DriveConnection.findByIdAndUpdate(consent.owner, {
+        const data = {
             googleSubject: account.subject,
             email: account.email,
             enabled: true,
             refreshToken: drive.sealToken(config, consent.owner, account.subject, account.token),
-        }, { upsert: true });
+        };
+        await prisma.personalDriveConnection.upsert({ where: { id: consent.owner }, create: { id: consent.owner, ...data }, update: data });
         res.type('text').send('Google Drive connected. Return to Connect to use your storage.');
     } catch {
         res.status(400).type('text').send('Google Drive could not be connected. Return to Connect and try again.');
@@ -60,23 +65,28 @@ exports.update = async (req, res) => {
     if (typeof req.body?.enabled !== 'boolean') {
         return res.status(400).json({ error: 'Choose whether to use Google Drive for new uploads.' });
     }
-    const connection = await DriveConnection.findByIdAndUpdate(ownerId(req), {
-        enabled: req.body.enabled,
-    }, { new: true });
-    if (!connection) return res.status(409).json({ error: 'Connect your Google Drive first.' });
-    res.json({ enabled: connection.enabled });
+    await ensureTables();
+    const { count } = await prisma.personalDriveConnection.updateMany({
+        where: { id: ownerId(req) }, data: { enabled: req.body.enabled },
+    });
+    if (!count) return res.status(409).json({ error: 'Connect your Google Drive first.' });
+    res.json({ enabled: req.body.enabled });
 };
 
 exports.disconnect = async (req, res) => {
     const owner = ownerId(req);
-    await DriveConsent.deleteMany({ owner });
-    await DriveConnection.deleteOne({ _id: owner });
+    await ensureTables();
+    await prisma.$transaction([
+        prisma.personalDriveConsent.deleteMany({ where: { owner } }),
+        prisma.personalDriveConnection.deleteMany({ where: { id: owner } }),
+    ]);
     res.sendStatus(204);
 };
 
 exports.prepareUpload = async (req, res, next) => {
     if (!['image', 'file', 'voice'].includes(req.params.kind)) return res.sendStatus(404);
-    const connection = await DriveConnection.findById(ownerId(req)).select('+refreshToken').lean();
+    await ensureTables();
+    const connection = await prisma.personalDriveConnection.findUnique({ where: { id: ownerId(req) } });
     if (connection?.enabled) {
         const config = drive.settings();
         if (!config) return res.status(503).json({ error: 'Google Drive storage is unavailable.' });
@@ -93,8 +103,8 @@ exports.upload = async (req, res, next) => {
     const { connection, config } = req.personalDriveUpload;
     const owner = ownerId(req);
     const recipient = req.body?.recipient;
-    if (typeof recipient !== 'string' || !/^[a-f0-9]{24}$/i.test(recipient) ||
-        !(await Profile.exists({ _id: recipient }))) {
+    if (typeof recipient !== 'string' || !isValidId(recipient) ||
+        !(await prisma.profile.findUnique({ where: { id: recipient }, select: { id: true } }))) {
         return res.status(400).json({ error: 'Select a chat recipient before uploading.' });
     }
     if (!req.file?.buffer?.length) {
@@ -128,10 +138,10 @@ exports.upload = async (req, res, next) => {
         if (!driveId) throw new Error('Google Drive did not return a file ID');
         const id = drive.randomId();
         const attachmentKind = imageTypes.has(mime) ? 'image' : kind;
-        await DriveFile.create({
-            _id: id, owner, recipient: recipient.toLowerCase(),
+        await prisma.personalDriveFile.create({ data: {
+            id, owner, recipient,
             googleSubject: connection.googleSubject, driveId, name, mime, kind: attachmentKind,
-        });
+        } });
         return res.json({ secure_url: `drive-chat:${id}:${attachmentKind}` });
     } catch {
         if (driveId) await drive.removeFile(token, driveId).catch(() => {});
@@ -141,22 +151,21 @@ exports.upload = async (req, res, next) => {
 
 exports.download = async (req, res, next) => {
     if (!/^[a-f0-9]{32}$/.test(req.params.id)) return res.sendStatus(404);
-    const file = await DriveFile.findById(req.params.id).lean();
+    await ensureTables();
+    const file = await prisma.personalDriveFile.findUnique({ where: { id: req.params.id } });
     if (!file) return res.sendStatus(404);
     const viewer = ownerId(req);
     if (viewer !== file.owner) {
-        if (viewer !== file.recipient || !(await Message.exists({
+        if (viewer !== file.recipient || !(await prisma.message.findFirst({ where: {
             senderId: file.owner,
             receiverId: viewer,
-            attachment: `drive-chat:${file._id}:${file.kind}`,
-        }))) return res.sendStatus(404);
+            attachment: `drive-chat:${file.id}:${file.kind}`,
+        }, select: { id: true } }))) return res.sendStatus(404);
     }
 
     const config = drive.settings();
-    const connection = await DriveConnection.findOne({
-        _id: file.owner, googleSubject: file.googleSubject,
-    }).select('+refreshToken').lean();
-    if (!config || !connection) {
+    const connection = await prisma.personalDriveConnection.findUnique({ where: { id: file.owner } });
+    if (!config || connection?.googleSubject !== file.googleSubject) {
         return res.status(503).json({ error: 'The uploader’s Google Drive is disconnected.' });
     }
 

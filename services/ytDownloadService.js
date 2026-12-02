@@ -1,12 +1,11 @@
 const fs = require("fs");
 const path = require("path");
 const axios = require("axios");
-const mongoose = require("mongoose");
 const { v4: uuidv4 } = require("uuid");
 const ytdl = require("@distube/ytdl-core");
-const { withCloudinaryAccount } = require("../utils/cloudinary");
-const Watch = require("../models/Watch");
-const YtDownloadProgress = require("../models/YtDownloadProgress");
+const { storeMedia } = require("../utils/mediaStorage");
+const { prisma, isValidId, pickModelFields } = require("../utils/db");
+const { isMySQLReady } = require("../config/prisma");
 const generateAndUploadThumbnail = require("../utils/generateThumbnail");
 const {
   isYtDlpAvailable,
@@ -135,14 +134,20 @@ const pickFormat = (formats, targetHeight) => {
   );
 };
 
-const persistProgressToDb = (progressId, data) => {
-  if (!isRenderHost() || mongoose.connection.readyState !== 1) return;
+// Behind the load balancer (PEER_SERVERS) a progress poll can reach another
+// server than the one downloading, so progress goes through the database.
+const sharesProgressInDb = () => isRenderHost() || Boolean(process.env.PEER_SERVERS);
 
-  YtDownloadProgress.findByIdAndUpdate(
-    progressId,
-    { $set: { ...data, _id: progressId } },
-    { upsert: true },
-  ).catch((err) => {
+const persistProgressToDb = (progressId, data) => {
+  if (!sharesProgressInDb() || !isMySQLReady()) return;
+
+  const id = String(progressId);
+  const fields = pickModelFields("YtDownloadProgress", data);
+  prisma.ytDownloadProgress.upsert({
+    where: { id },
+    update: fields,
+    create: { ...fields, id },
+  }).catch((err) => {
     console.warn("[yt-download] progress persist failed:", err.message);
   });
 };
@@ -158,17 +163,17 @@ const getProgress = async (progressId) => {
   const cached = JOB_PROGRESS.get(progressId);
   if (cached) return cached;
 
-  if (!isRenderHost() || mongoose.connection.readyState !== 1) {
+  if (!sharesProgressInDb() || !isMySQLReady()) {
     return null;
   }
 
   try {
-    const doc = await YtDownloadProgress.findById(progressId).lean();
+    const doc = await prisma.ytDownloadProgress.findUnique({ where: { id: String(progressId) } });
     if (!doc) return null;
 
-    const { _id, __v, createdAt, updatedAt, ...data } = doc;
-    JOB_PROGRESS.set(progressId, data);
-    return data;
+    const { id: _rowId, _id, createdAt, updatedAt, ...stored } = doc;
+    // Not kept in JOB_PROGRESS: another server may still be updating this job.
+    return Object.fromEntries(Object.entries(stored).filter(([, value]) => value !== null));
   } catch (err) {
     console.warn("[yt-download] progress load failed:", err.message);
     return null;
@@ -217,19 +222,15 @@ const downloadToFileYtdlCore = (info, format, filePath, agent, onProgress) =>
     stream.pipe(writeStream);
   });
 
-const uploadVideoToCloudinary = (filePath, folder = "yt-downloads") =>
-  withCloudinaryAccount("video", (cloudinary) =>
-    new Promise((resolve, reject) => {
-      cloudinary.uploader.upload(
-        filePath,
-        { resource_type: "video", folder },
-        (error, result) => {
-          if (error) return reject(error);
-          resolve(result);
-        },
-      );
-    }),
-  );
+// Google Drive when Drive storage is on; Cloudinary only as the fallback
+const uploadDownloadedMedia = (filePath, folder = "yt-downloads", audioOnly = false, baseUrl = null) =>
+  storeMedia({
+    filePath,
+    baseUrl,
+    folder,
+    kind: audioOnly ? "audio" : "video",
+    mimeType: audioOnly ? undefined : "video/mp4",
+  });
 
 const createWatchFromVideo = async (videoUrl, caption, profileId, youtubeId) => {
   const watchCaption =
@@ -249,17 +250,17 @@ const createWatchFromVideo = async (videoUrl, caption, profileId, youtubeId) => 
     }
   }
 
-  const watch = new Watch({
-    caption: watchCaption,
-    videoUrl,
-    author: profileId,
-    thumbnail,
-    feeling: "",
-    audience: 3,
-    youtubeId: youtubeId || undefined,
+  return prisma.watch.create({
+    data: {
+      caption: watchCaption,
+      videoUrl,
+      author: profileId ? String(profileId) : null,
+      thumbnail,
+      feeling: "",
+      audience: 3,
+      youtubeId: youtubeId || null,
+    },
   });
-
-  return watch.save();
 };
 
 /** Reliable YouTube title for Watch caption (works even when yt-dlp filename is a UUID). */
@@ -370,7 +371,103 @@ const downloadViaCobaltBackend = async ({
   }
 };
 
+const DEFAULT_LIVE_YT_SERVER_URL = "https://mystorefrontsigns.com/ytv-dl";
+const getLiveYtServerUrl = () =>
+  String(process.env.YT_DL_LIVE_SERVER_URL || DEFAULT_LIVE_YT_SERVER_URL).replace(/\/+$/, "");
+
+// Admin setting (feature flag ytDownloadUseLiveServer): which server downloads from YouTube.
+const shouldUseLiveYtServer = async () => {
+  try {
+    const { loadFeatureFlags } = require("../controllers/monetizationSettingsController");
+    const flags = await loadFeatureFlags();
+    return flags.ytDownloadUseLiveServer === true;
+  } catch (err) {
+    console.warn("[yt-download] Could not read downloader server setting:", err.message);
+    return false;
+  }
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Download through the live ytv-dl server (FastAPI + yt-dlp on GoDaddy hosting):
+ * start a job there, poll its progress, then copy the finished file here so the
+ * normal Cloudinary upload / Watch posting continues unchanged.
+ */
+const downloadViaLiveYtServer = async ({ progressId, url, height, audioOnly }) => {
+  const base = getLiveYtServerUrl();
+  const report = (pct, stage = "downloading", extra = {}) =>
+    updateProgress(progressId, { status: "running", stage, pct, source: "live-server", ...extra });
+
+  console.log(`[yt-download] Downloading via live server ${base}`);
+  report(5, "starting");
+
+  const params = {
+    url,
+    ext: audioOnly ? "mp3" : "mp4",
+    link_only: true,
+    async_job: true,
+    fast: true,
+  };
+  if (height && !audioOnly) params.height = height;
+
+  const start = await axios.get(`${base}/download`, { params, timeout: 60000 });
+  const remoteId = start.data?.progress_id;
+  if (!remoteId) throw new Error("Live YouTube server did not return a job id");
+
+  const deadline = Date.now() + 30 * 60 * 1000;
+  let remote = null;
+  let failures = 0;
+  while (Date.now() < deadline) {
+    await sleep(2000);
+    try {
+      const res = await axios.get(`${base}/progress/${encodeURIComponent(remoteId)}`, {
+        timeout: 20000,
+        validateStatus: (s) => s < 500,
+      });
+      failures = 0;
+      remote = res.data || {};
+    } catch (err) {
+      if (++failures >= 5) throw new Error(`Live YouTube server not responding: ${err.message}`);
+      continue;
+    }
+    if (remote.status === "completed" && remote.file_url) break;
+    if (remote.status === "error" || remote.status === "failed" || remote.error) {
+      throw new Error(remote.error || remote.detail || "Live YouTube server download failed");
+    }
+    const remotePct = Number(remote.pct) || 0;
+    report(Math.min(80, 5 + Math.round(remotePct * 0.75)), remote.stage === "postprocessing" ? "processing" : "downloading");
+  }
+  if (!remote || remote.status !== "completed" || !remote.file_url) {
+    throw new Error("Live YouTube server timed out");
+  }
+
+  report(82, "transferring");
+  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+  const ext = path.extname(new URL(remote.file_url).pathname) || (audioOnly ? ".mp3" : ".mp4");
+  const filePath = path.join(DOWNLOAD_DIR, `${progressId}_live${ext}`);
+  const fileRes = await axios.get(remote.file_url, { responseType: "stream", timeout: 0 });
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(filePath);
+    fileRes.data.on("error", reject);
+    out.on("error", reject);
+    out.on("finish", resolve);
+    fileRes.data.pipe(out);
+  });
+
+  const title = String(remote.filename || "")
+    .replace(/\.[a-z0-9]+$/i, "")
+    .replace(/-[0-9a-f]{8}$/i, "")
+    .replace(/_/g, " ")
+    .trim();
+  return { title: title || (audioOnly ? "audio" : "video"), source: "live-server", filePath };
+};
+
 const downloadVideo = async ({ progressId, url, height, audioOnly }) => {
+  if (await shouldUseLiveYtServer()) {
+    return downloadViaLiveYtServer({ progressId, url, height, audioOnly });
+  }
+
   let lastError = null;
   const cobaltEnabled = process.env.YT_DL_DISABLE_COBALT !== "true";
   const cobaltUrl = getCobaltUrl();
@@ -604,15 +701,15 @@ const runDownloadJob = async ({
       download_title: finalTitle,
     });
 
-    // Always upload to Cloudinary — do not serve from local/public disk
+    // Upload to media storage (Google Drive, or Cloudinary if Drive is off) — not served from local disk
     const uploadFolder = shouldPostWatch
       ? "watch-videos"
       : audioOnly
         ? "yt-downloads-audio"
         : "yt-downloads";
-    const uploadResult = await uploadVideoToCloudinary(filePath, uploadFolder);
+    const uploadResult = await uploadDownloadedMedia(filePath, uploadFolder, audioOnly, baseUrl);
     if (!uploadResult?.secure_url) {
-      throw new Error("Failed to upload video to Cloudinary");
+      throw new Error("Failed to upload the downloaded file to media storage");
     }
 
     const fileUrl = uploadResult.secure_url;
@@ -665,7 +762,7 @@ const runDownloadJob = async ({
       watch_id: watchId,
       watch_caption: watchPosted ? finalTitle : undefined,
       source: result.source,
-      storage: "cloudinary",
+      storage: uploadResult.provider || "gdrive",
       download_type: audioOnly ? "audio" : "video",
     });
   } catch (error) {
@@ -790,15 +887,13 @@ const searchYouTubeVideos = async (query, maxResults = 12, profileId = null) => 
         };
       });
 
-    if (profileId && items.length && mongoose.isValidObjectId(profileId)) {
+    if (profileId && items.length && isValidId(profileId)) {
       const youtubeIds = items.map((item) => item.videoId);
-      const watches = await Watch.find({
-        author: profileId,
-        youtubeId: { $in: youtubeIds },
-      })
-        .select("_id caption thumbnail videoUrl youtubeId createdAt")
-        .sort({ createdAt: -1 })
-        .lean();
+      const watches = await prisma.watch.findMany({
+        where: { author: String(profileId), youtubeId: { in: youtubeIds } },
+        select: { id: true, caption: true, thumbnail: true, videoUrl: true, youtubeId: true, createdAt: true },
+        orderBy: { createdAt: "desc" },
+      });
       const watchByYoutubeId = new Map(
         watches.map((watch) => [String(watch.youtubeId), watch]),
       );
@@ -845,4 +940,5 @@ module.exports = {
   isRenderHost,
   searchYouTubeVideos,
   extractYouTubeVideoId,
+  downloadViaLiveYtServer,
 };

@@ -1,140 +1,38 @@
-const LudoGame = require("../models/LudoGame");
-const mongoose = require("mongoose");
+const { prisma, jsonArray } = require("../utils/db");
+const ludoSocket = require("../sockets/ludoSocket");
 
-// Save or update game state
-exports.saveGameState = async (req, res, next) => {
-  try {
-    const {
-      gameId,
-      players,
-      currentPlayer,
-      diceValue,
-      gameStarted,
-      gameEnded,
-      winners,
-      selectedPlayerCount,
-      stateVersion,
-      playersSeq,
-    } = req.body;
+const PROFILE_CARD = { id: true, _id: true, fullName: true, profilePic: true, coverPic: true };
 
-    // Validate required fields
-    if (!gameId) {
-      return res.status(400).json({
-        success: false,
-        message: "Game ID is required",
-      });
-    }
-
-    // Get host profile from auth middleware
-    const hostId = req.profile?._id;
-    if (!hostId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      });
-    }
-
-    // Validate players array
-    if (!Array.isArray(players) || players.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Players array is required",
-      });
-    }
-
-    // Use findOneAndUpdate with upsert to handle race conditions atomically
-    // First check if game exists to validate host permissions
-    const existingGame = await LudoGame.findOne({ gameId });
-
-    if (existingGame && String(existingGame.host) !== String(hostId)) {
-      return res.status(403).json({
-        success: false,
-        message: "Only the host can update the game state",
-      });
-    }
-
-    // Bot/local seats carry ids like "bot-1" or "local" that are not
-    // ObjectIds; strip them so the snapshot still validates and saves.
-    const toObjectIdOrUndefined = (value) =>
-      value && mongoose.Types.ObjectId.isValid(String(value)) &&
-      String(value).length === 24
-        ? value
-        : undefined;
-    const sanitizedPlayers = players.map((player) => ({
-      ...player,
-      profileId: toObjectIdOrUndefined(player?.profileId),
-    }));
-    const sanitizedWinners = Array.isArray(winners)
-      ? winners.map((winner) => ({
-          ...winner,
-          profileId: toObjectIdOrUndefined(winner?.profileId),
-        }))
-      : winners;
-
-    // Pause state (paused/pausedAt/pausedBy) is written only by the socket
-    // server's ludo:pause / ludo:resume, never from a host snapshot: the host
-    // may save a move before it has heard about a pause.
-    const incomingVersion = Math.max(
-      Number(stateVersion || 0),
-      Number(playersSeq || 0),
-      0,
+// Mongoose populate("host") + populate("players.profileId") equivalent.
+async function populateGames(games) {
+  const list = games.filter(Boolean);
+  const ids = new Set();
+  list.forEach((g) => {
+    if (g.host) ids.add(String(g.host));
+    jsonArray(g.players).forEach((p) => p?.profileId && ids.add(String(p.profileId)));
+  });
+  const profiles = ids.size
+    ? await prisma.profile.findMany({ where: { id: { in: [...ids] } }, select: PROFILE_CARD })
+    : [];
+  const byId = new Map(profiles.map((p) => [p.id, p]));
+  list.forEach((g) => {
+    g.host = byId.get(String(g.host)) || null;
+    g.players = jsonArray(g.players).map((p) =>
+      p && p.profileId ? { ...p, profileId: byId.get(String(p.profileId)) || null } : p,
     );
+  });
+  return games;
+}
 
-    const game = await LudoGame.findOneAndUpdate(
-      { gameId },
-      {
-        stateVersion: Math.max(incomingVersion, existingGame?.stateVersion || 0),
-        gameId,
-        host: hostId,
-        players: sanitizedPlayers,
-        currentPlayer:
-          currentPlayer !== undefined
-            ? currentPlayer
-            : existingGame?.currentPlayer || 0,
-        diceValue:
-          diceValue !== undefined ? diceValue : existingGame?.diceValue || 0,
-        gameStarted:
-          gameStarted !== undefined
-            ? gameStarted
-            : existingGame?.gameStarted || false,
-        gameEnded:
-          gameEnded !== undefined
-            ? gameEnded
-            : existingGame?.gameEnded || false,
-        winners: sanitizedWinners || existingGame?.winners || [],
-        selectedPlayerCount:
-          selectedPlayerCount || existingGame?.selectedPlayerCount || 4,
-        lastUpdated: new Date(),
-      },
-      {
-        upsert: true,
-        new: true,
-        runValidators: true,
-        setDefaultsOnInsert: true,
-      },
-    );
-
-    return res.status(200).json({
-      success: true,
-      message: "Game state saved successfully",
-      game,
-    });
-  } catch (error) {
-    console.error("Error saving game state:", error);
-    if (error.code === 11000) {
-      // Duplicate key error (gameId already exists)
-      return res.status(409).json({
-        success: false,
-        message: "Game with this ID already exists",
-      });
-    }
-    return res.status(500).json({
-      success: false,
-      message: "Internal server error",
-      error: error.message,
-    });
-  }
-};
+// The socket server hosts every game and saves it on each change, so client
+// snapshots are no longer written (an older app version must not be able to
+// overwrite the server's board). Kept so those versions don't see errors.
+exports.saveGameState = async (req, res) =>
+  res.status(200).json({
+    success: true,
+    ignored: true,
+    message: "Ludo games are saved by the server",
+  });
 
 // Get game state by gameId
 exports.getGameState = async (req, res, next) => {
@@ -148,9 +46,8 @@ exports.getGameState = async (req, res, next) => {
       });
     }
 
-    const game = await LudoGame.findOne({ gameId })
-      .populate("host", "fullName profilePic coverPic")
-      .populate("players.profileId", "fullName profilePic coverPic");
+    const game = await prisma.ludoGame.findUnique({ where: { gameId: String(gameId) } });
+    if (game) await populateGames([game]);
 
     if (!game) {
       return res.status(404).json({
@@ -186,14 +83,18 @@ exports.getUserGames = async (req, res, next) => {
     }
 
     // Find games where user is host or player
-    const games = await LudoGame.find({
-      $or: [{ host: profileId }, { "players.profileId": profileId }],
-      gameEnded: false, // Only return active games
-    })
-      .populate("host", "fullName profilePic coverPic")
-      .populate("players.profileId", "fullName profilePic coverPic")
-      .sort({ lastUpdated: -1 })
-      .limit(50);
+    const games = await prisma.ludoGame.findMany({
+      where: {
+        OR: [
+          { host: String(profileId) },
+          { playerProfileIds: { array_contains: String(profileId) } },
+        ],
+        gameEnded: false, // Only return active games
+      },
+      orderBy: { lastUpdated: "desc" },
+      take: 50,
+    });
+    await populateGames(games);
 
     return res.status(200).json({
       success: true,
@@ -210,9 +111,16 @@ exports.getUserGames = async (req, res, next) => {
   }
 };
 
-// Leave a game and remove the authenticated user's persisted match data.
-// A host leaving ends the room; a guest leaving only vacates their own seat.
-exports.leaveGame = async (req, res, next) => {
+// Leave a game. The game host applies it to the live board too: a host
+// leaving ends the game for everyone, a guest hands their seat to the computer.
+const leaveThroughHost = async (gameId, profileId) => {
+  const result = await ludoSocket.dispatch("leave", gameId, profileId);
+  if (result?.ok) return { found: true, removed: Boolean(result.removed) };
+  if (result?.error === "not_found") return { found: false, removed: false };
+  throw new Error(result?.message || "Ludo game host unavailable");
+};
+
+exports.leaveGame = async (req, res) => {
   try {
     const { gameId } = req.body || {};
     const profileId = req.profile?._id;
@@ -231,47 +139,12 @@ exports.leaveGame = async (req, res, next) => {
       });
     }
 
-    const game = await LudoGame.findOne({ gameId });
-    if (!game) {
-      return res.status(200).json({
-        success: true,
-        message: "Game data is already removed",
-      });
-    }
-
-    if (String(game.host) === String(profileId)) {
-      await LudoGame.deleteOne({ gameId });
-      return res.status(200).json({
-        success: true,
-        gameRemoved: true,
-        message: "Game data removed successfully",
-      });
-    }
-
-    let playerRemoved = false;
-    game.players.forEach((player, index) => {
-      if (player?.profileId && String(player.profileId) === String(profileId)) {
-        player.profileId = null;
-        player.name = `Player ${index + 1}`;
-        player.avatar = null;
-        player.cover = null;
-        player.isActive = false;
-        player.isOffline = false;
-        player.isBot = false;
-        playerRemoved = true;
-      }
-    });
-
-    if (playerRemoved) {
-      game.lastUpdated = new Date();
-      await game.save();
-    }
-
+    const { found, removed } = await leaveThroughHost(gameId, profileId);
     return res.status(200).json({
       success: true,
-      gameRemoved: false,
-      playerRemoved,
-      message: "Player data removed successfully",
+      gameRemoved: removed,
+      playerRemoved: found && !removed,
+      message: found ? "You left the game" : "Game data is already removed",
     });
   } catch (error) {
     console.error("Error leaving Ludo game:", error);
@@ -284,7 +157,7 @@ exports.leaveGame = async (req, res, next) => {
 };
 
 // Delete game (only host can delete)
-exports.deleteGame = async (req, res, next) => {
+exports.deleteGame = async (req, res) => {
   try {
     const { gameId } = req.body || req.query;
     const profileId = req.profile?._id;
@@ -303,7 +176,7 @@ exports.deleteGame = async (req, res, next) => {
       });
     }
 
-    const game = await LudoGame.findOne({ gameId });
+    const game = await prisma.ludoGame.findUnique({ where: { gameId: String(gameId) } });
 
     if (!game) {
       return res.status(404).json({
@@ -320,7 +193,8 @@ exports.deleteGame = async (req, res, next) => {
       });
     }
 
-    await LudoGame.deleteOne({ gameId });
+    await leaveThroughHost(gameId, profileId);
+    await prisma.ludoGame.deleteMany({ where: { gameId: String(gameId) } });
 
     return res.status(200).json({
       success: true,
@@ -344,10 +218,10 @@ exports.cleanupOldGames = async (req, res, next) => {
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    const result = await LudoGame.deleteMany({
-      gameEnded: true,
-      lastUpdated: { $lt: thirtyDaysAgo },
+    const deleted = await prisma.ludoGame.deleteMany({
+      where: { gameEnded: true, lastUpdated: { lt: thirtyDaysAgo } },
     });
+    const result = { deletedCount: deleted.count };
 
     return res.status(200).json({
       success: true,

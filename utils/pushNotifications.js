@@ -8,44 +8,25 @@ const admin = require('firebase-admin');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
-const Profile = require('../models/Profile');
-const config = require('../config/config.json');
+const { prisma, jsonArray, editProfileJsonArray, toId } = require('./db');
+
+/** Profile by its id or its User id (the old { $or: [{ _id }, { user }] } lookup). */
+const findProfileByIdOrUser = (id, select) => {
+  const key = toId(id);
+  return prisma.profile.findFirst({ where: { OR: [{ id: key }, { user: key }] }, select });
+};
 const { getIncomingCallAlertForProfile } = require('./ringtone');
 const { messagePreview } = require('./messagePreview');
+const { resolvePushImageUrl, lookupSenderImage } = require('./pushImage');
+const { isProfileFocused } = require('../sockets/presence');
 
-/**
- * Push providers download the image themselves, so it must be an absolute
- * http(s) URL. Relative paths resolve against the web app; the generic default
- * avatar is dropped because it adds nothing to the notification.
- * @param {string} raw
- * @returns {string} absolute URL, or '' when there is no usable image
- */
-function resolvePushImageUrl(raw) {
-  const s = String(raw || '').trim();
-  if (!s || s === config?.defaultProfile) return '';
-  if (/^https?:\/\//i.test(s)) return s;
-  const base = process.env.CLIENT_URL || process.env.FRONTEND_URL;
-  if (!base || !s.startsWith('/')) return '';
-  try {
-    return new URL(s, base).toString();
-  } catch (_e) {
-    return '';
-  }
-}
-
-/** Profile picture of the notification's sender (data.senderId), if any. */
-async function lookupSenderImage(data = {}) {
-  const senderId = data.senderId || data.fromId;
-  if (!senderId) return '';
-  try {
-    const sender = await Profile.findOne({
-      $or: [{ _id: senderId }, { user: senderId }],
-    }).select('profilePic');
-    return resolvePushImageUrl(sender?.profilePic);
-  } catch (_e) {
-    return '';
-  }
-}
+// Calls still ring through push, and `force` (test pushes) always sends;
+// anything else is skipped while the user has the app focused, since they
+// see it in-app already.
+const skipWhileFocused = (profileId, notification = {}) =>
+  notification.force !== true &&
+  notification.data?.type !== 'incoming_call' &&
+  isProfileFocused(profileId);
 
 function ensureFirebaseAdminInitialized() {
   if (admin.apps && admin.apps.length > 0) return;
@@ -156,11 +137,15 @@ async function removeStaleDeviceTokens(profileId, invalidTokens = []) {
   }
 
   try {
-    const result = await Profile.updateOne(
-      { $or: [{ _id: profileId }, { user: profileId }] },
-      { $pullAll: { deviceTokens: tokens } },
-    );
-    const removed = Number(result?.modifiedCount || 0);
+    const owner = await findProfileByIdOrUser(profileId, { id: true });
+    let removed = 0;
+    if (owner) {
+      await editProfileJsonArray(owner.id, 'deviceTokens', (list) => {
+        const next = list.filter((t) => !tokens.includes(String(t)));
+        removed = next.length !== list.length ? 1 : 0;
+        return next;
+      });
+    }
     if (removed > 0) {
       console.warn('[push] removed stale FCM tokens from profile', {
         profileId,
@@ -195,14 +180,35 @@ function sanitizeFcmDataKeys(data) {
 }
 
 /**
- * iOS only renders an attachment through a Notification Service Extension;
- * `mutable-content` lets that extension run, otherwise the alert shows as text.
- * @param {string} imageUrl
+ * Notification from a person (has their avatar). Android gets it data-only:
+ * a `notification` payload is drawn by the OS while the app is backgrounded,
+ * which shows the app logo and the avatar as a big picture. Data-only always
+ * reaches ConnectFirebaseMessagingService, which shows the avatar as the large
+ * icon. iOS keeps a normal alert; `mutable-content` lets the Notification
+ * Service Extension attach the image.
+ * @param {{ tokens: string[], title: string, body: string, data: Record<string,string>, imageUrl: string, channelId: string, ttl?: number }} opts
  */
-function apnsImageConfig(imageUrl) {
+function avatarMulticastPayload({ tokens, title, body, data, imageUrl, channelId, ttl }) {
   return {
+    tokens,
+    data: { ...data, title, body, image: imageUrl, channelId },
+    android: {
+      priority: 'high',
+      directBootOk: true,
+      ...(ttl ? { ttl } : {}),
+    },
     apns: {
-      payload: { aps: { 'mutable-content': 1 } },
+      headers: {
+        'apns-priority': '10',
+        'apns-push-type': 'alert',
+      },
+      payload: {
+        aps: {
+          alert: { title, body },
+          sound: 'default',
+          'mutable-content': 1,
+        },
+      },
       fcmOptions: { imageUrl },
     },
   };
@@ -437,54 +443,32 @@ async function sendPushToTokens(tokens = [], notification = {}) {
    }
   }
 
-  const channelId = String(notification.channelId || EXPO_DEFAULT_ANDROID_CHANNEL_ID);
-  /** missed_call also stops a call still ringing natively on Android
-   *  (ConnectFirebaseMessagingService). With a `notification` payload the OS
-   *  draws it itself while the app is in the background, the service never
-   *  sees it, and the ringtone kept playing after the caller hung up.
-   *  Data-only always reaches the service, which then shows the notification. */
-  const payload = stringData.type === 'missed_call'
-    ? {
-      data: { ...stringData, title: titleStr, body: bodyStr, channelId },
+  const fcmChannelId = String(notification.channelId || EXPO_DEFAULT_ANDROID_CHANNEL_ID);
+  const payload = imageUrl
+    ? avatarMulticastPayload({
+      tokens: fcmTokens,
+      title: titleStr,
+      body: bodyStr,
+      data: stringData,
+      imageUrl,
+      channelId: fcmChannelId,
+    })
+    : {
+      notification: {
+        title: titleStr,
+        body: bodyStr,
+      },
+      data: stringData,
       tokens: fcmTokens,
       android: {
         priority: 'high',
-        ttl: 60 * 60 * 1000,
         directBootOk: true,
-      },
-      apns: {
-        headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
-        payload: {
-          aps: {
-            alert: { title: titleStr, body: bodyStr },
-            sound: 'default',
-            ...(imageUrl ? { 'mutable-content': 1 } : {}),
-          },
+        notification: {
+          channelId: fcmChannelId,
+          sound: 'default',
         },
-        ...(imageUrl ? { fcmOptions: { imageUrl } } : {}),
       },
-    }
-    : {
-   notification: {
-     title: notification.title || 'Notification',
-     body: notificationBody,
-     ...(imageUrl ? { imageUrl } : {}),
-    },
-   data: stringData,
-   tokens: fcmTokens,
-   android: {
-     priority: 'high',
-     directBootOk: true,
-     notification: {
-       channelId,
-       sound: 'default',
-       // Android 7 has no channels: sound and heads-up come from here.
-       priority: 'high',
-       ...(imageUrl ? { imageUrl } : {}),
-     },
-   },
-   ...(imageUrl ? apnsImageConfig(imageUrl) : {}),
-  };
+    };
 
   try {
    const res = await admin.messaging().sendEachForMulticast(payload);
@@ -544,10 +528,11 @@ async function sendPushToTokens(tokens = [], notification = {}) {
 async function sendPushToProfile(profileId, notification = {}) {
 
   if (!profileId) return { successCount: 0, failureCount: 0 };
-  const profile = await Profile.findOne({
-    $or: [{ _id: profileId }, { user: profileId }],
-  }).select('deviceTokens');
-  const tokens = profile?.deviceTokens || [];
+  const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
+  if (skipWhileFocused(profile?.id || profileId, notification)) {
+    return { successCount: 0, failureCount: 0, skipped: 'focused' };
+  }
+  const tokens = jsonArray(profile?.deviceTokens);
 
   let nextNotification = notification;
   if (notification?.data?.type !== 'incoming_call' && !notification.image && tokens.length > 0) {
@@ -600,50 +585,54 @@ async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) 
     console.warn('[firebase] Skipping chat FCM send because Firebase Admin is not initialized for this process.');
     return { successCount: 0, failureCount: fcmTokens.length };
   }
+  const chatChannelId = 'messages_chat_peek_v3';
   try {
-    const res = await admin.messaging().sendEachForMulticast({
-      tokens: fcmTokens,
-      // Keep the notification at the top level as well as in the Android
-      // config. This is the canonical FCM display payload and lets Android
-      // render the notification when the app process was swiped away.
-      notification: {
+    const res = await admin.messaging().sendEachForMulticast(imageUrl
+      ? avatarMulticastPayload({
+        tokens: fcmTokens,
         title: title || 'Message',
         body: body || ' ',
-        ...(imageUrl ? { imageUrl } : {}),
-      },
-      data,
-      android: {
-        priority: 'high',
+        data,
+        imageUrl,
+        channelId: chatChannelId,
         ttl: 60 * 60 * 1000,
-        directBootOk: true,
+      })
+      : {
+        tokens: fcmTokens,
+        // Keep the notification at the top level as well as in the Android
+        // config. This is the canonical FCM display payload and lets Android
+        // render the notification when the app process was swiped away.
         notification: {
           title: title || 'Message',
           body: body || ' ',
-          channelId: 'messages_chat_peek_v3',
-          // Android 7 has no channels: without these the message is silent.
-          sound: 'default',
+        },
+        data,
+        android: {
           priority: 'high',
-          ...(imageUrl ? { imageUrl } : {}),
-        },
-      },
-      apns: {
-        headers: {
-          'apns-priority': '10',
-          'apns-push-type': 'alert',
-        },
-        payload: {
-          aps: {
-            alert: {
-              title: title || 'Message',
-              body: body || ' ',
-            },
-            sound: 'default',
-            ...(imageUrl ? { 'mutable-content': 1 } : {}),
+          ttl: 60 * 60 * 1000,
+          directBootOk: true,
+          notification: {
+            title: title || 'Message',
+            body: body || ' ',
+            channelId: chatChannelId,
           },
         },
-        ...(imageUrl ? { fcmOptions: { imageUrl } } : {}),
-      },
-    });
+        apns: {
+          headers: {
+            'apns-priority': '10',
+            'apns-push-type': 'alert',
+          },
+          payload: {
+            aps: {
+              alert: {
+                title: title || 'Message',
+                body: body || ' ',
+              },
+              sound: 'default',
+            },
+          },
+        },
+      });
     console.log('[FCM chat] Android notification + data, APNs alert multicast', {
       tokens: fcmTokens.length,
       successCount: res.successCount,
@@ -801,10 +790,8 @@ async function sendDataPushToTokens(tokens = [], data = {}) {
  */
 async function sendDataPushToProfile(profileId, data = {}) {
   if (!profileId) return { successCount: 0, failureCount: 0 };
-  const profile = await Profile.findOne({
-    $or: [{ _id: profileId }, { user: profileId }],
-  })
-  const tokens = profile?.deviceTokens || [];
+  const profile = await findProfileByIdOrUser(profileId, { deviceTokens: true });
+  const tokens = jsonArray(profile?.deviceTokens);
   return sendDataPushToTokens(tokens, data);
 }
 
@@ -842,10 +829,11 @@ async function sendChatMessageDataPush(receiverId, payload) {
     image: imageUrl,
   });
 
-  const profile = await Profile.findOne({
-    $or: [{ _id: receiverId }, { user: receiverId }],
-  }).select('deviceTokens');
-  const tokens = profile?.deviceTokens || [];
+  const profile = await findProfileByIdOrUser(receiverId, { id: true, deviceTokens: true });
+  if (skipWhileFocused(profile?.id || receiverId, { data })) {
+    return { successCount: 0, failureCount: 0, skipped: 'focused' };
+  }
+  const tokens = jsonArray(profile?.deviceTokens);
 
   if (!tokens.length) {
     console.warn('[FCM chat] no deviceTokens on profile; client must POST /api/notification/token/register', {

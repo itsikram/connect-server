@@ -1,4 +1,4 @@
-const MonetizationSettings = require("../models/MonetizationSettings");
+const { prisma } = require("../utils/db");
 const {
   DEFAULT_FEATURE_FLAGS,
   FEATURE_FLAG_NAMES,
@@ -25,7 +25,7 @@ const settingsDefaults = () => ({
 });
 
 const serialize = (settings) => {
-  const raw = settings?.toObject ? settings.toObject() : settings;
+  const raw = settings;
   const defaults = settingsDefaults();
   const rawFlags = raw?.featureFlags instanceof Map
     ? Object.fromEntries(raw.featureFlags.entries())
@@ -43,11 +43,11 @@ const serialize = (settings) => {
 };
 
 const getOrCreate = async () =>
-  MonetizationSettings.findOneAndUpdate(
-    { singletonKey: "default" },
-    { $setOnInsert: settingsDefaults() },
-    { new: true, upsert: true, setDefaultsOnInsert: true },
-  );
+  prisma.monetizationSettings.upsert({
+    where: { singletonKey: "default" },
+    create: settingsDefaults(),
+    update: {},
+  });
 
 const validatePayload = (payload) => {
   const flags = payload.featureFlags;
@@ -142,20 +142,38 @@ const updateMonetizationSettings = async (req, res, next) => {
       payout: nextSettings.payout,
       updatedByAdminId: nextSettings.updatedByAdminId,
     };
-    const saved = await MonetizationSettings.findOneAndUpdate(
-      { singletonKey: "default" },
-      { $set: settingsToSave },
-      { new: true, runValidators: true },
-    );
+    const saved = await prisma.monetizationSettings.update({
+      where: { singletonKey: "default" },
+      data: settingsToSave,
+    });
+    flagsCache = null;
     return res.json({ success: true, settings: serialize(saved) });
   } catch (error) {
     return next(error);
   }
 };
 
+// Feature flags read on hot paths (route gates) are cached briefly; an admin
+// update clears the cache right away.
+const FLAGS_CACHE_MS = 10000;
+let flagsCache = null;
+
+const loadFeatureFlags = async () => {
+  if (flagsCache && Date.now() - flagsCache.at < FLAGS_CACHE_MS) return flagsCache.flags;
+  try {
+    const settings = await prisma.monetizationSettings.findUnique({ where: { singletonKey: "default" } });
+    const flags = serialize(settings).featureFlags;
+    flagsCache = { at: Date.now(), flags };
+    return flags;
+  } catch (error) {
+    console.error("Unable to load feature flags:", error);
+    return getFeatureFlags();
+  }
+};
+
 const getPublicMonetizationConfig = async (_req, res) => {
   try {
-    const settings = await MonetizationSettings.findOne({ singletonKey: "default" }).lean();
+    const settings = await prisma.monetizationSettings.findUnique({ where: { singletonKey: "default" } });
     const serialized = serialize(settings);
     return res.json({
       featureFlags: serialized.featureFlags,
@@ -182,4 +200,5 @@ module.exports = {
   getMonetizationSettings,
   updateMonetizationSettings,
   getPublicMonetizationConfig,
+  loadFeatureFlags,
 };

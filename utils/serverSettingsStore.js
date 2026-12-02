@@ -1,6 +1,6 @@
 // Which live servers the web and Expo clients use. Saved from the admin panel
 // in the shared database, so every live server hands out the same list.
-const ServerSettings = require("../models/ServerSettings");
+const { prisma } = require("./db");
 
 const CACHE_TTL_MS = 15000;
 const MODES = ["multi", "single"];
@@ -80,7 +80,9 @@ async function loadServerSettings({ fresh = false } = {}) {
     return cache.settings;
   }
   try {
-    const row = await ServerSettings.findOne({ singletonKey: "default" }).lean();
+    const row = await prisma.serverSettings.findUnique({
+      where: { singletonKey: "default" },
+    });
     cache = { at: Date.now(), settings: fromRow(row) };
   } catch (error) {
     // Database hiccup: keep handing out the last known list.
@@ -150,11 +152,11 @@ async function updateServerSettings(body) {
     strategy: next.strategy,
     downCooldownSeconds: next.downCooldownSeconds,
   };
-  await ServerSettings.findOneAndUpdate(
-    { singletonKey: "default" },
-    { $set: data },
-    { upsert: true, setDefaultsOnInsert: true },
-  );
+  await prisma.serverSettings.upsert({
+    where: { singletonKey: "default" },
+    create: { singletonKey: "default", ...data },
+    update: data,
+  });
   cache = { at: 0, settings: null };
   return loadServerSettings({ fresh: true });
 }

@@ -3,8 +3,7 @@
  * Handles connect location queries and analysis
  */
 
-const Profile = require("../../models/Profile");
-const Relationship = require("../../models/Relationship");
+const { prisma, populated, toId } = require("../../utils/db");
 const {
   translate,
   getTranslations,
@@ -139,6 +138,20 @@ function isValidLocation(latitude, longitude) {
 }
 
 /**
+ * Ids (from `profileIds`) of profiles that turned off "share my location".
+ * A profile without a settings row shares, as the setting defaults to on.
+ */
+async function locationHiddenIds(profileIds) {
+  const ids = profileIds.map(String).filter(Boolean);
+  if (!ids.length) return new Set();
+  const rows = await prisma.setting.findMany({
+    where: { profile: { in: ids }, isShareLocation: false },
+    select: { profile: true },
+  });
+  return new Set(rows.map((row) => String(row.profile)));
+}
+
+/**
  * Get connects' locations based on user's location
  * @param {object} userProfile - User's profile object
  * @param {number} latitude - User's latitude
@@ -157,11 +170,11 @@ async function getConnectsLocations(
 
   // Validate coordinates
   if (!isValidLocation(latitude, longitude)) {
-    throw {
+    throw Object.assign(new Error(translate("invalidLocation", lang)), {
       error: true,
-      message: translate("invalidLocation", lang),
+      status: 400,
       code: "INVALID_LOCATION",
-    };
+    });
   }
 
   // Check if user has connects
@@ -179,29 +192,40 @@ async function getConnectsLocations(
   }
 
   // Fetch connects with their location data
-  const connectsData = await Profile.find({
-    _id: { $in: userProfile.connects },
-  })
-    .select([
-      "fullName",
-      "displayName",
-      "profilePic",
-      "lastLocation",
-      "presentAddress",
-      "permanentAddress",
-      "username",
-    ])
-    .populate({
-      path: "user",
-      select: ["firstName", "surname"],
-    });
+  const connectIds = userProfile.connects.map(toId).filter(Boolean);
+  const ownId = toId(userProfile);
+  const connectsData = populated(
+    await prisma.profile.findMany({
+      where: { id: { in: connectIds } },
+      select: {
+        id: true,
+        fullName: true,
+        displayName: true,
+        profilePic: true,
+        lastLocation: true,
+        presentAddress: true,
+        permanentAddress: true,
+        username: true,
+        user: true,
+        userDoc: { select: { id: true, firstName: true, surname: true } },
+      },
+    }),
+    "user",
+  );
+  const hidden = await locationHiddenIds(connectIds);
+  connectsData.forEach((connect) => {
+    if (hidden.has(String(connect.id))) connect.lastLocation = null;
+  });
 
-  const relationshipRows = await Relationship.find({
-    $or: [
-      { userA: userProfile._id, userB: { $in: userProfile.connects } },
-      { userB: userProfile._id, userA: { $in: userProfile.connects } },
-    ],
-  }).select("userA userB relationType");
+  const relationshipRows = await prisma.relationship.findMany({
+    where: {
+      OR: [
+        { userA: ownId, userB: { in: connectIds } },
+        { userB: ownId, userA: { in: connectIds } },
+      ],
+    },
+    select: { userA: true, userB: true, relationType: true },
+  });
   const relationshipMap = new Map();
   relationshipRows.forEach((row) => {
     const otherId = String(row.userA) === String(userProfile._id)
@@ -393,6 +417,7 @@ module.exports = {
   getDirectionName,
   categorizeDistance,
   isValidLocation,
+  locationHiddenIds,
   getConnectsLocations,
   formatAIResponse,
 };

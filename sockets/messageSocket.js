@@ -1,51 +1,200 @@
 const validDriveAttachment = require('../utils/personalDriveMessage');
-const { isValidObjectId } = require("mongoose");
-const Message = require("../models/Message");
-const Profile = require("../models/Profile");
+const { prisma, isValidId: isValidObjectId, populated } = require("../utils/db");
+const { profileIdOf } = require("./socketAuth");
 const checkIsActive = require("../utils/checkIsActive");
 const updateLastActive = require("../utils/updateLastActive");
 const axios = require("axios");
-const { listHasId } = require("../utils/ids");
 
 const { sendDataPushToProfile } = require("../utils/pushNotifications");
 const { notifyNewChatMessage } = require("../utils/chatNotifications");
+const {
+  deliverPending,
+  deliverIfReceiverOnline,
+  markDelivered,
+  markDeliveredWithSeen,
+} = require("../utils/messageStatus");
 const { senderDisplayName } = require("../utils/messagePreview");
-const { editMessage, MessageEditError } = require("../utils/messageEdit");
 const config = require("../config/config.json");
+const {
+  isSecureRequest,
+  isSecureMessage,
+  prepareSecureContent,
+  createSecureMessage,
+  withSecureState,
+  deleteSecureContent,
+} = require("../utils/secureMessages");
+const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
+const { findConversationPage, latestMessageIdsByPeer } = require("../utils/conversationPage");
+const { createConnectCache, createThrottledWriter } = require("../utils/emotionRelay");
 
+// Message rows with `parent` populated (Mongoose .populate("parent")).
+const findMessageWithParent = async (where) =>
+  populated(await prisma.message.findFirst({ where, include: { parentDoc: true } }), "parent");
+const findMessage = async (id) =>
+  (isValidObjectId(id) ? prisma.message.findUnique({ where: { id: String(id) } }) : null);
+// Newest-first page of a conversation, read in index order (utils/conversationPage.js).
+const findConversationPageWithParent = async (a, b, { skip, take }) =>
+  populated(await findConversationPage(a, b, { skip, take, include: { parentDoc: true } }), "parent");
+// Sender profile sent along with a new message to the receiver, who may be a
+// stranger: public fields only (no tokens, location, addresses or account data).
+const SENDER_PROFILE_SELECT = {
+  id: true,
+  fullName: true,
+  displayName: true,
+  username: true,
+  nickname: true,
+  profilePic: true,
+  isVerified: true,
+  isOfficial: true,
+  isActive: true,
+  lastActive: true,
+  user: true,
+  userDoc: { select: { id: true, firstName: true, surname: true } },
+};
+const findSenderProfile = async (senderId) =>
+  populated(
+    await prisma.profile.findUnique({ where: { id: String(senderId) }, select: SENDER_PROFILE_SELECT }),
+    "user",
+  );
+// A reply's parent must be a message of the same conversation; any other id
+// would hand the sender someone else's message.
+const findReplyParent = async (parent, a, b) =>
+  parent && isValidObjectId(parent)
+    ? prisma.message.findFirst({
+        where: {
+          id: String(parent),
+          OR: [
+            { senderId: String(a), receiverId: String(b) },
+            { senderId: String(b), receiverId: String(a) },
+          ],
+        },
+        select: { id: true },
+      })
+    : null;
+
+// emotion_change: connect lists cached across sockets, "last emotion"
+// writes coalesced per profile (see utils/emotionRelay.js).
+const emotionConnectCache = createConnectCache({
+  load: async (senderId) => {
+    if (!isValidObjectId(senderId)) return [];
+    const rows = await prisma.profileConnect.findMany({
+      where: { profile: String(senderId) },
+      select: { connect: true },
+    });
+    return rows.map((row) => row.connect);
+  },
+});
+const emotionProfileWriter = createThrottledWriter({
+  write: (senderId, data) => prisma.profile.update({ where: { id: senderId }, data }),
+  onError: (senderId, error) =>
+    console.error("Failed to persist emotion profile:", senderId, error?.message || error),
+});
 
 module.exports = function messageSocket(io, socket, profileId) {
+  const me = String(profileId || "");
+  // Chat rooms are the sorted pair of the two profile ids ("a_b"). A socket
+  // may only join or read a room it is part of; anything else let any user
+  // listen in on, or load, other people's conversations.
+  const isOwnChatRoom = (roomId) => {
+    if (typeof roomId !== "string" || !me) return false;
+    const ids = roomId.split("_");
+    return ids.length === 2 && ids.every(isValidObjectId) && ids.includes(me);
+  };
+  const roomWith = (otherId) => [me, String(otherId)].sort().join("_");
+  // The other profile of one of my 1:1 rooms (already checked by isOwnChatRoom).
+  const peerOfRoom = (roomId) =>
+    isOwnChatRoom(roomId) ? roomId.split("_").find((id) => id !== me) || null : null;
+
+  // Delivery status (utils/messageStatus.js): messages waiting for this
+  // profile count as delivered once its app is open - when this socket
+  // connects in the foreground and whenever the app returns to it.
+  if (me) {
+    const startsAway =
+      String(socket.handshake?.query?.presence || socket.handshake?.auth?.presence || "") === "away";
+    if (!startsAway) deliverPending(io, me);
+    socket.on("presence:active", () => {
+      deliverPending(io, me);
+    });
+  }
+
+  // The app confirms messages it received while open ({ messageIds }), or
+  // asks for everything pending (no ids) when it opens.
+  socket.on("markDelivered", async (payload = {}, ack) => {
+    const respond = (data) => {
+      if (typeof ack === "function") {
+        try {
+          ack(data);
+        } catch (_e) {
+          /* client went away */
+        }
+      }
+    };
+    try {
+      if (!me) return respond({ ok: false, count: 0 });
+      const ids = Array.isArray(payload?.messageIds)
+        ? payload.messageIds
+        : payload?.messageId
+          ? [payload.messageId]
+          : null;
+      const result = ids
+        ? await markDelivered(io, { receiverId: me, messageIds: ids })
+        : await deliverPending(io, me);
+      respond({ ok: true, count: result.count, messageIds: result.messageIds });
+    } catch (error) {
+      console.error("markDelivered failed:", error?.message || error);
+      respond({ ok: false, count: 0 });
+    }
+  });
+
   // Room management for real-time messaging
   socket.on("joinRoom", (roomId) => {
-    console.log(`User ${profileId} joining room: ${roomId}`);
+    if (!isOwnChatRoom(roomId)) return;
     socket.join(roomId);
   });
 
   socket.on("leaveRoom", (roomId) => {
-    console.log(`User ${profileId} leaving room: ${roomId}`);
+    if (typeof roomId !== "string" || roomId === me) return;
     socket.leave(roomId);
   });
 
   socket.on("fetchMessages", async () => {
     let profileContacts = [];
-    let myProfile = await Profile.findOne({ _id: profileId }).populate(
-      "connects",
-    );
+    if (!isValidObjectId(profileId)) return;
+    const myProfileRow = await prisma.profile.findUnique({
+      where: { id: String(profileId) },
+      // Push tokens and browser ids belong to the connect, not to us.
+      select: {
+        id: true,
+        connects: {
+          select: {
+            connectDoc: {
+              omit: { deviceTokens: true, browserIds: true, webPushSubscriptions: true, pendingConnectRelations: true, settings: true },
+            },
+          },
+        },
+      },
+    });
 
-    if (!myProfile) return;
+    if (!myProfileRow) return;
+    const myProfile = {
+      connects: myProfileRow.connects.map((c) => c.connectDoc).filter(Boolean),
+    };
     if (myProfile?.connects !== null) {
-      for (const connectProfile of myProfile.connects) {
-        // Only fetch the most recent message from each connect
-        // and mark it as 'fromInitialLoad' so frontend doesn't show notification
-        const messages = await Message.find({
-          senderId: connectProfile._id,
-          receiverId: profileId,
-        })
-          .limit(1)
-          .sort({ timestamp: -1 });
-
+      // Only the most recent message each connect sent to this profile, read
+      // in one query (not one per connect), marked as 'fromInitialLoad' so
+      // frontend doesn't show notification
+      const latestIds = await latestMessageIdsByPeer(String(profileId), "received");
+      const latestRows = latestIds.length
+        ? await prisma.message.findMany({ where: { id: { in: latestIds } } })
+        : [];
+      const latestBySender = new Map();
+      for (const row of latestRows) {
+        if (!latestBySender.has(row.senderId)) latestBySender.set(row.senderId, row);
+      }
+      myProfile.connects.forEach((connectProfile) => {
+        const latest = latestBySender.get(connectProfile.id);
         // Add flag to indicate these are from initial load (not real-time)
-        const messagesWithFlag = messages.map((msg) => ({
+        const messagesWithFlag = (latest ? [latest] : []).map((msg) => ({
           ...(msg.toObject ? msg.toObject() : msg),
           fromInitialLoad: true,
         }));
@@ -54,61 +203,50 @@ module.exports = function messageSocket(io, socket, profileId) {
           person: connectProfile,
           messages: messagesWithFlag,
         });
-      }
+      });
       // Emit as 'initialMessages' to distinguish from real-time 'newMessageToUser'
       // Frontend should NOT show notifications for messages with fromInitialLoad flag
       io.to(profileId).emit("initialMessages", profileContacts);
     }
   });
 
-  socket.on("startChat", async ({ user1, user2 }) => {
-    const room = [user1, user2].sort().join("_"); // Ensures consistent room ID
-    socket.join(room);
+  socket.on("startChat", async ({ user1, user2 } = {}) => {
+    try {
+      const ids = [String(user1 || ""), String(user2 || "")];
+      if (!ids.includes(me)) return;
+      const otherId = ids[0] === me ? ids[1] : ids[0];
+      if (!isValidObjectId(otherId)) return;
+      const room = roomWith(otherId); // Ensures consistent room ID
+      socket.join(room);
 
-    const messages = await Message.find({
-      $or: [
-        { senderId: user1, receiverId: user2 },
-        { senderId: user2, receiverId: user1 },
-      ],
-    })
-      .sort({ timestamp: -1 })
-      .limit(20)
-      .populate("parent");
-    socket.emit("previousMessages", messages.reverse());
-    socket.emit("roomJoined", { room });
+      const messages = await withSecureState(
+        await findConversationPageWithParent(me, otherId, { take: 20 }),
+      );
+      socket.emit("previousMessages", messages.reverse());
+      socket.emit("roomJoined", { room });
+    } catch (error) {
+      console.error("startChat failed:", error?.message || error);
+    }
   });
 
-  socket.on("loadMessages", async ({ myId, connectId, skip }) => {
+  socket.on("loadMessages", async ({ connectId, skip } = {}) => {
     let limit = 20;
+    if (!me || !isValidObjectId(connectId)) return;
     if (skip < 1) {
       return io
-        .to(myId)
+        .to(me)
         .emit("loadMessages", { loadedMessages: [], hasNewMessage: false });
     }
-    const loadedMessages = await Message.find({
-      $or: [
-        { senderId: myId, receiverId: connectId },
-        { senderId: connectId, receiverId: myId },
-      ],
-    })
-      .skip(skip)
-      .limit(limit)
-      .sort({ timestamp: -1 })
-      .populate("parent");
-    let messagesLeft = await Message.find({
-      $or: [
-        { senderId: myId, receiverId: connectId },
-        { senderId: connectId, receiverId: myId },
-      ],
-    })
-      .skip(skip)
-      .limit(limit)
-      .sort({ timestamp: -1 });
+    const loadedMessages = await withSecureState(
+      await findConversationPageWithParent(me, connectId, { skip: Number(skip) || 0, take: limit }),
+    );
+    // (Same skip as above, as before: true whenever this page had rows.)
+    let messagesLeft = loadedMessages;
     let hasNewMessage = messagesLeft.length < 1 ? false : true;
     let msgList = loadedMessages.reverse();
     // Note: loadMessages is for pagination, not for initial notifications
     return io
-      .to(myId)
+      .to(me)
       .emit("loadMessages", { loadedMessages: msgList, hasNewMessage });
   });
 
@@ -116,47 +254,29 @@ module.exports = function messageSocket(io, socket, profileId) {
     "fetchOldMessages",
     async ({ room, userId, page, limit, beforeTimestamp }) => {
       try {
-        console.log("fetchOldMessages received:", {
-          room,
-          userId,
-          page,
-          limit,
-          beforeTimestamp,
-        });
+        if (!isOwnChatRoom(room)) {
+          socket.emit("oldMessages", []);
+          return;
+        }
 
         // Parse the room to get both user IDs
         const [user1, user2] = room.split("_");
 
-        // Build query for messages between these users before the given timestamp
-        const query = {
-          $or: [
-            { senderId: user1, receiverId: user2 },
-            { senderId: user2, receiverId: user1 },
-          ],
-          timestamp: { $lt: new Date(beforeTimestamp) },
-        };
-
         // Calculate skip based on page
         const skip = (page - 1) * limit;
 
-        // Fetch old messages
-        const oldMessages = await Message.find(query)
-          .sort({ timestamp: -1 })
-          .skip(skip)
-          .limit(limit)
-          .populate("parent");
-
-        // Check if there are more messages available
-        const totalOldMessages = await Message.countDocuments(query);
-        const hasMore = skip + limit < totalOldMessages;
-
-        console.log("fetchOldMessages result:", {
-          foundMessages: oldMessages.length,
-          hasMore,
-          totalOldMessages,
-          skip,
-          limit,
-        });
+        // Fetch old messages: between these users, before the given timestamp
+        const oldMessages = await withSecureState(
+          populated(
+            await findConversationPage(user1, user2, {
+              before: new Date(beforeTimestamp),
+              skip: Math.max(0, Number(skip) || 0),
+              take: Math.min(Number(limit) || 20, 100),
+              include: { parentDoc: true },
+            }),
+            "parent",
+          ),
+        );
 
         // Emit the old messages (pagination - should NOT trigger notifications)
         // Frontend should not create notifications for old paginated messages
@@ -173,49 +293,31 @@ module.exports = function messageSocket(io, socket, profileId) {
     try {
       if (!isValidObjectId(messageId)) return;
       // Only the sender may delete their own message.
-      const deleted = await Message.findOneAndDelete({
-        _id: messageId,
-        senderId: String(profileId),
+      const deleted = await prisma.message.findFirst({
+        where: { id: String(messageId), senderId: String(profileId) },
       });
-      if (deleted) {
+      // Replies to it lose their link first: relationMode "prisma" refuses to
+      // delete a message that is still a reply's parent.
+      const removed = deleted
+        ? (
+            await prisma.$transaction([
+              prisma.message.updateMany({ where: { parent: deleted.id }, data: { parent: null } }),
+              prisma.message.deleteMany({ where: { id: deleted.id } }),
+            ])
+          )[1]
+        : { count: 0 };
+      if (deleted && removed.count) {
         io.to([
           deleted.room,
           String(deleted.senderId),
           String(deleted.receiverId),
         ].filter(Boolean)).emit("deleteMessage", String(messageId));
+        // Same cleanup as POST /message/delete.
+        await deleteCloudinaryResources([deleted.attachment]);
+        await deleteSecureContent([deleted.id]);
       }
     } catch (error) {
       console.error("deleteMessage failed:", error?.message || error);
-    }
-  });
-
-  // Edit one of my messages: { messageId, message } -> ack { ok, updatedMessage }.
-  // Both participants receive `messageEdited` (see utils/messageEdit).
-  socket.on("editMessage", async (data, ack) => {
-    const reply = (result) => {
-      if (typeof ack !== "function") return;
-      try {
-        ack(result);
-      } catch (_e) {
-        /* ignore client disconnect during ack */
-      }
-    };
-    try {
-      const payload = data && typeof data === "object" ? data : {};
-      const result = await editMessage({
-        io,
-        profileId,
-        messageId: payload.messageId || payload._id,
-        text: payload.message ?? payload.text,
-      });
-      reply({ ok: true, updatedMessage: result.message, changed: result.changed });
-    } catch (error) {
-      if (error instanceof MessageEditError) {
-        reply({ ok: false, status: error.status, error: error.message });
-        return;
-      }
-      console.error("editMessage failed:", error?.message || error);
-      reply({ ok: false, status: 500, error: "Unable to edit message" });
     }
   });
 
@@ -233,17 +335,17 @@ module.exports = function messageSocket(io, socket, profileId) {
   };
   const updateReaction = async (messageId, reactType, remove, ack) => {
     try {
-      const message = await Message.findById(messageId);
+      const message = await findMessage(messageId);
       if (!message || ![String(message.senderId), String(message.receiverId)].includes(String(profileId))) {
         if (typeof ack === "function") ack({ ok: false, error: "Message access denied" });
         return;
       }
       const reactions = normalizeReactions(message.reacts)
         .filter((reaction) => String(reaction.profile) !== String(profileId));
-      if (!remove) reactions.push({ profile: profileId, type: reactType || "👍" });
+      if (!remove) reactions.push({ profile: String(profileId), type: reactType || "👍" });
       message.reacts = reactions;
-      await message.save();
-      const payload = { message: message.toObject(), reactions };
+      await prisma.message.update({ where: { id: message.id }, data: { reacts: reactions } });
+      const payload = { message, reactions };
       io.to(message.room).emit("messageReactionUpdated", payload);
       // Also target both profile rooms so the reaction arrives when the other
       // participant has not joined the chat room yet.
@@ -255,8 +357,8 @@ module.exports = function messageSocket(io, socket, profileId) {
       if (typeof ack === "function") ack({ ok: false, error: "Unable to update reaction" });
     }
   };
-  socket.on("reactMessage", (data = {}, ack) => updateReaction(data.messageId, data.reactType, false, ack));
-  socket.on("removeReactMessage", (data = {}, ack) => updateReaction(data.messageId, null, true, ack));
+  socket.on("reactMessage", (data, ack) => updateReaction(data?.messageId, data?.reactType, false, ack));
+  socket.on("removeReactMessage", (data, ack) => updateReaction(data?.messageId, null, true, ack));
 
   socket.on(
     "speak_message",
@@ -290,11 +392,22 @@ module.exports = function messageSocket(io, socket, profileId) {
         let msgData = null;
         if (msgId) {
           try {
-            msgData = await Message.findById(msgId);
+            msgData = await findMessage(msgId);
           } catch (_e) {
             msgData = null;
           }
         }
+        // Only a message between the sender and the target can be read out.
+        if (msgData) {
+          const participants = [String(msgData.senderId), String(msgData.receiverId)];
+          if (!participants.includes(senderProfileId) || !participants.includes(targetProfileId)) {
+            msgData = null;
+          }
+        }
+
+        // Secure messages are never read out (the client may still hold the
+        // plaintext after opening it).
+        if (isSecureMessage(msgData) || messageType === "secure") return;
 
         const resolvedMessageType =
           messageType ||
@@ -375,6 +488,7 @@ module.exports = function messageSocket(io, socket, profileId) {
     // The authenticated socket identity is the sender; never trust the payload
     // over it (the payload value is only a fallback for legacy clients).
     const senderId = String(profileId || payloadSenderId || "");
+    const secure = isSecureRequest(payload);
     // Web and Expo both derive the room as the sorted pair of profile ids.
     // Recompute it server-side so a client with a stale/malformed room can
     // never send a message the other side doesn't receive.
@@ -433,21 +547,35 @@ module.exports = function messageSocket(io, socket, profileId) {
         }
       }
 
+      // The block check, duplicate (tempId) lookup and sender profile don't
+      // depend on each other: start them together instead of one after
+      // another. allSettled keeps each failure reported where it was before.
+      const checkBlocks = senderId && receiverId && String(senderId) !== String(receiverId);
+      const validTarget = Boolean(senderId) && isValidObjectId(receiverId);
+      const [blocksResult, existingResult, senderResult, parentResult] = await Promise.allSettled([
+        checkBlocks
+          ? prisma.block.findMany({
+              where: {
+                OR: [
+                  { profile: String(senderId), blocked: String(receiverId) },
+                  { profile: String(receiverId), blocked: String(senderId) },
+                ],
+              },
+              select: { profile: true },
+            })
+          : [],
+        validTarget && tempId ? findMessageWithParent({ senderId, tempId: String(tempId) }) : null,
+        validTarget ? findSenderProfile(senderId) : null,
+        validTarget ? findReplyParent(parent, senderId, receiverId) : null,
+      ]);
+
       // Prevent messaging if either user has blocked the other
       try {
-        if (senderId && receiverId && String(senderId) !== String(receiverId)) {
-          const [senderProfile, receiverProfile] = await Promise.all([
-            Profile.findById(senderId).select("blockedUsers"),
-            Profile.findById(receiverId).select("blockedUsers"),
-          ]);
-          const senderBlockedReceiver = listHasId(
-            senderProfile?.blockedUsers,
-            receiverId,
-          );
-          const receiverBlockedSender = listHasId(
-            receiverProfile?.blockedUsers,
-            senderId,
-          );
+        if (checkBlocks) {
+          if (blocksResult.status === "rejected") throw blocksResult.reason;
+          const blocks = blocksResult.value;
+          const senderBlockedReceiver = blocks.some((b) => b.profile === String(senderId));
+          const receiverBlockedSender = blocks.some((b) => b.profile === String(receiverId));
           if (senderBlockedReceiver || receiverBlockedSender) {
             const blockedPayload = {
               room: chatRoom,
@@ -469,18 +597,29 @@ module.exports = function messageSocket(io, socket, profileId) {
         return;
       }
 
-      if (!senderId || !receiverId) {
+      if (!validTarget) {
         reply({ ok: false, error: "senderId and receiverId are required", tempId });
         return;
+      }
+
+      let secureContent = null;
+      if (secure) {
+        const prepared = prepareSecureContent({ message, attachment, messageType });
+        if (!prepared.ok) {
+          reply({ ok: false, error: prepared.error, tempId });
+          return;
+        }
+        secureContent = prepared.content;
       }
 
       try {
       // Idempotency: a retry / reconnect flush of the same optimistic message
       // (same tempId) must not create a second copy.
       if (tempId) {
-        const existing = await Message.findOne({ senderId, tempId }).populate("parent");
+        if (existingResult.status === "rejected") throw existingResult.reason;
+        const existing = existingResult.value;
         if (existing) {
-          const existingMessage = serializeMessage(existing);
+          const existingMessage = serializeMessage(await withSecureState(existing));
           reply({ ok: true, updatedMessage: existingMessage, tempId, duplicate: true });
           io.to(String(senderId)).emit("messageSent", {
             updatedMessage: existingMessage,
@@ -492,34 +631,51 @@ module.exports = function messageSocket(io, socket, profileId) {
         }
       }
 
-      if (!(await validDriveAttachment(attachment, senderId, receiverId))) {
-        reply({ ok: false, error: 'Upload this Drive attachment for the selected chat first.' });
+      if (parentResult.status === "rejected") throw parentResult.reason;
+      // Clients send `parent: false` when not replying.
+      const replyTo = parentResult.value?.id || null;
+
+      if ((secure && typeof attachment === 'string' && attachment.startsWith('drive-chat:')) ||
+          !(await validDriveAttachment(attachment, senderId, receiverId))) {
+        reply({ ok: false, error: 'Upload this Drive attachment for the selected standard chat first.' });
         return;
       }
 
-      const newMessage = new Message({
-        room: chatRoom,
-        senderId,
-        receiverId: String(receiverId),
-        message,
-        attachment: attachment || undefined,
-        // Clients send `parent: false` when not replying.
-        ...(parent && isValidObjectId(parent) ? { parent } : {}),
-        messageType,
-        duration,
-        callType,
-        callEvent,
-        tempId,
+      const newMessage = secureContent
+        ? await createSecureMessage({
+            room: chatRoom,
+            senderId,
+            receiverId,
+            parent: replyTo,
+            tempId,
+            content: secureContent,
+          })
+        : await prisma.message.create({
+        data: {
+          room: chatRoom,
+          senderId,
+          receiverId: String(receiverId),
+          message: message == null ? undefined : String(message),
+          attachment: attachment || undefined,
+          ...(replyTo ? { parent: replyTo } : {}),
+          messageType,
+          duration: duration == null || Number.isNaN(Number(duration)) ? undefined : Number(duration),
+          callType,
+          callEvent,
+          tempId: tempId == null ? undefined : String(tempId),
+          reacts: [],
+        },
+        // Returned with its reply parent, so it needs no second read.
+        include: { parentDoc: true },
       });
-      await newMessage.save();
 
-      // Update last active time for sending message
-      await updateLastActive(senderId);
-
-      let updatedMessage = await Message.findOne({
-        _id: newMessage._id,
-      }).populate("parent");
-      let profileData = await Profile.findById(senderId).populate("user");
+      let updatedMessage = await withSecureState(
+        secureContent
+          ? await findMessageWithParent({ id: newMessage.id })
+          : populated(newMessage, "parent"),
+      );
+      if (senderResult.status === "rejected") throw senderResult.reason;
+      const profileData = senderResult.value;
       if (!profileData) {
         reply({ ok: false, error: "Sender profile not found" });
         return;
@@ -546,6 +702,9 @@ module.exports = function messageSocket(io, socket, profileId) {
       io.to(String(senderId)).emit("messageSent", messagePayload);
       reply({ ok: true, updatedMessage, tempId });
 
+      // Last-active bookkeeping never delays delivery (and is throttled).
+      updateLastActive(senderId);
+
       const connectProfile = profileData;
       // Emit newMessageToUser only for real-time messages (isRealTime: true)
       // This ensures the receiver gets notification only when a NEW message arrives
@@ -557,6 +716,11 @@ module.exports = function messageSocket(io, socket, profileId) {
         connectProfile,
         isRealTime: true, // Flag indicates this is a real-time notification, not from initial load
       });
+
+      // Receiver has the app open right now: delivered (double check).
+      deliverIfReceiverOnline(io, updatedMessage).catch((e) =>
+        console.error("deliver on send failed:", e?.message || e),
+      );
 
       // Push (mobile) + bell / Web Push (web). Runs after the ack so sending
       // never waits on notification delivery.
@@ -577,10 +741,11 @@ module.exports = function messageSocket(io, socket, profileId) {
   });
 
   // Unified handler to emit emotion change to one, many, or all connects
+  // The sender is always this socket's profile (a profileId in the payload is
+  // ignored), and only its connects receive it.
   async function handleEmotionChange(payload, ack) {
     const receivedAt = Date.now();
     const {
-      profileId,
       emotion,
       connectId,
       connectIds,
@@ -620,19 +785,25 @@ module.exports = function messageSocket(io, socket, profileId) {
         return;
       }
 
-      // Resolve target recipients
+      // Resolve target recipients (always among this profile's connects).
+      // The list is cached briefly: expressions change several times a
+      // second and must not wait on the database each time.
+      const requested = Array.isArray(connectIds) && connectIds.length > 0
+        ? connectIds.map(String)
+        : connectId && connectId !== "all"
+          ? [String(connectId)]
+          : [];
+      const connectSet = await emotionConnectCache.get(String(profileId), {
+        mustInclude: requested,
+      });
       let targets = [];
       if (Array.isArray(connectIds) && connectIds.length > 0) {
-        console.log("connectIds.map(String)", connectIds.map(String));
-        targets = connectIds.map(String);
+        targets = [...new Set(connectIds.map(String))].filter((id) => connectSet.has(id));
       } else if (connectId && connectId !== "all") {
-        targets = [String(connectId)];
+        targets = connectSet.has(String(connectId)) ? [String(connectId)] : [];
       } else {
         // broadcast to all connects
-        const me = await Profile.findById(profileId).select("connects");
-        if (me?.connects && me.connects.length > 0) {
-          targets = me.connects.map((id) => String(id));
-        }
+        targets = [...connectSet];
       }
 
       if (!targets || targets.length === 0) {
@@ -671,10 +842,7 @@ module.exports = function messageSocket(io, socket, profileId) {
         const roomSockets = room ? [...room] : [];
         const fallbackSockets = [...io.sockets.sockets.values()]
           .filter((candidate) => {
-            const candidateProfile =
-              candidate.handshake.query?.profile ||
-              candidate.handshake.auth?.profile ||
-              candidate.handshake.auth?.profileId;
+            const candidateProfile = profileIdOf(candidate);
             return String(candidateProfile || '') === String(toId);
           })
           .map((candidate) => candidate.id);
@@ -716,27 +884,6 @@ module.exports = function messageSocket(io, socket, profileId) {
         processingMs: Date.now() - receivedAt,
       });
 
-      const updateProfile = await Profile.findOneAndUpdate(
-        { _id: profileId },
-        {
-          lastEmotion: emotion,
-          lastEmotionText: emotionText || emotion,
-          lastEmotionEmoji: emoji,
-          lastEmotionConfidence: confidence,
-          lastEmotionQuality: quality,
-        },
-        { new: true },
-      );
-      if (!updateProfile) {
-        console.error("Failed to persist emotion profile:", profileId);
-      } else {
-        console.info("[realtime_detection_persisted]", {
-          senderProfileId: String(updateProfile._id),
-          emotion: updateProfile.lastEmotion,
-          confidence: updateProfile.lastEmotionConfidence,
-          processingMs: Date.now() - receivedAt,
-        });
-      }
       if (typeof ack === "function") {
         ack({
           ok: true,
@@ -744,6 +891,19 @@ module.exports = function messageSocket(io, socket, profileId) {
           connectedRecipients: recipients.filter(
             ({ connectedSockets }) => connectedSockets > 0,
           ).length,
+        });
+      }
+
+      // "Last emotion" (shown when a friend opens the chat later) is saved
+      // after delivery and at most every few seconds, with the latest value.
+      if (isValidObjectId(profileId)) {
+        const toNumber = (v) => (v == null || Number.isNaN(Number(v)) ? null : Number(v));
+        emotionProfileWriter.schedule(String(profileId), {
+          lastEmotion: String(emotion),
+          lastEmotionText: String(emotionText || emotion),
+          lastEmotionEmoji: emoji == null ? null : String(emoji),
+          lastEmotionConfidence: toNumber(confidence),
+          lastEmotionQuality: toNumber(quality),
         });
       }
     } catch (error) {
@@ -760,24 +920,24 @@ module.exports = function messageSocket(io, socket, profileId) {
 
   socket.on(
     "typing",
-    async ({ room, isTyping, type, receiverId, senderId }) => {
-      console.log("typing", room, isTyping, type, receiverId);
+    async ({ room: requestedRoom, isTyping, type, receiverId } = {}) => {
+      const room = isValidObjectId(receiverId) ? roomWith(receiverId) : requestedRoom;
+      if (!isOwnChatRoom(room)) return;
+      // The live-typing preview is plain text; cap it.
+      type = typeof type === "string" ? type.slice(0, 500) : type;
       if (isTyping) {
         socket.to(room).emit("typing", {
           receiverId,
-          senderId: profileId || senderId,
+          senderId: me,
           isTyping: true,
           type,
         });
         // Update last active time for typing activity (only when actively typing)
-        const activeProfileId = profileId || senderId;
-        if (activeProfileId) {
-          await updateLastActive(activeProfileId);
-        }
+        await updateLastActive(me);
       } else {
         socket.to(room).emit("typing", {
           receiverId,
-          senderId: profileId || senderId,
+          senderId: me,
           isTyping: false,
         });
       }
@@ -785,7 +945,9 @@ module.exports = function messageSocket(io, socket, profileId) {
     },
   );
 
-  socket.on("update_type", ({ room, type }) => {
+  socket.on("update_type", (payload) => {
+    const { room, type } = payload || {};
+    if (!isOwnChatRoom(room)) return;
     io.to(room).emit("update_type", { type });
   });
 
@@ -794,11 +956,14 @@ module.exports = function messageSocket(io, socket, profileId) {
       const messageId = message?._id;
       if (!messageId || !isValidObjectId(messageId)) return;
       // Only the receiver can mark a message as seen.
-      const msg = await Message.findOneAndUpdate(
-        { _id: messageId, receiverId: String(profileId) },
-        { isSeen: true },
-        { new: true },
-      );
+      const { count } = await prisma.message.updateMany({
+        where: { id: String(messageId), receiverId: String(profileId) },
+        data: { isSeen: true },
+      });
+      if (!count) return;
+      // Seen implies delivered.
+      await markDeliveredWithSeen([messageId]);
+      const msg = await findMessage(messageId);
       if (!msg) return;
       // Deliver to both participants on every device, once per socket.
       io.to([msg.room, String(msg.senderId), String(msg.receiverId)].filter(Boolean))
@@ -809,26 +974,36 @@ module.exports = function messageSocket(io, socket, profileId) {
     }
   });
 
-  socket.on("last_emotion", async ({ connectId, profileId }) => {
-    if (!isValidObjectId(connectId) && !isValidObjectId(profileId)) return;
+  socket.on("last_emotion", async ({ connectId } = {}) => {
+    if (!isValidObjectId(connectId) || !me) return;
 
-    let profileData = await Profile.findOne({ _id: connectId }).select(
-      "lastEmotion",
-    );
+    let profileData = isValidObjectId(connectId)
+      ? await prisma.profile.findUnique({
+          where: { id: String(connectId) },
+          select: { id: true, _id: true, lastEmotion: true },
+        })
+      : null;
     if (profileData) {
-      io.to(profileId).emit("last_emotion", profileData);
+      io.to(me).emit("last_emotion", profileData);
     }
   });
 
-  // Live voice relays (two-way Agora, auto-connect on the peer)
-  socket.on("live-voice-start", async ({ to, channelName }) => {
+  // Live voice relays (two-way Agora, auto-connect on the peer). The channel
+  // is always the 1:1 chat room of me and `to` (web and Expo both use it), so
+  // nobody can start or stop a session in someone else's room.
+  socket.on("live-voice-start", async (data) => {
+    const { to, channelName } = data || {};
     try {
       if (!to || !channelName) return;
+      if (!isValidObjectId(to) || String(channelName) !== roomWith(to)) return;
       let callerName = "Connect";
       try {
-        const myProfileData = await Profile.findById(profileId).select(
-          "fullName",
-        );
+        const myProfileData = isValidObjectId(profileId)
+          ? await prisma.profile.findUnique({
+              where: { id: String(profileId) },
+              select: { fullName: true },
+            })
+          : null;
         callerName = myProfileData?.fullName || "Connect";
       } catch (_e) {}
       const payload = {
@@ -840,14 +1015,32 @@ module.exports = function messageSocket(io, socket, profileId) {
       // Also notify the 1:1 chat room so a peer that is in the conversation
       // still auto-joins if they are not currently addressed by profile id.
       io.to(String(channelName)).emit("live-voice-start", payload);
+      // Data-only push too, like speak_message: a phone with the app in the
+      // background, locked or closed has no live socket, and its native FCM
+      // service starts receiving live voice (the app ignores it on screen).
+      sendDataPushToProfile(String(to), {
+        type: "live_voice_start",
+        from: payload.from,
+        channelName: payload.channelName,
+        callerName: payload.callerName,
+        // Shown as-is by app builds older than LiveVoicePush (instead of a
+        // blank "new notification"); the shared id lets the stop replace it.
+        title: payload.callerName,
+        body: "Started live voice",
+        messageId: `live-voice-${payload.channelName}`,
+        priority: "high",
+      }).catch((e) => console.error("FCM live_voice_start send failed:", e?.message || e));
     } catch (e) {
       console.error("live-voice-start relay failed:", e?.message || e);
     }
   });
 
-  socket.on("live-voice-stop", ({ to, channelName }) => {
+  socket.on("live-voice-stop", (data) => {
+    const { to, channelName } = data || {};
     try {
       if (!to && !channelName) return;
+      if (channelName && !isOwnChatRoom(String(channelName))) return;
+      if (to && (!isValidObjectId(to) || (channelName && String(channelName) !== roomWith(to)))) return;
       const payload = {
         from: profileId,
         channelName: channelName || null,
@@ -859,6 +1052,19 @@ module.exports = function messageSocket(io, socket, profileId) {
       // disconnects if they are not currently addressed by profile id.
       if (channelName) {
         io.to(String(channelName)).emit("live-voice-stop", payload);
+      }
+      // Clears a pending background start / "tap to listen" notification.
+      const peer = to || peerOfRoom(String(channelName || ""));
+      if (peer) {
+        sendDataPushToProfile(String(peer), {
+          type: "live_voice_stop",
+          from: String(profileId),
+          channelName: channelName ? String(channelName) : "",
+          title: "Live voice",
+          body: "Live voice ended",
+          messageId: `live-voice-${channelName || roomWith(peer)}`,
+          priority: "high",
+        }).catch((e) => console.error("FCM live_voice_stop send failed:", e?.message || e));
       }
     } catch (e) {
       console.error("live-voice-stop relay failed:", e?.message || e);

@@ -18,22 +18,21 @@ const stub = (relPath, exports) => {
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
 };
 
-const fakeQuery = (value) => {
-    const q = Promise.resolve(value);
-    q.select = () => fakeQuery(value);
-    q.populate = () => fakeQuery(value);
-    return q;
-};
-
-stub('../models/Profile', {
-    findById: (id) => fakeQuery({ _id: id, fullName: `User ${id}`, profilePic: '', user: {} }),
+const fakeProfile = (id) => ({ id, _id: id, fullName: `User ${id}`, profilePic: '', user: null });
+stub('../utils/db', {
+    populated: (row) => row,
+    prisma: {
+        profile: { findUnique: async ({ where }) => fakeProfile(where.id) },
+        message: {
+            create: async ({ data }) => {
+                const id = `m${savedMessages.length + 1}`;
+                const message = { ...data, id, _id: id, parent: null };
+                savedMessages.push(message);
+                return message;
+            },
+        },
+    },
 });
-function FakeMessage(doc) {
-    Object.assign(this, doc, { _id: `m${savedMessages.length + 1}` });
-}
-FakeMessage.prototype.save = async function save() { savedMessages.push(this); return this; };
-FakeMessage.findOne = ({ _id }) => fakeQuery(savedMessages.find((m) => m._id === _id));
-stub('../models/Message', FakeMessage);
 stub('../utils/pushNotifications', { sendPushToProfile: async (to, p) => pushes.push({ kind: 'fcm', to, p }) });
 stub('../utils/webPush', { sendWebPushToProfile: async (to, p) => pushes.push({ kind: 'web', to, p }) });
 stub('../utils/ringtone', { getIncomingCallAlertForProfile: async () => ({ id: 1, webSrc: '/r.mp3' }) });
@@ -119,7 +118,12 @@ test('audio call: ring, answer on one device, stop ringing on the other, end and
     const acc = await accepted;
     assert.equal(acc.channelName, channelName);
     assert.equal(acc.isAudio, true);
-    assert.equal((await echo).callerId, 'a1');
+    // The caller learns who answered; the answering device learns who called.
+    assert.equal(acc.callerId, 'b1');
+    assert.equal(acc.callerName, 'User b1');
+    const echoed = await echo;
+    assert.equal(echoed.callerId, 'a1');
+    assert.equal(echoed.callerName, 'User a1');
     assert.equal((await phoneStops).reason, 'answered_elsewhere');
 
     // A late duplicate reject from the other device must not kill the call.
@@ -270,6 +274,192 @@ test('caller reconnecting within the grace period keeps the call ringing', async
     callee.emit('answer-call', { to: 'a9', channelName: 'a9-b9', isAudio: true });
     await accepted;
     back.emit('audio-call-end', { to: 'b9', channelName: 'a9-b9' });
+    await once(callee, 'audio-call-ended');
+});
+
+test('a late end for an earlier call does not end the next call between the same pair', async () => {
+    const caller = await connect('a11');
+    const callee = await connect('b11');
+    const first = 'a11-b11-first';
+    const second = 'a11-b11-second';
+
+    const ring1 = once(callee, 'incoming-video-call');
+    caller.emit('video-call', { to: 'b11', channelName: first, isAudio: false });
+    await ring1;
+    callee.emit('answer-call', { to: 'a11', channelName: first, isAudio: false });
+    await once(caller, 'call-accepted');
+    caller.emit('video-call-end', { to: 'b11', channelName: first });
+    await once(callee, 'video-call-ended');
+
+    const ring2 = once(callee, 'incoming-video-call');
+    caller.emit('video-call', { to: 'b11', channelName: second, isAudio: false });
+    assert.equal((await ring2).channelName, second);
+
+    // The callee's app also saw the first call's peer leave and sends its own
+    // end for it, late (e.g. queued while its socket reconnected).
+    await Promise.all([
+        noEvent(caller, 'video-call-ended', 300),
+        noEvent(callee, 'video-call-cancelled', 300),
+        callee.emit('video-call-end', { to: 'a11', channelName: first }),
+    ]);
+
+    const accepted = once(caller, 'call-accepted');
+    callee.emit('answer-call', { to: 'a11', channelName: second, isAudio: false });
+    assert.equal((await accepted).channelName, second);
+    caller.emit('video-call-end', { to: 'b11', channelName: second });
+    await once(callee, 'video-call-ended');
+});
+
+test('decline from a push notification closes the call like a socket decline', async () => {
+    const caller = await connect('a12');
+    const calleeWeb = await connect('b12');
+    const channelName = 'a12-b12-push';
+    const ring = once(calleeWeb, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'b12', channelName, isAudio: true });
+    await ring;
+
+    const rejected = once(caller, 'audio-call-rejected');
+    const webStops = once(calleeWeb, 'audio-call-cancelled');
+    await callingSocket.rejectCallFromPush(io, 'b12', { callerId: 'a12', channelName }, true);
+    assert.equal((await rejected).reason, 'declined');
+    assert.equal((await webStops).reason, 'rejected_elsewhere');
+
+    // The phone also sends the socket reject; the ring timer was cleared, so
+    // the caller is neither told twice nor timed out later.
+    await Promise.all([
+        noEvent(caller, 'audio-call-rejected', 600),
+        noEvent(caller, 'call-not-accepted', 600),
+        calleeWeb.emit('audio-call-reject', { to: 'a12', channelName }),
+    ]);
+    await sleep(50);
+    const logs = savedMessages.filter((m) => m.room === 'a12_b12');
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].callEvent, 'missed');
+});
+
+test('a decline from a push never ends a call that was answered', async () => {
+    const caller = await connect('a13');
+    const callee = await connect('b13');
+    const channelName = 'a13-b13-answered';
+    const ring = once(callee, 'incoming-video-call');
+    caller.emit('video-call', { to: 'b13', channelName, isAudio: false });
+    await ring;
+    callee.emit('answer-call', { to: 'a13', channelName, isAudio: false });
+    await once(caller, 'call-accepted');
+    await Promise.all([
+        noEvent(caller, 'video-call-rejected', 300),
+        callingSocket.rejectCallFromPush(io, 'b13', { callerId: 'a13', channelName }, false),
+    ]);
+    caller.emit('video-call-end', { to: 'b13', channelName });
+    await once(callee, 'video-call-ended');
+});
+
+test('answering a call that already ended closes the answering device', async () => {
+    const caller = await connect('a14');
+    const callee = await connect('b14');
+    const channelName = 'a14-b14-gone';
+    const ring = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'b14', channelName, isAudio: true });
+    await ring;
+    caller.emit('audio-call-cancel', { to: 'b14', channelName });
+    await once(callee, 'audio-call-cancelled');
+
+    const closed = once(callee, 'audio-call-cancelled');
+    await Promise.all([
+        noEvent(caller, 'call-accepted', 300),
+        callee.emit('answer-call', { to: 'a14', channelName, isAudio: true }),
+    ]);
+    assert.equal((await closed).reason, 'ended');
+});
+
+test('the callee answering again from a reconnected socket keeps the call', async () => {
+    const caller = await connect('a15');
+    const phone = await connect('b15');
+    const channelName = 'a15-b15-reconnect';
+    const ring = once(phone, 'incoming-video-call');
+    caller.emit('video-call', { to: 'b15', channelName, isAudio: false });
+    await ring;
+    phone.emit('answer-call', { to: 'a15', channelName, isAudio: false });
+    await once(caller, 'call-accepted');
+
+    // The phone's socket dropped and came back with a new id; its queued
+    // answer is sent again.
+    phone.close();
+    await sleep(100);
+    const back = await connect('b15');
+    await Promise.all([
+        noEvent(back, 'video-call-cancelled', 300),
+        back.emit('answer-call', { to: 'a15', channelName, isAudio: false }),
+    ]);
+    caller.emit('video-call-end', { to: 'b15', channelName });
+    await once(back, 'video-call-ended');
+});
+
+test('another server answering the call stops this server\'s ring timer', async () => {
+    const caller = await connect('a16');
+    const callee = await connect('b16');
+    const channelName = 'a16-b16-peer';
+    const ring = once(callee, 'incoming-video-call');
+    caller.emit('video-call', { to: 'b16', channelName, isAudio: false });
+    await ring;
+
+    // The answer reached a sibling server, which relays call-accepted itself
+    // and syncs this server.
+    await callingSocket.applyCallSync(io, { type: 'answered', channelName, by: 'b16' });
+    await noEvent(caller, 'call-not-accepted', 700);
+
+    // The hang-up also lands on the sibling: this server closes and logs it.
+    await callingSocket.applyCallSync(io, { type: 'finished', channelName, by: 'b16', reason: 'ended' });
+    await sleep(50);
+    const log = savedMessages.filter((m) => m.room === 'a16_b16').pop();
+    assert.equal(log.callEvent, 'ended');
+
+    // Strangers cannot change someone else's call.
+    const ring2 = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'b16', channelName: 'a16-b16-peer2', isAudio: true });
+    await ring2;
+    await callingSocket.applyCallSync(io, { type: 'answered', channelName: 'a16-b16-peer2', by: 'zz' });
+    const timedOut = await once(caller, 'call-not-accepted', 1500);
+    assert.equal(timedOut.channelName, 'a16-b16-peer2');
+});
+
+test('a stranger who knows the channel cannot answer, end or take over the call', async () => {
+    const caller = await connect('a17');
+    const callee = await connect('b17');
+    const stranger = await connect('c17');
+    const channelName = 'a17-b17-hijack';
+    const ring = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'b17', channelName, isAudio: true });
+    await ring;
+
+    await Promise.all([
+        noEvent(caller, 'call-accepted'),
+        noEvent(caller, 'audio-call-rejected'),
+        noEvent(callee, 'audio-call-cancelled'),
+        noEvent(callee, 'audio-call-ended'),
+        noEvent(stranger, 'updated-call-status'),
+        stranger.emit('answer-call', { to: 'a17', channelName, isAudio: true }),
+        stranger.emit('audio-call-end', { to: 'b17', channelName }),
+        stranger.emit('audio-call-cancel', { to: 'b17', channelName }),
+        stranger.emit('audio-call-reject', { to: 'a17', channelName }),
+        stranger.emit('audio-call', { to: 'd17', channelName, isAudio: true }),
+    ]);
+
+    // The real callee still answers the call.
+    const accepted = once(caller, 'call-accepted');
+    callee.emit('answer-call', { to: 'a17', channelName, isAudio: true });
+    assert.equal((await accepted).callerId, 'b17');
+
+    // Video filters reach the other participant only.
+    const filtered = once(caller, 'apply-video-filter');
+    callee.emit('filter-video', { to: 'a17', filter: 'video-vivid-warm' });
+    assert.deepEqual(await filtered, { friendId: 'b17', filter: 'video-vivid-warm' });
+    await Promise.all([
+        noEvent(caller, 'apply-video-filter'),
+        stranger.emit('filter-video', { to: 'a17', filter: 'video-vivid-cool' }),
+    ]);
+
+    caller.emit('audio-call-end', { to: 'b17', channelName });
     await once(callee, 'audio-call-ended');
 });
 

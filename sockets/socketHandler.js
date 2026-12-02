@@ -1,36 +1,41 @@
 // server/socketHandler.js
 const messageSocket = require('./messageSocket');
 const { notificationSocket } = require('../controllers/notificationController');
-const Profile = require('../models/Profile');
-const User = require('../models/User');
-const mongoose = require('mongoose');
-const Post = require('../models/Post');
-const checkIsActive = require('../utils/checkIsActive');
+const { prisma, isValidId } = require('../utils/db');
+const { isMySQLReady } = require('../config/prisma');
 const updateLastActive = require('../utils/updateLastActive');
 const callingSocket = require('./callingSocket');
+const screenShareSocket = require('./screenShareSocket');
 const { sendBump } = require('../utils/sendBump');
 const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
+const presence = require('./presence');
+const { createSocketAuth } = require('./socketAuth');
+
+// Profile.connects (join table) -> connect profile ids.
+async function connectIdsOf(profileId) {
+    if (!isValidId(profileId)) return [];
+    const rows = await prisma.profileConnect.findMany({
+        where: { profile: String(profileId) },
+        select: { connect: true },
+    });
+    return rows.map((row) => row.connect);
+}
 
 module.exports = function socketHandler(io) {
+    // Verify each connection's access token before 'connection' fires; the
+    // socket's identity is the token's profile (see socketAuth.js).
+    io.use(createSocketAuth().middleware);
+
     // profileId -> socketId
     const onlineUsers = new Map();
     // profileId -> Set of socketIds (to track multiple connections per user)
     const profileSockets = new Map();
-    // profileId -> timeoutId (to track pending offline timeouts)
-    const offlineTimeouts = new Map();
 
     io.on('connection', async (socket) => {
-        const rawProfileId =
-            socket.handshake.query?.profile ||
-            socket.handshake.auth?.profile ||
-            socket.handshake.auth?.profileId;
-        // Logged-out clients send the literal strings "null"/"undefined";
-        // treat them as anonymous so no ObjectId queries run for them.
-        const profileId =
-            rawProfileId && rawProfileId !== 'null' && rawProfileId !== 'undefined'
-                ? rawProfileId
-                : null;
+        // Set by the auth middleware: the verified profile (or, in grace
+        // mode, the claimed one); null for anonymous sockets.
+        const profileId = socket.data?.profileId || null;
         const browserId = socket.handshake.query?.browserId;
 
         console.info('[realtime_socket_connected]', {
@@ -47,12 +52,6 @@ module.exports = function socketHandler(io) {
                 profileId: String(profileId),
                 roomSize: io.sockets.adapter.rooms.get(String(profileId))?.size || 0,
             });
-            
-            // Cancel any pending offline timeout if user reconnects
-            if (offlineTimeouts.has(profileId)) {
-                clearTimeout(offlineTimeouts.get(profileId));
-                offlineTimeouts.delete(profileId);
-            }
             
             // Track multiple socket connections per profile
             if (!profileSockets.has(profileId)) {
@@ -76,72 +75,36 @@ module.exports = function socketHandler(io) {
                 messageSocket(io, socket, profileId);
                 notificationSocket(io, socket, profileId);
                 callingSocket(io, socket, profileId, onlineUsers);
+                screenShareSocket(io, socket, profileId);
                 ludoSocket(io, socket, profileId);
                 chessSocket(io, socket, profileId);
             } catch (err) {
                 console.error('Error initializing message/notification sockets:', err);
             }
 
-            // Presence bookkeeping runs in the background so it never delays
-            // (or, on early return, skips) the handler registration below.
-            (async () => {
-                // Socket.IO can accept a client before the initial MongoDB
-                // connection completes. Mongoose buffering is disabled, so do
-                // not issue database queries until the connection is ready.
-                if (mongoose.connection.readyState !== 1) {
-                    console.warn('[realtime_socket_db_unavailable]', {
-                        socketId: socket.id,
-                        profileId: String(profileId),
-                        readyState: mongoose.connection.readyState,
-                    });
-                    return;
-                }
-
-                let profileConnects;
-                try {
-                    profileConnects = (await Profile.findById(profileId)) || null;
-                } catch (err) {
-                    console.error('Error loading profile on socket connection:', err);
-                    return;
-                }
-
-                // Update user's lastLogin and isActive status on connection
-                try {
-                    await User.findOneAndUpdate(
-                        { profile: profileId },
-                        { lastLogin: Date.now() },
-                        { new: true }
-                    );
-                    await Profile.findOneAndUpdate(
-                        { _id: profileId },
-                        { isActive: true, lastActive: new Date() },
-                        { new: true }
-                    );
-                } catch (err) {
-                    console.error('Error updating user activity on connection:', err);
-                }
-
-                // Emit connect_online to all connects (regardless of browserId)
-                try {
-                    if (profileConnects && profileConnects.connects && profileConnects.connects.length > 0) {
-                        profileConnects.connects.forEach(connect => {
-                            io.to(String(connect)).emit('connect_online', { profileId });
-                        });
-                    }
-                } catch (err) {
-                    console.error('Error emitting connect_online:', err);
-                }
-            })();
-
+            // Realtime presence: per-socket tracking, instant broadcast to
+            // connects, initial status snapshot for this client.
+            presence.attachSocket(io, socket, profileId);
+        } else {
+            // Anonymous sockets may still subscribe to statuses.
+            presence.attachSocket(io, socket, null);
         }
 
-        // View post tracking
-        socket.on('viewPost', async ({ visitorId, postId }) => {
+        // View post tracking. The viewer is always this socket's own
+        // profile; a visitorId sent by the client is ignored.
+        socket.on('viewPost', async ({ postId } = {}) => {
+            const visitorId = profileId;
+            if (!visitorId) return;
             try {
-                await Post.findOneAndUpdate(
-                    { _id: postId, viewers: { $ne: visitorId } },
-                    { $push: { viewers: visitorId } }
-                );
+                if (isValidId(postId) && isValidId(visitorId)) {
+                    const postExists = await prisma.post.count({ where: { id: String(postId) } });
+                    if (postExists) {
+                        await prisma.postViewer.createMany({
+                            data: [{ post: String(postId), profile: String(visitorId) }],
+                            skipDuplicates: true,
+                        });
+                    }
+                }
                 // Update last active time for viewing posts
                 await updateLastActive(visitorId);
             } catch (err) {
@@ -150,10 +113,11 @@ module.exports = function socketHandler(io) {
         });
 
         // bump notification
-        socket.on('bump', async ({ connectProfile, myProfile }) => {
+        socket.on('bump', async ({ connectProfile } = {}) => {
+            if (!profileId) return;
             try {
-                const fromId = myProfile || profileId;
-                await sendBump(io, { connectProfile, myProfile: fromId });
+                // Always from this socket's own profile
+                await sendBump(io, { connectProfile, myProfile: profileId });
             } catch (err) {
                 console.error('bump emit error', err);
             }
@@ -163,73 +127,45 @@ module.exports = function socketHandler(io) {
         socket.on('is_active', async ({ profileId: targetProfileId, myId }) => {
             if (!targetProfileId || targetProfileId.length < 5) return;
             try {
-                // First check if user is currently connected via socket (most accurate)
-                // Local map first; with the Redis adapter also ask the other servers.
-                let isCurrentlyOnline = onlineUsers.has(String(targetProfileId));
-                if (!isCurrentlyOnline) {
-                    try {
-                        const remote = await io.in(String(targetProfileId)).fetchSockets();
-                        isCurrentlyOnline = remote.length > 0;
-                    } catch (_err) { /* adapter timeout: fall back to DB check */ }
-                }
-                
-                let isActive = false;
-                let lastLogin = null;
-                
-                if (isCurrentlyOnline) {
-                    // User is currently connected, so they're definitely active
-                    isActive = true;
-                    // Get lastLogin from database for display purposes
-                    try {
-                        const user = await User.findOne({ profile: targetProfileId });
-                        if (user && user.lastLogin) {
-                            lastLogin = user.lastLogin;
-                        } else {
-                            // Fallback to current time if no lastLogin found
-                            lastLogin = Date.now();
-                        }
-                    } catch (err) {
-                        console.error('Error fetching lastLogin for online user:', err);
-                        lastLogin = Date.now();
-                    }
-                } else {
-                    // User is not connected, check database for last activity
-                    const result = await checkIsActive(targetProfileId);
-                    isActive = result.isActive;
-                    lastLogin = result.lastLogin;
-                }
-                
-                io.to(myId).emit('is_active', isActive, lastLogin, targetProfileId);
+                const statuses = await presence.getStatuses([targetProfileId]);
+                const status = statuses[String(targetProfileId)] || { isActive: false, lastSeen: null };
+                const lastSeen = status.lastSeen ? new Date(status.lastSeen).getTime() : null;
+                socket.emit('is_active', status.isActive, lastSeen, targetProfileId);
             } catch (err) {
                 console.error('Error checking active status:', err);
-                // Emit false status on error
-                io.to(myId).emit('is_active', false, Date.now(), targetProfileId);
+                socket.emit('is_active', false, null, targetProfileId);
             }
         });
 
         // Location update handler
-        socket.on('location_update', async ({ profileId: senderProfileId, location }) => {
+        // Only this socket's own profile can update its location; a
+        // profileId sent by the client is ignored.
+        socket.on('location_update', async ({ location } = {}) => {
+            const senderProfileId = profileId;
             try {
-                if (!senderProfileId || !location) {
+                if (!senderProfileId || !location
+                    || !Number.isFinite(Number(location.latitude))
+                    || !Number.isFinite(Number(location.longitude))) {
                     console.error('Invalid location_update data:', { senderProfileId, location });
                     return;
                 }
 
                 // Update profile location in database
-                const updatedProfile = await Profile.findByIdAndUpdate(
-                    { _id: senderProfileId },
-                    {
-                        lastLocation: {
-                            latitude: location.latitude,
-                            longitude: location.longitude,
-                            timestamp: location.timestamp || Date.now(),
-                            accuracy: location.accuracy,
-                        }
-                    },
-                    { new: true }
-                );
+                const updated = isValidId(senderProfileId)
+                    ? await prisma.profile.updateMany({
+                        where: { id: String(senderProfileId) },
+                        data: {
+                            lastLocation: {
+                                latitude: location.latitude,
+                                longitude: location.longitude,
+                                timestamp: location.timestamp || Date.now(),
+                                accuracy: location.accuracy,
+                            }
+                        },
+                    })
+                    : { count: 0 };
 
-                if (!updatedProfile) {
+                if (!updated.count) {
                     console.error('Profile not found for location update:', senderProfileId);
                     return;
                 }
@@ -238,7 +174,7 @@ module.exports = function socketHandler(io) {
                 await updateLastActive(senderProfileId);
 
                 // Get user's connects to broadcast location update
-                const profile = await Profile.findById(senderProfileId).select('connects');
+                const profile = { connects: await connectIdsOf(senderProfileId) };
                 if (profile && profile.connects && profile.connects.length > 0) {
                     console.log('📍 Broadcasting location update to', profile.connects.length, 'connects');
                     // Emit location update to all connects
@@ -273,105 +209,18 @@ module.exports = function socketHandler(io) {
                 reason: 'client_or_transport_disconnect',
             });
 
+            // Online/offline is handled by presence.attachSocket; only the
+            // call routing map is maintained here.
             if (profileId && profileId !== 'undefined') {
-                try {
-                    // Remove this socket from profile's socket set
-                    let hasOtherSockets = false;
-                    if (profileSockets.has(profileId)) {
-                        profileSockets.get(profileId).delete(socket.id);
-                        
-                        // If user still has other active sockets, don't set offline
-                        if (profileSockets.get(profileId).size > 0) {
-                            hasOtherSockets = true;
-                            console.log(`📱 Profile ${profileId} still has ${profileSockets.get(profileId).size} active socket(s), not setting offline`);
-                        } else {
-                            // No more sockets for this profile, clean up
-                            profileSockets.delete(profileId);
-                        }
-                    }
-                    
-                    // If user still has other active sockets, skip offline logic
-                    if (hasOtherSockets) {
-                        // Still online on another device (e.g. web + phone):
-                        // point at a remaining socket instead of dropping them.
-                        const [remainingSocketId] = profileSockets.get(profileId);
-                        onlineUsers.set(profileId, remainingSocketId);
-                        return;
-                    }
-                    
-                    // Update lastLogin on disconnect
-                    await User.findOneAndUpdate(
-                        { profile: profileId },
-                        { lastLogin: Date.now() },
-                        { new: true }
-                    );
-                    
-                    // Cancel any existing timeout for this profile
-                    if (offlineTimeouts.has(profileId)) {
-                        clearTimeout(offlineTimeouts.get(profileId));
-                    }
-                    
-                    // Set a 5-minute timeout before marking offline
-                    const timeoutId = setTimeout(async () => {
-                        try {
-                            // Check if lastLogin is more than 5 minutes old
-                            const user = await User.findOne({ profile: profileId });
-                            if (!user) {
-                                console.error(`User not found for profile ${profileId}`);
-                                return;
-                            }
-                            
-                            const currentTime = Date.now();
-                            const fiveMinutes = 5 * 60 * 1000; // 5 minutes in milliseconds
-                            const timeSinceLastLogin = currentTime - (user.lastLogin || 0);
-                            
-                            // Only set offline if lastLogin is more than 5 minutes old
-                            if (timeSinceLastLogin >= fiveMinutes) {
-                                // Check again if user has reconnected (has active sockets)
-                                if (profileSockets.has(profileId) && profileSockets.get(profileId).size > 0) {
-                                    console.log(`⏰ Profile ${profileId} reconnected before timeout, skipping offline update`);
-                                    return;
-                                }
-                                
-                                await Profile.findOneAndUpdate(
-                                    { _id: profileId },
-                                    { isActive: false }
-                                );
-                                
-                                // Notify connects that user is offline
-                                let profileConnects = await Profile.findById(profileId);
-                                if (profileConnects && profileConnects.connects && profileConnects.connects.length > 0) {
-                                    profileConnects.connects.forEach(connect => {
-                                        console.log('connect_offline', String(connect), profileId);
-                                        io.to(String(connect)).emit('connect_offline', { profileId });
-                                    });
-                                }
-                                
-                                console.log(`⏰ Profile ${profileId} marked offline after 5 minutes (lastLogin was ${Math.round(timeSinceLastLogin / 1000 / 60)} minutes ago)`);
-                            } else {
-                                console.log(`⏰ Profile ${profileId} timeout expired but lastLogin is only ${Math.round(timeSinceLastLogin / 1000)} seconds old, keeping online`);
-                            }
-                            
-                            offlineTimeouts.delete(profileId);
-                        } catch (err) {
-                            console.error('Error in offline timeout handler:', err);
-                            offlineTimeouts.delete(profileId);
-                        }
-                    }, 5 * 60 * 1000); // 5 minutes
-                    
-                    offlineTimeouts.set(profileId, timeoutId);
-                    console.log(`⏰ Set 5-minute offline timeout for profile ${profileId}`);
-                    
-                    onlineUsers.delete(profileId);
-                } catch (err) {
-                    console.error('Error handling disconnect:', err);
-                    // Clean up on error
-                    if (profileSockets.has(profileId)) {
-                        profileSockets.get(profileId).delete(socket.id);
-                        if (profileSockets.get(profileId).size === 0) {
-                            profileSockets.delete(profileId);
-                        }
-                    }
+                const sockets = profileSockets.get(profileId);
+                if (sockets) {
+                    sockets.delete(socket.id);
+                    if (sockets.size === 0) profileSockets.delete(profileId);
+                }
+                if (profileSockets.has(profileId)) {
+                    const [remainingSocketId] = profileSockets.get(profileId);
+                    onlineUsers.set(profileId, remainingSocketId);
+                } else {
                     onlineUsers.delete(profileId);
                 }
             }

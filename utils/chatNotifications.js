@@ -2,9 +2,10 @@
 // and HTTP send paths so web and mobile always get the same alerts.
 //   1) Mobile: FCM / Expo push (visible notification + tap data)
 //   2) Web: bell-feed record + socket `newNotification` + Web Push (VAPID)
-const Profile = require('../models/Profile');
+const { prisma, jsonArray } = require('./db');
 const { sendChatMessageDataPush } = require('./pushNotifications');
 const { messagePreview } = require('./messagePreview');
+const { wantsPushForType } = require('./notificationPrefs');
 
 // messageId -> timestamp; guards against a double fan-out for one message.
 const recentlyNotified = new Map();
@@ -21,6 +22,8 @@ async function notifyNewChatMessage(io, {
 }) {
   if (!updatedMessage || !senderId || !receiverId) return;
   if (String(receiverId) === String(senderId)) return;
+  // Call logs ("call ended") never push; missed calls are pushed by callingSocket.
+  if (updatedMessage.messageType === 'call') return;
 
   const messageId = String(updatedMessage._id || '');
   const now = Date.now();
@@ -34,7 +37,8 @@ async function notifyNewChatMessage(io, {
 
   // 1) Mobile push (independent of the web path so one failing never blocks the other)
   try {
-    const result = await sendChatMessageDataPush(receiverId, {
+    // Skipped when the receiver turned off message push in Notification settings.
+    const result = (await wantsPushForType(receiverId, 'message')) && await sendChatMessageDataPush(receiverId, {
       senderId,
       updatedMessage,
       senderName,
@@ -55,10 +59,13 @@ async function notifyNewChatMessage(io, {
   // 2) Web: bell feed + socket + Web Push
   try {
     const { saveNotification } = require('../controllers/notificationController');
-    const receiverProfile = await Profile.findById(receiverId).select('browserIds');
+    const receiverProfile = await prisma.profile.findUnique({
+      where: { id: String(receiverId) },
+      select: { browserIds: true },
+    });
     const activeBrowserIds =
-      receiverProfile?.browserIds
-        ?.filter((browser) => browser.isActive)
+      jsonArray(receiverProfile?.browserIds)
+        .filter((browser) => browser.isActive)
         ?.map((browser) => browser.browserId) || [];
 
     await saveNotification(io, {

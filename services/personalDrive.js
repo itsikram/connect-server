@@ -96,7 +96,7 @@ async function authorize(config, code, verifier) {
 
 async function getAccessToken(config, connection) {
     const [iv, tag, encrypted] = connection.refreshToken.split('.').map((part) => Buffer.from(part, 'base64'));
-    const cipher = tokenCipher(config, connection._id, connection.googleSubject, iv, tag);
+    const cipher = tokenCipher(config, connection.id, connection.googleSubject, iv, tag);
     const refreshToken = Buffer.concat([cipher.update(encrypted), cipher.final()]).toString('utf8');
     const token = await exchange(config, { grant_type: 'refresh_token', refresh_token: refreshToken });
     return token.access_token;

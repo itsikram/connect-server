@@ -3,12 +3,22 @@
  * Handles AI-powered natural language queries about connect locations
  */
 
-const Profile = require("../models/Profile");
-const Relationship = require("../models/Relationship");
+const { prisma } = require("../utils/db");
+const { findProfileWithGraph } = require("../utils/profileGraph");
+
+/** Profile with its graph arrays (connects as ids), as Profile.findById returned. */
+const loadProfile = (profileId) => findProfileWithGraph({ id: String(profileId) });
+
+const saveLastLocation = (profileId, lat, lon) =>
+  prisma.profile.update({
+    where: { id: String(profileId) },
+    data: { lastLocation: { latitude: lat, longitude: lon, timestamp: new Date() } },
+  });
 const {
   processLocationChatQuery,
   getFullConnectDetails,
 } = require("../services/ai/chatLocationService");
+const { isValidLocation, locationHiddenIds } = require("../services/ai/locationService");
 const { translate } = require("../utils/localization/translations");
 
 /**
@@ -50,7 +60,8 @@ exports.chatLocationQuery = async (req, res, next) => {
     const lat = parseFloat(latitude);
     const lon = parseFloat(longitude);
 
-    if (isNaN(lat) || isNaN(lon)) {
+    // Range too: the coordinates are saved as the user's location below.
+    if (!isValidLocation(lat, lon)) {
       return res.status(400).json({
         error: true,
         message: translate("invalidLocation", lang),
@@ -64,7 +75,7 @@ exports.chatLocationQuery = async (req, res, next) => {
       });
     }
 
-    const userProfile = await Profile.findById(profileId);
+    const userProfile = await loadProfile(profileId);
     if (!userProfile) {
       return res.status(404).json({
         error: true,
@@ -73,13 +84,7 @@ exports.chatLocationQuery = async (req, res, next) => {
     }
 
     // Update user's location
-    await Profile.findByIdAndUpdate(profileId, {
-      lastLocation: {
-        latitude: lat,
-        longitude: lon,
-        timestamp: new Date(),
-      },
-    });
+    await saveLastLocation(profileId, lat, lon);
 
     // Process the chat query
     const chatResponse = await processLocationChatQuery(
@@ -201,19 +206,32 @@ exports.getChatConnectsList = async (req, res, next) => {
       });
     }
 
-    const userProfile = await Profile.findById(profileId).populate({
-      path: "connects",
-      select: [
-        "_id",
-        "fullName",
-        "displayName",
-        "profilePic",
-        "lastLocation",
-        "presentAddress",
-        "permanentAddress",
-        "isActive",
-      ],
+    const userProfile = await prisma.profile.findUnique({
+      where: { id: String(profileId) },
+      select: {
+        id: true,
+        connects: {
+          orderBy: { createdAt: "asc" },
+          select: {
+            connectDoc: {
+              select: {
+                id: true,
+                fullName: true,
+                displayName: true,
+                profilePic: true,
+                lastLocation: true,
+                presentAddress: true,
+                permanentAddress: true,
+                isActive: true,
+              },
+            },
+          },
+        },
+      },
     });
+    if (userProfile) {
+      userProfile.connects = userProfile.connects.map((row) => row.connectDoc).filter(Boolean);
+    }
 
     if (!userProfile || !userProfile.connects) {
       return res.status(200).json({
@@ -224,12 +242,20 @@ exports.getChatConnectsList = async (req, res, next) => {
       });
     }
 
-    const relationshipRows = await Relationship.find({
-      $or: [
-        { userA: profileId, userB: { $in: userProfile.connects } },
-        { userB: profileId, userA: { $in: userProfile.connects } },
-      ],
-    }).select("userA userB relationType");
+    const connectIds = userProfile.connects.map((connect) => connect.id);
+    const hidden = await locationHiddenIds(connectIds);
+    userProfile.connects.forEach((connect) => {
+      if (hidden.has(String(connect.id))) connect.lastLocation = null;
+    });
+    const relationshipRows = await prisma.relationship.findMany({
+      where: {
+        OR: [
+          { userA: String(profileId), userB: { in: connectIds } },
+          { userB: String(profileId), userA: { in: connectIds } },
+        ],
+      },
+      select: { userA: true, userB: true, relationType: true },
+    });
     const relationshipMap = new Map();
     relationshipRows.forEach((row) => {
       const otherId = String(row.userA) === String(profileId)
@@ -283,7 +309,7 @@ exports.getChatConnectsList = async (req, res, next) => {
       .sort((a, b) => {
         if (!a.distance && !b.distance) return 0;
         if (!a.distance) return 1;
-        if (!b.distance) return 1;
+        if (!b.distance) return -1;
         return a.distance.distance - b.distance.distance;
       });
 

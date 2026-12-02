@@ -1,10 +1,34 @@
-const Task = require("../models/Task");
+const { prisma } = require("./db");
+
+const CHECKPOINT_KEYS = new Set(["before30", "before15", "atTime"]);
+
+// Atomically flips notificationSent.<key> to true; true when this call claimed it.
+async function claimCheckpoint(task, key) {
+  if (!CHECKPOINT_KEYS.has(key)) return false;
+  const path = `$.${key}`;
+  const count = await prisma.$executeRawUnsafe(
+    "UPDATE `tasks` SET `notificationSent` = JSON_SET(COALESCE(`notificationSent`, JSON_OBJECT()), ?, true), `updatedAt` = NOW(3) " +
+      "WHERE `id` = ? AND `completed` = 0 AND `taskTime` = ? " +
+      "AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`notificationSent`, ?)), 'false') <> 'true'",
+    path,
+    task.id,
+    task.taskTime,
+    path,
+  );
+  return count > 0;
+}
 const { sendPushToProfile } = require("./pushNotifications");
 const { sendWebPushToProfile } = require("./webPush");
 
 const INTERVAL_MS = 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+// Daily reminders due in minutes a slow tick, timer drift or a restart
+// skipped (up to this long ago) are still sent; the lastReminderDate claim
+// stops a second send for the same day.
+const CATCH_UP_MS = 10 * 60 * 1000;
 let workerInterval = null;
 let isRunning = false;
+let lastTickAt = 0;
 
 function getLocalParts(date, timezone) {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -23,13 +47,28 @@ async function runTaskReminderTick(now = new Date()) {
   if (isRunning) return;
   isRunning = true;
   try {
-    const candidates = await Task.find({
-      completed: false,
-      $or: [
-        { taskTime: { $type: "date" } },
-        { reminderTime: { $type: "string" }, reminderTimezone: { $type: "string" } },
-      ],
-    }).select("_id user text taskTime notificationSent reminderTime reminderTimezone lastReminderDate");
+    const windowMs = Math.min(CATCH_UP_MS, Math.max(INTERVAL_MS, now.getTime() - lastTickAt));
+    const minuteStart = now.getTime() - (now.getTime() % 60000);
+    const candidates = await prisma.task.findMany({
+      where: {
+        completed: false,
+        OR: [
+          { taskTime: { not: null } },
+          { reminderTime: { not: null }, reminderTimezone: { not: null } },
+        ],
+      },
+      select: {
+        id: true,
+        user: true,
+        text: true,
+        taskTime: true,
+        notificationSent: true,
+        reminderTime: true,
+        reminderTimezone: true,
+        lastReminderDate: true,
+        updatedAt: true,
+      },
+    });
 
     for (const task of candidates) {
       if (task.taskTime) {
@@ -47,18 +86,14 @@ async function runTaskReminderTick(now = new Date()) {
               ? elapsedMs >= -15 * 60 * 1000 && elapsedMs < 0
               : elapsedMs >= 0;
           if (!isDue || task.notificationSent?.[checkpoint.key]) continue;
-          const claimed = await Task.findOneAndUpdate(
-            { _id: task._id, completed: false, taskTime: task.taskTime, [`notificationSent.${checkpoint.key}`]: { $ne: true } },
-            { $set: { [`notificationSent.${checkpoint.key}`]: true } },
-            { new: true },
-          );
+          const claimed = await claimCheckpoint(task, checkpoint.key);
           if (!claimed) continue;
           const payload = {
             title: checkpoint.title,
             body: checkpoint.body,
-            data: { type: "task_reminder", taskId: String(task._id), checkpoint: checkpoint.key },
+            data: { type: "task_reminder", taskId: String(task.id), checkpoint: checkpoint.key },
             link: "/tasks",
-            tag: `task-reminder-${task._id}-${checkpoint.key}`,
+            tag: `task-reminder-${task.id}-${checkpoint.key}`,
           };
           await Promise.all([sendPushToProfile(task.user, payload), sendWebPushToProfile(task.user, payload)]);
         }
@@ -71,35 +106,45 @@ async function runTaskReminderTick(now = new Date()) {
         console.warn("[task-reminder] invalid timezone", task.reminderTimezone, error?.message || error);
         continue;
       }
-      const localDate = `${local.year}-${local.month}-${local.day}`;
-      const localTime = `${local.hour}:${local.minute}`;
-      if (task.reminderTime !== localTime || task.lastReminderDate === localDate) continue;
+      const [hour, minute] = String(task.reminderTime).split(":").map(Number);
+      if (!Number.isInteger(hour) || !Number.isInteger(minute)) continue;
+      // Local wall-clock times as UTC timestamps; the slot is the latest
+      // reminder time at or before now (yesterday's when today's is ahead).
+      const nowWall = Date.UTC(+local.year, +local.month - 1, +local.day, +local.hour, +local.minute);
+      const todayWall = Date.UTC(+local.year, +local.month - 1, +local.day, hour, minute);
+      const slotWall = todayWall <= nowWall ? todayWall : todayWall - DAY_MS;
+      const lateMs = nowWall - slotWall;
+      if (lateMs >= windowMs) continue;
+      // Set or edited after a missed slot: wait for the next one.
+      if (lateMs > 0 && task.updatedAt && new Date(task.updatedAt).getTime() >= minuteStart - lateMs + 60000) continue;
+      const localDate = new Date(slotWall).toISOString().slice(0, 10);
+      if (task.lastReminderDate === localDate) continue;
 
-      const claimed = await Task.findOneAndUpdate(
-        {
-          _id: task._id,
+      const { count: claimed } = await prisma.task.updateMany({
+        where: {
+          id: task.id,
           completed: false,
           reminderTime: task.reminderTime,
           reminderTimezone: task.reminderTimezone,
-          lastReminderDate: { $ne: localDate },
+          OR: [{ lastReminderDate: null }, { lastReminderDate: { not: localDate } }],
         },
-        { $set: { lastReminderDate: localDate } },
-        { new: true },
-      );
+        data: { lastReminderDate: localDate },
+      });
       if (!claimed) continue;
 
       const payload = {
         title: "Task reminder",
         body: `Reminder: ${task.text}`,
-        data: { type: "task_reminder", taskId: String(task._id) },
+        data: { type: "task_reminder", taskId: String(task.id) },
         link: "/tasks",
-        tag: `task-reminder-${task._id}`,
+        tag: `task-reminder-${task.id}`,
       };
       await Promise.all([
         sendPushToProfile(task.user, payload),
         sendWebPushToProfile(task.user, payload),
       ]);
     }
+    lastTickAt = now.getTime();
   } catch (error) {
     console.error("[task-reminder] worker tick failed:", error?.message || error);
   } finally {

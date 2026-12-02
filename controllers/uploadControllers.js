@@ -1,5 +1,30 @@
 const streamifier = require('streamifier');
 const { withCloudinaryAccount } = require('../utils/cloudinary')
+const { isDriveStorageEnabled, isAdminDriveConnected } = require('../utils/googleDrive')
+const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
+
+const sendDriveUpload = async (req, res, options, extra = () => ({})) => {
+    try {
+        const result = await uploadUserMediaToDrive(req, req.file, options);
+        return res.status(200).json({ ...extra(result), ...result });
+    } catch (error) {
+        const full = error?.code === 'MEDIA_STORAGE_FULL';
+        const unavailable = error?.code === 'MEDIA_STORAGE_UNAVAILABLE';
+        console.error('[upload] Google Drive upload failed', error?.message || error);
+        if (!res.headersSent) {
+            return res.status(full ? 507 : unavailable ? 503 : 502).json({
+                error: full
+                    ? 'Media storage is full. Please try again later.'
+                    : unavailable
+                        ? 'Media storage is temporarily unavailable. Please try again later.'
+                        : 'Media upload failed',
+                code: full ? 'MEDIA_STORAGE_FULL' : unavailable ? 'MEDIA_STORAGE_UNAVAILABLE' : 'MEDIA_UPLOAD_FAILED',
+                // Google's reason (e.g. invalid_grant), no credentials included
+                detail: error?.failures?.map((f) => `${f.account}: ${f.reason}`).join('; ') || error?.message,
+            });
+        }
+    }
+};
 
 const getCloudinaryErrorResponse = (error) => {
     const message = String(error?.message || error || 'Cloudinary upload failed');
@@ -37,6 +62,10 @@ exports.uploadImage = async (req, res, next) => {
         return res.status(400).json({ error: 'Uploaded file is empty' });
     }
 
+    if (await isDriveStorageEnabled()) {
+        return sendDriveUpload(req, res, { kind: 'image' });
+    }
+
     try {
         await withCloudinaryAccount('image', (cloudinary) => new Promise((resolve, reject) => {
             const uploadStream = cloudinary.uploader.upload_stream(
@@ -61,6 +90,17 @@ exports.uploadImage = async (req, res, next) => {
         if (!res.headersSent) return res.status(500).json({ error: error?.message || 'Upload failed' });
     }
 };
+// Admin assets (site logo, portfolio images): the admin Drive when one is
+// connected, otherwise the same storage as user images.
+exports.uploadAdminAsset = async (req, res, next) => {
+    if (!req.file?.buffer?.length) {
+        return res.status(400).json({ error: req.file ? 'Uploaded file is empty' : 'No file uploaded' });
+    }
+    if (await isAdminDriveConnected()) {
+        return sendDriveUpload(req, res, { kind: 'asset', pool: 'admin' });
+    }
+    return exports.uploadImage(req, res, next);
+};
 exports.uploadVideo = async (req, res, next) => {
 
     if (!req.file) {
@@ -77,13 +117,23 @@ exports.uploadVideo = async (req, res, next) => {
         return res.status(400).json({ error: 'Uploaded file is not a video' });
     }
 
+    if (await isDriveStorageEnabled()) {
+        return sendDriveUpload(req, res, { kind: 'video' }, (result) => ({
+            success: true,
+            videoId: result.public_id,
+            filename: req.file.originalname,
+            size: req.file.size,
+        }));
+    }
+
     // Create an upload stream and pipe the file buffer to Cloudinary
     try {
         await withCloudinaryAccount('video', (cloudinary) => new Promise((resolve, reject) => {
             const uploadStream = cloudinary.uploader.upload_stream(
                 {
+                    // No public_id: Cloudinary generates a unique one. An id built
+                    // from the file name (e.g. "upload.mp4") overwrote other users' videos.
                     resource_type: 'video',
-                    public_id: req.file.originalname.split('.')[0].replace(/[^a-z0-9_-]/gi, '_'),
                     chunk_size: 6000000
                 },
                 (error, result) => {
@@ -133,6 +183,10 @@ exports.uploadFile = async (req, res, next) => {
         const isAudio = mime.startsWith('audio/') ||
             /\.(m4a|mp3|wav|aac|flac|webm|ogg|oga|opus)$/i.test(originalName);
         const needsAudioTranscode = isAudio;
+
+        if (await isDriveStorageEnabled()) {
+            return sendDriveUpload(req, res, { kind: isAudio ? 'audio' : 'file', transcodeAudio: needsAudioTranscode });
+        }
 
         // Cloudinary uses resource_type=video for audio files, but audio is
         // kept in the image account per the media-account policy.

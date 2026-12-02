@@ -1,12 +1,75 @@
 const validDriveAttachment = require('../utils/personalDriveMessage');
-const { isValidObjectId } = require('mongoose')
-const Message = require('../models/Message')
+const { prisma, isValidId: isValidObjectId, populated } = require('../utils/db')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
-const Profile = require('../models/Profile')
 const { notifyNewChatMessage } = require('../utils/chatNotifications')
+const { deliverIfReceiverOnline, markDeliveredWithSeen, markAllSeen } = require('../utils/messageStatus')
 const { senderDisplayName } = require('../utils/messagePreview')
-const { listHasId } = require('../utils/ids')
-const { editMessage: applyMessageEdit, MessageEditError } = require('../utils/messageEdit')
+const { findConversationPage, latestMessageIdsByPeer } = require('../utils/conversationPage')
+const presence = require('../sockets/presence')
+const {
+    isSecureRequest,
+    prepareSecureContent,
+    createSecureMessage,
+    withSecureState,
+    openSecureMessage,
+    deleteSecureContent,
+} = require('../utils/secureMessages')
+const config = require('../config/config.json')
+
+// Reminder bookkeeping columns never leave the server (was .select('-unseenReminder...')).
+const REMINDER_OMIT = {
+    unseenReminderEmailSentAt: true,
+    unseenReminderEmailProcessingKey: true,
+    unseenReminderEmailProcessingAt: true,
+    unseenReminderEmailLastError: true,
+};
+const PARENT_SELECT = { id: true, _id: true, message: true, senderId: true, attachment: true, timestamp: true, messageType: true };
+const conversationWhere = (a, b) => ({
+    OR: [
+        { senderId: String(a), receiverId: String(b) },
+        { senderId: String(b), receiverId: String(a) },
+    ],
+});
+const findMessage = async (id) =>
+    (isValidObjectId(id) ? prisma.message.findUnique({ where: { id: String(id) } }) : null);
+const findMessageWithParent = async (where) =>
+    populated(await prisma.message.findFirst({ where, include: { parentDoc: true } }), 'parent');
+// Sender profile sent along with a new message to the receiver, who may be a
+// stranger: public fields only (same as sockets/messageSocket.js).
+const SENDER_PROFILE_SELECT = {
+    id: true, fullName: true, displayName: true, username: true, nickname: true, profilePic: true,
+    isVerified: true, isOfficial: true, isActive: true, lastActive: true, user: true,
+    userDoc: { select: { id: true, firstName: true, surname: true } },
+};
+const findSenderProfile = async (senderId) =>
+    populated(await prisma.profile.findUnique({ where: { id: String(senderId) }, select: SENDER_PROFILE_SELECT }), 'user');
+// A reply's parent must belong to the same conversation.
+const findReplyParent = async (parent, a, b) =>
+    (parent && isValidObjectId(parent)
+        ? prisma.message.findFirst({ where: { id: String(parent), ...conversationWhere(a, b) }, select: { id: true } })
+        : null);
+// relationMode "prisma" refuses to delete a message that is still a reply's
+// parent, so replies to the deleted messages lose their link in the same transaction.
+const deleteMessagesWhere = async (where, ids) => {
+    const unlink = [];
+    for (let i = 0; i < ids.length; i += 1000) {
+        unlink.push(prisma.message.updateMany({
+            where: { parent: { in: ids.slice(i, i + 1000).map(String) } },
+            data: { parent: null },
+        }));
+    }
+    const results = await prisma.$transaction([...unlink, prisma.message.deleteMany({ where })]);
+    return results[results.length - 1];
+};
+
+// The signed-in profile is always one side of a conversation. `profileId`
+// query params are ignored: trusting them let any user read anyone's chats.
+const viewerId = (req) => String(req.profile?._id || '');
+const clampLimit = (value, fallback = 20) => {
+    const limit = parseInt(value, 10);
+    if (!Number.isFinite(limit) || limit < 1) return fallback;
+    return Math.min(limit, 100);
+};
 
 
 const reactionProfileId = (reaction) => String(reaction && reaction.profile ? reaction.profile : reaction || '');
@@ -37,11 +100,11 @@ exports.removeMessageReact = async (req, res, next) => {
     try {
         const profileId = req.profile && req.profile._id;
         const { messageId } = req.body;
-        const message = await Message.findById(messageId);
+        const message = await findMessage(messageId);
         if (!message) return res.status(404).json({ message: 'Message not found' });
         if (!canAccessMessage(message, profileId)) return res.status(403).json({ message: 'Message access denied' });
         message.reacts = normalizedReactions(message.reacts).filter((reaction) => String(reaction.profile) !== String(profileId));
-        await message.save();
+        await prisma.message.update({ where: { id: message.id }, data: { reacts: message.reacts } });
         emitReactionUpdate(req.app.get('io'), message);
         return res.status(200).json({ message: 'Message React Removed', updatedMessage: message, reactions: message.reacts });
     } catch (error) { next(error); }
@@ -52,12 +115,12 @@ exports.addMessageReact = async (req, res, next) => {
         const profileId = req.profile && req.profile._id;
         const { messageId, reactType = '👍' } = req.body;
         if (!reactType || typeof reactType !== 'string') return res.status(400).json({ message: 'Invalid reaction type' });
-        const message = await Message.findById(messageId);
+        const message = await findMessage(messageId);
         if (!message) return res.status(404).json({ message: 'Message not found' });
         if (!canAccessMessage(message, profileId)) return res.status(403).json({ message: 'Message access denied' });
         message.reacts = normalizedReactions(message.reacts).filter((reaction) => String(reaction.profile) !== String(profileId));
-        message.reacts.push({ profile: profileId, type: reactType });
-        await message.save();
+        message.reacts.push({ profile: String(profileId), type: reactType });
+        await prisma.message.update({ where: { id: message.id }, data: { reacts: message.reacts } });
         emitReactionUpdate(req.app.get('io'), message);
         return res.status(200).json({ message: 'Message React Added', updatedMessage: message, reactions: message.reacts });
 
@@ -71,17 +134,14 @@ exports.getMedia = async(req,res,next) => {
 
     try {
         const fileUrlRegex = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
-        let getMessages = await Message.find({
-            $or: [
-                { senderId: req.profile._id, receiverId: req.query.profileId },
-                { senderId: req.query.profileId, receiverId: req.profile._id }
-            ],
-            attachment: { $regex: fileUrlRegex }
-        })
-            .select('attachment timestamp')
-            .sort({ timestamp: -1 })
-            .limit(10)
-            .lean();
+        if (!isValidObjectId(req.query.profileId)) return res.status(200).json([]);
+        const candidates = await prisma.message.findMany({
+            where: { ...conversationWhere(viewerId(req), req.query.profileId), attachment: { startsWith: 'http' } },
+            select: { id: true, _id: true, attachment: true, timestamp: true },
+            orderBy: { timestamp: 'desc' },
+            take: 50,
+        });
+        let getMessages = candidates.filter((m) => fileUrlRegex.test(m.attachment || '')).slice(0, 10);
 
         res.json(getMessages).status(200)
         
@@ -101,23 +161,44 @@ exports.getChatList = async(req,res,next) => {
     }, 8000); // 8 second timeout
 
     try {
-        let profileId = req.query.profileId || req.profile._id;
-        const now = new Date();
+        const profileId = viewerId(req);
 
-        // Use two indexed scans instead of a single $or (which cannot use both indexes)
         const profileIdStr = String(profileId);
-        const [sentAgg, receivedAgg] = await Promise.all([
-            Message.aggregate([
-                { $match: { senderId: profileIdStr } },
-                { $sort: { timestamp: -1 } },
-                { $group: { _id: '$receiverId', lastMessage: { $first: '$$ROOT' } } },
-            ]).option({ maxTimeMS: 7500 }),
-            Message.aggregate([
-                { $match: { receiverId: profileIdStr } },
-                { $sort: { timestamp: -1 } },
-                { $group: { _id: '$senderId', lastMessage: { $first: '$$ROOT' } } },
-            ]).option({ maxTimeMS: 7500 }),
+        // Latest message id per peer (one indexed scan per direction) and the
+        // profile's connects don't depend on each other: load them together.
+        const [sentIds, receivedIds, myProfileRow] = await Promise.all([
+            latestMessageIdsByPeer(profileIdStr, 'sent'),
+            latestMessageIdsByPeer(profileIdStr, 'received'),
+            prisma.profile.findUnique({
+                where: { id: profileIdStr },
+                // Slim connect fields (avoid shipping tokens, push subs, nested connects)
+                select: {
+                    id: true,
+                    _id: true,
+                    connects: {
+                        select: {
+                            connectDoc: {
+                                select: {
+                                    id: true, _id: true, fullName: true, displayName: true, username: true, nickname: true,
+                                    profilePic: true, isActive: true, lastActive: true, user: true,
+                                    userDoc: { select: { id: true, _id: true, firstName: true, surname: true } },
+                                },
+                            },
+                        },
+                    },
+                },
+            }),
         ]);
+        const latestIds = [...new Set([...sentIds, ...receivedIds])];
+        const latestMessages = latestIds.length
+            ? await withSecureState(await prisma.message.findMany({ where: { id: { in: latestIds } }, omit: REMINDER_OMIT }))
+            : [];
+        const sentAgg = [];
+        const receivedAgg = [];
+        latestMessages.forEach((m) => {
+            if (m.senderId === profileIdStr) sentAgg.push({ _id: m.receiverId, lastMessage: m });
+            if (m.receiverId === profileIdStr) receivedAgg.push({ _id: m.senderId, lastMessage: m });
+        });
 
         if (timedOut || res.headersSent) return;
 
@@ -133,14 +214,13 @@ exports.getChatList = async(req,res,next) => {
         sentAgg.forEach((row) => consider(row._id, row.lastMessage));
         receivedAgg.forEach((row) => consider(row._id, row.lastMessage));
 
-        // Get profile with slim connect fields (avoid shipping tokens, push subs, nested connects)
-        const myProfile = await Profile.findOne({ _id: profileId })
-            .select('_id connects')
-            .populate({
-                path: 'connects',
-                select: '_id fullName displayName username nickname profilePic isActive lastActive user',
-                populate: { path: 'user', select: 'firstName surname' },
-            });
+        const myProfile = myProfileRow && {
+            _id: myProfileRow._id,
+            connects: myProfileRow.connects
+                .map((c) => c.connectDoc)
+                .filter(Boolean)
+                .map((p) => populated(p, 'user')),
+        };
 
         if (timedOut || res.headersSent) return;
         
@@ -160,11 +240,11 @@ exports.getChatList = async(req,res,next) => {
         // Build profile contacts array
         const profileContacts = myProfile.connects.map(connectProfile => {
             const lastActive = connectProfile.lastActive ? new Date(connectProfile.lastActive) : null;
-            const isOnline = Boolean(connectProfile.isActive) ||
-                (lastActive && (now - lastActive) < 5 * 60 * 1000);
-            
+            const status = presence.statusFromProfile(connectProfile);
+            const isOnline = status.isActive;
+
             return {
-                person: connectProfile,
+                person: { ...connectProfile, isActive: isOnline },
                 messages: messageMap.get(connectProfile._id.toString()) ? [messageMap.get(connectProfile._id.toString())] : [],
                 isOnline: isOnline,
                 lastSeen: lastActive
@@ -195,55 +275,51 @@ exports.getChatList = async(req,res,next) => {
 }
 exports.getChatHistory = async(req,res,next) => {
     try {
-        let profileId = req.query.profileId || req.profile._id
-        let connectId = req.query.connectId
-        let limit = parseInt(req.query.limit) || 20
-        let skip = parseInt(req.query.skip) || 0
-                
-        // Build query for messages between these users
-        const query = {
-            $or: [
-                { senderId: profileId, receiverId: connectId },
-                { senderId: connectId, receiverId: profileId }
-            ]
-        };
+        const profileId = viewerId(req)
+        const connectId = req.query.connectId
+        const limit = clampLimit(req.query.limit)
+        const skip = Math.max(0, parseInt(req.query.skip, 10) || 0)
 
-        // Fetch one extra row instead of a separate countDocuments query
-        const messages = await Message.find(query)
-            .select('-unseenReminderEmailSentAt -unseenReminderEmailProcessingKey -unseenReminderEmailProcessingAt -unseenReminderEmailLastError')
-            .sort({ timestamp: -1 })
-            .skip(skip)
-            .limit(limit + 1)
-            .populate({
-                path: 'parent',
-                select: 'message senderId attachment timestamp messageType',
-            })
-            .lean();
+        if (!profileId || !isValidObjectId(connectId)) {
+            return res.status(400).json({ messages: [], hasMore: false, error: 'connectId is required' });
+        }
+
+        // Fetch one extra row instead of a separate count query
+        const messages = populated(await findConversationPage(profileId, connectId, {
+            omit: REMINDER_OMIT,
+            skip,
+            take: limit + 1,
+            include: { parentDoc: { select: PARENT_SELECT } },
+        }), 'parent');
 
         const hasMore = messages.length > limit;
         const pageMessages = hasMore ? messages.slice(0, limit) : messages;
+        await withSecureState(pageMessages);
 
+        // Chat history is private and changes constantly; never let a browser,
+        // proxy or service worker reuse an old copy.
+        res.set('Cache-Control', 'no-store');
         // Return messages in chronological order (oldest first)
         res.status(200).json({
             messages: pageMessages.reverse(),
             hasMore
         });
-        
+
     } catch (error) {
         console.error('Error fetching chat history:', error);
-        res.status(400).json({ messages: [], hasMore: false });
+        res.status(500).json({ messages: [], hasMore: false, error: 'Could not load messages' });
     }
 }
 
 exports.getOldMessages = async(req,res,next) => {
     try {
-        let profileId = req.query.profileId || req.profile._id
-        let connectId = req.query.connectId
-        let limit = parseInt(req.query.limit) || 20
-        let beforeTimestamp = req.query.beforeTimestamp
-        
+        const profileId = viewerId(req)
+        const connectId = req.query.connectId
+        const limit = clampLimit(req.query.limit)
+        const beforeTimestamp = req.query.beforeTimestamp
+
         // Validate required parameters
-        if (!connectId) {
+        if (!isValidObjectId(connectId)) {
             return res.status(400).json({ 
                 messages: [], 
                 hasMore: false,
@@ -269,32 +345,19 @@ exports.getOldMessages = async(req,res,next) => {
             });
         }
         
-        // Ensure limit is within reasonable bounds
-        if (limit > 100) limit = 100;
-        if (limit < 1) limit = 20;
-                
-        // Build query for messages between these users before the given timestamp
-        const query = {
-            $or: [
-                { senderId: profileId, receiverId: connectId },
-                { senderId: connectId, receiverId: profileId }
-            ],
-            timestamp: { $lt: timestamp }
-        };
-
-        const messages = await Message.find(query)
-            .select('-unseenReminderEmailSentAt -unseenReminderEmailProcessingKey -unseenReminderEmailProcessingAt -unseenReminderEmailLastError')
-            .sort({ timestamp: -1 })
-            .limit(limit + 1)
-            .populate({
-                path: 'parent',
-                select: 'message senderId attachment timestamp messageType',
-            })
-            .lean();
+        // Messages between these users before the given timestamp
+        const messages = populated(await findConversationPage(profileId, connectId, {
+            before: timestamp,
+            omit: REMINDER_OMIT,
+            take: limit + 1,
+            include: { parentDoc: { select: PARENT_SELECT } },
+        }), 'parent');
 
         const hasMore = messages.length > limit;
         const resultMessages = messages.slice(0, limit);
+        await withSecureState(resultMessages);
 
+        res.set('Cache-Control', 'no-store');
         res.status(200).json({
             messages: resultMessages.reverse(),
             hasMore
@@ -302,10 +365,10 @@ exports.getOldMessages = async(req,res,next) => {
         
     } catch (error) {
         console.error('Error fetching old messages:', error);
-        res.status(500).json({ 
-            messages: [], 
+        res.status(500).json({
+            messages: [],
             hasMore: false,
-            error: error.message 
+            error: 'Could not load messages'
         });
     }
 }
@@ -320,31 +383,52 @@ exports.sendMessage = async (req, res, next) => {
     try {
         const io = req.app.get('io');
         const { receiverId, message, attachment, parent, messageType = 'text', callType, callEvent, tempId } = req.body;
+        const secure = isSecureRequest(req.body);
         // Authenticated identity is the sender; the body value is a legacy fallback only.
         const senderId = String(req.profile?._id || req.body.senderId || '');
-        if (!senderId || !receiverId) {
+        if (!senderId || !isValidObjectId(receiverId)) {
             return res.status(400).json({ message: 'senderId and receiverId are required' });
+        }
+        let secureContent = null;
+        if (secure) {
+            const prepared = prepareSecureContent({ message, attachment, messageType });
+            if (!prepared.ok) return res.status(400).json({ message: prepared.error });
+            secureContent = prepared.content;
         }
         // Same canonical room the socket path and both clients use.
         const room = [senderId, String(receiverId)].sort().join('_');
 
+        // The duplicate check, block check and sender profile don't depend on
+        // each other: one round trip instead of three.
+        const checkBlocks = senderId && receiverId && String(senderId) !== String(receiverId);
+        const [existing, blocks, profileData, replyParent] = await Promise.all([
+            tempId ? findMessageWithParent({ senderId, tempId: String(tempId) }) : null,
+            checkBlocks
+                ? prisma.block.findMany({
+                    where: {
+                        OR: [
+                            { profile: senderId, blocked: String(receiverId) },
+                            { profile: String(receiverId), blocked: senderId },
+                        ],
+                    },
+                    select: { profile: true },
+                })
+                : [],
+            findSenderProfile(senderId),
+            findReplyParent(parent, senderId, receiverId),
+        ]);
+        const replyTo = replyParent?.id || null;
+
         // Idempotent retries: return the existing copy of this optimistic message.
-        if (tempId) {
-            const existing = await Message.findOne({ senderId, tempId }).populate('parent');
-            if (existing) {
-                return res.status(200).json({ message: 'Message sent successfully', data: existing, duplicate: true });
-            }
+        if (existing) {
+            await withSecureState(existing);
+            return res.status(200).json({ message: 'Message sent successfully', data: existing, duplicate: true });
         }
 
         // Prevent messaging if either user has blocked the other
-        if (senderId && receiverId && String(senderId) !== String(receiverId)) {
-            const [senderProfile, receiverProfile] = await Promise.all([
-                Profile.findById(senderId).select('blockedUsers'),
-                Profile.findById(receiverId).select('blockedUsers'),
-            ]);
-
-            const senderBlockedReceiver = listHasId(senderProfile?.blockedUsers, receiverId);
-            const receiverBlockedSender = listHasId(receiverProfile?.blockedUsers, senderId);
+        if (checkBlocks) {
+            const senderBlockedReceiver = blocks.some((b) => b.profile === senderId);
+            const receiverBlockedSender = blocks.some((b) => b.profile === String(receiverId));
 
             if (senderBlockedReceiver || receiverBlockedSender) {
                 return res.status(403).json({
@@ -354,36 +438,41 @@ exports.sendMessage = async (req, res, next) => {
             }
         }
 
-        if (!(await validDriveAttachment(attachment, senderId, receiverId))) {
-            return res.status(400).json({ message: 'Upload this Drive attachment for the selected chat first.' });
+        if ((secure && typeof attachment === 'string' && attachment.startsWith('drive-chat:')) ||
+            !(await validDriveAttachment(attachment, senderId, receiverId))) {
+            return res.status(400).json({ message: 'Upload this Drive attachment for the selected standard chat first.' });
         }
 
-        const newMessage = new Message({
-            room,
-            senderId,
-            receiverId: String(receiverId),
-            message,
-            attachment: attachment || undefined,
-            ...(parent && isValidObjectId(parent) ? { parent } : {}),
-            messageType,
-            callType,
-            callEvent,
-            tempId,
-        });
-        await newMessage.save();
+        const newMessage = secureContent
+            ? await createSecureMessage({ room, senderId, receiverId, parent: replyTo, tempId, content: secureContent })
+            : await prisma.message.create({
+                data: {
+                    room,
+                    senderId,
+                    receiverId: String(receiverId),
+                    message: message == null ? undefined : String(message),
+                    attachment: attachment || undefined,
+                    ...(replyTo ? { parent: replyTo } : {}),
+                    messageType,
+                    callType,
+                    callEvent,
+                    tempId: tempId == null ? undefined : String(tempId),
+                    reacts: [],
+                },
+                // Returned with its reply parent, so it needs no second read.
+                include: { parentDoc: true },
+            });
 
-        // Update last active time for sending message
-        await updateLastActive(senderId);
+        let updatedMessage = await withSecureState(
+            secureContent ? await findMessageWithParent({ id: newMessage.id }) : populated(newMessage, 'parent'),
+        );
 
-        let updatedMessage = await Message.findOne({ _id: newMessage._id }).populate('parent');
-        let profileData = await Profile.findById(senderId).populate('user');
-        
         if (!profileData) {
             return res.status(404).json({ message: 'Sender profile not found' });
         }
         
         const senderName = senderDisplayName(profileData);
-        let senderPP = profileData.profilePic || '/default-avatar.png';
+        let senderPP = profileData.profilePic || config.defaultProfile;
         
         // Emit via socket for real-time updates (same events as the socket send path)
         const messagePayload = { updatedMessage, senderName, senderPP, chatPage: true, isRealTime: true, tempId };
@@ -393,8 +482,19 @@ exports.sendMessage = async (req, res, next) => {
         const connectProfile = profileData;
         io.to(String(receiverId)).emit('newMessageToUser', { updatedMessage, senderName, senderPP, chatPage: false, connectProfile, isRealTime: true });
 
-        // Same mobile + web notification fan-out as the socket path
-        await notifyNewChatMessage(io, {
+        // Receiver has the app open right now: delivered (double check).
+        deliverIfReceiverOnline(io, updatedMessage).catch((e) =>
+            console.error('deliver on send failed:', e?.message || e));
+
+        res.status(200).json({
+            message: 'Message sent successfully',
+            data: updatedMessage
+        });
+
+        // After the response, as on the socket path: the sender never waits
+        // for push / web notification delivery or the last-active write.
+        updateLastActive(senderId);
+        notifyNewChatMessage(io, {
             updatedMessage,
             senderId,
             receiverId,
@@ -402,12 +502,8 @@ exports.sendMessage = async (req, res, next) => {
             senderPP,
             senderProfile: profileData,
             room,
-        });
-
-        return res.status(200).json({
-            message: 'Message sent successfully',
-            data: updatedMessage
-        });
+        }).catch((e) => console.error('chat notification failed:', e?.message || e));
+        return;
 
     } catch (error) {
         console.error('Error sending message:', error);
@@ -418,7 +514,7 @@ exports.sendMessage = async (req, res, next) => {
 // Helper function to update last active time
 const updateLastActive = async (userId) => {
     try {
-        await Profile.findByIdAndUpdate(userId, { lastActive: new Date(), isActive: true });
+        await prisma.profile.updateMany({ where: { id: String(userId) }, data: { lastActive: new Date() } });
     } catch (error) {
         console.error('Error updating last active time:', error);
     }
@@ -427,55 +523,50 @@ const updateLastActive = async (userId) => {
 // HTTP-based new messages polling
 exports.getNewMessages = async (req, res, next) => {
     try {
-        const { profileId, connectId, lastMessageId } = req.query;
-        
+        const { connectId, lastMessageId } = req.query;
+        const profileId = viewerId(req);
+
         if (!profileId) {
             return res.status(400).json({ messages: [] });
         }
 
         let query;
         
-        if (connectId) {
+        if (connectId && isValidObjectId(connectId)) {
             // Get messages between two specific users (for Chat.js)
-            query = {
-                $or: [
-                    { senderId: profileId, receiverId: connectId },
-                    { senderId: connectId, receiverId: profileId }
-                ]
-            };
+            query = conversationWhere(profileId, connectId);
             
             // If we have a lastMessageId, only get messages newer than that
             if (lastMessageId) {
-                const lastMessage = await Message.findById(lastMessageId);
+                const lastMessage = await findMessage(lastMessageId);
                 if (lastMessage) {
-                    query.timestamp = { $gt: lastMessage.timestamp };
+                    query.timestamp = { gt: lastMessage.timestamp };
                 }
             }
         } else {
             // Get all new messages for the user (for Main.js)
             query = {
-                receiverId: profileId,
+                receiverId: String(profileId),
                 isSeen: false
             };
             
             // If we have a lastMessageId, only get messages newer than that
             if (lastMessageId) {
-                const lastMessage = await Message.findById(lastMessageId);
+                const lastMessage = await findMessage(lastMessageId);
                 if (lastMessage) {
-                    query.timestamp = { $gt: lastMessage.timestamp };
+                    query.timestamp = { gt: lastMessage.timestamp };
                 }
             }
         }
         
-        const newMessages = await Message.find(query)
-            .select('-unseenReminderEmailSentAt -unseenReminderEmailProcessingKey -unseenReminderEmailProcessingAt -unseenReminderEmailLastError')
-            .sort({ timestamp: -1 })
-            .limit(20)
-            .populate({
-                path: 'parent',
-                select: 'message senderId attachment timestamp messageType',
-            })
-            .lean();
+        const newMessages = populated(await prisma.message.findMany({
+            where: query,
+            omit: REMINDER_OMIT,
+            orderBy: { timestamp: 'desc' },
+            take: 20,
+            include: { parentDoc: { select: PARENT_SELECT } },
+        }), 'parent');
+        await withSecureState(newMessages);
 
         const senderIds = [
             ...new Set(
@@ -486,9 +577,10 @@ exports.getNewMessages = async (req, res, next) => {
         ];
         const senders =
             senderIds.length > 0
-                ? await Profile.find({ _id: { $in: senderIds } })
-                      .select('name profilePic')
-                      .lean()
+                ? await prisma.profile.findMany({
+                      where: { id: { in: senderIds } },
+                      select: { id: true, _id: true, fullName: true, profilePic: true },
+                  })
                 : [];
         const senderMap = new Map(
             senders.map((profile) => [String(profile._id), profile]),
@@ -498,11 +590,11 @@ exports.getNewMessages = async (req, res, next) => {
             const senderProfile = senderMap.get(String(msg.senderId));
             return {
                 ...msg,
-                senderName: senderProfile?.name || msg.senderName || 'Connect',
+                senderName: senderProfile?.fullName || msg.senderName || 'Connect',
                 senderPP:
                     senderProfile?.profilePic ||
                     msg.senderPP ||
-                    '/default-avatar.png',
+                    config.defaultProfile,
             };
         });
         
@@ -521,13 +613,13 @@ exports.getNewMessages = async (req, res, next) => {
 // Count unseen new messages for sidebar/update checks
 exports.getNewMessagesCount = async (req, res, next) => {
     try {
-        const { profileId } = req.query;
+        const profileId = viewerId(req);
 
         if (!profileId) {
             return res.status(400).json({ hasNewMessages: false, count: 0 });
         }
 
-        const count = await Message.countDocuments({ receiverId: profileId, isSeen: false });
+        const count = await prisma.message.count({ where: { receiverId: String(profileId), isSeen: false } });
         return res.status(200).json({
             hasNewMessages: count > 0,
             count
@@ -547,7 +639,7 @@ exports.getMessageReactions = async (req, res, next) => {
             return res.status(400).json({ reactions: [] });
         }
         
-        const message = await Message.findById(messageId);
+        const message = await findMessage(messageId);
         
         if (!message) {
             return res.status(404).json({ reactions: [] });
@@ -579,11 +671,21 @@ exports.markMessageAsSeen = async (req, res, next) => {
         const myId = String(req.profile._id);
         const validIds = ids.map(String).filter((id) => isValidObjectId(id));
         // Only the receiver can mark a message as seen.
-        const seenFilter = { _id: { $in: validIds }, receiverId: myId, isSeen: { $ne: true } };
-        const toUpdate = await Message.find(seenFilter).select('_id room senderId receiverId timestamp').lean();
-        const result = toUpdate.length > 0
-            ? await Message.updateMany({ _id: { $in: toUpdate.map((m) => m._id) } }, { $set: { isSeen: true } })
-            : { modifiedCount: 0, matchedCount: 0 };
+        const seenFilter = { id: { in: validIds }, receiverId: myId, isSeen: false };
+        const toUpdate = await prisma.message.findMany({
+            where: seenFilter,
+            select: { id: true, _id: true, room: true, senderId: true, receiverId: true, timestamp: true },
+        });
+        let result = { modifiedCount: 0, matchedCount: 0 };
+        if (toUpdate.length > 0) {
+            const { count } = await prisma.message.updateMany({
+                where: { id: { in: toUpdate.map((m) => m.id) }, isSeen: false },
+                data: { isSeen: true },
+            });
+            result = { modifiedCount: count, matchedCount: toUpdate.length };
+            // Seen implies delivered.
+            await markDeliveredWithSeen(toUpdate.map((m) => m.id));
+        }
 
         if (result.modifiedCount > 0) {
             const io = req.app.get('io');
@@ -617,6 +719,34 @@ exports.markMessageAsSeen = async (req, res, next) => {
     }
 };
 
+// "Mark all as read": every unseen message to me becomes seen, or only the
+// ones from `connectId` when it is given. Senders see the eye icon and my
+// other devices clear their unread badges (utils/messageStatus.js).
+exports.markAllMessagesAsSeen = async (req, res, next) => {
+    try {
+        const myId = viewerId(req);
+        const connectId = req.body?.connectId || null;
+        if (!myId) {
+            return res.status(401).json({ message: 'Not signed in' });
+        }
+        if (connectId && !isValidObjectId(connectId)) {
+            return res.status(400).json({ message: 'Invalid connectId' });
+        }
+
+        const result = await markAllSeen(req.app.get('io'), { receiverId: myId, connectId });
+        res.set('Cache-Control', 'no-store');
+        return res.status(200).json({
+            message: 'Messages marked as read',
+            updatedCount: result.count,
+            senderIds: result.senderIds,
+            seenAt: result.seenAt,
+        });
+    } catch (error) {
+        console.error('Error marking all messages as read:', error);
+        return res.status(500).json({ message: 'Could not mark messages as read' });
+    }
+};
+
 exports.deleteMessage = async (req, res, next) => {
     try {
         const { messageId } = req.body;
@@ -625,7 +755,7 @@ exports.deleteMessage = async (req, res, next) => {
             return res.status(400).json({ message: 'Message ID is required' });
         }
         
-        const message = await Message.findById(messageId);
+        const message = await findMessage(messageId);
         
         if (!message) {
             return res.status(404).json({ message: 'Message not found' });
@@ -638,8 +768,9 @@ exports.deleteMessage = async (req, res, next) => {
         }
         
         // Delete the message
-        await Message.findByIdAndDelete(messageId);
+        await deleteMessagesWhere({ id: message.id }, [message.id]);
         await deleteCloudinaryResources([message.attachment]);
+        await deleteSecureContent([message.id]);
         
         // Emit real-time event to all users in the chat room
         const io = req.app.get('io');
@@ -657,27 +788,60 @@ exports.deleteMessage = async (req, res, next) => {
     }
 };
 
-// Edit the text of one of my messages; both participants get `messageEdited`.
+// Same rules as canEditMessage on the clients: my own plain text messages.
 exports.editMessage = async (req, res, next) => {
     try {
-        const { messageId } = req.body || {};
-        const text = req.body?.message ?? req.body?.text;
-        const result = await applyMessageEdit({
-            io: req.app.get('io'),
-            profileId: req.profile?._id,
-            messageId,
-            text,
-        });
-        return res.status(200).json({
-            message: result.changed ? 'Message edited successfully' : 'Message unchanged',
-            data: result.message,
-        });
-    } catch (error) {
-        if (error instanceof MessageEditError) {
-            return res.status(error.status).json({ message: error.message });
+        const { messageId } = req.body;
+        const text = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+
+        if (!messageId) {
+            return res.status(400).json({ message: 'Message ID is required' });
         }
+        if (!text) {
+            return res.status(400).json({ message: 'Message text is required' });
+        }
+
+        const message = await findMessage(messageId);
+        if (!message) {
+            return res.status(404).json({ message: 'Message not found' });
+        }
+        if (String(message.senderId) !== viewerId(req)) {
+            return res.status(403).json({ message: 'You can only edit your own messages' });
+        }
+        if ((message.messageType || 'text') !== 'text' || !String(message.message || '').trim()) {
+            return res.status(400).json({ message: 'Only text messages can be edited' });
+        }
+
+        const unchanged = text === String(message.message || '').trim();
+        if (!unchanged) {
+            await prisma.message.update({
+                where: { id: message.id },
+                data: { message: text, isEdited: true, editedAt: new Date() },
+            });
+        }
+        const updatedMessage = await findMessageWithParent({ id: message.id });
+
+        const io = req.app.get('io');
+        if (io && !unchanged) {
+            // Room + both participants: open chats, chat-list previews and
+            // every other device of either side.
+            io.to([message.room, String(message.senderId), String(message.receiverId)].filter(Boolean))
+                .emit('messageEdited', {
+                    messageId: String(message.id),
+                    _id: String(message.id),
+                    room: message.room,
+                    senderId: String(message.senderId),
+                    receiverId: String(message.receiverId),
+                    message: updatedMessage.message,
+                    isEdited: Boolean(updatedMessage.isEdited),
+                    editedAt: updatedMessage.editedAt,
+                });
+        }
+
+        return res.status(200).json({ message: 'Message edited successfully', data: updatedMessage });
+    } catch (error) {
         console.error('Error editing message:', error);
-        return res.status(500).json({ message: 'Internal server error' });
+        next(error);
     }
 };
 
@@ -690,16 +854,13 @@ exports.deleteConversation = async (req, res, next) => {
             return res.status(400).json({ message: 'Profile ID and connect ID are required' });
         }
 
-        const conversationQuery = {
-            $or: [
-                { senderId: profileId, receiverId: String(connectId) },
-                { senderId: String(connectId), receiverId: profileId },
-            ],
-        };
+        const conversationQuery = conversationWhere(profileId, connectId);
 
-        const messages = await Message.find(conversationQuery).select('attachment');
-        const result = await Message.deleteMany(conversationQuery);
+        const messages = await prisma.message.findMany({ where: conversationQuery, select: { id: true, attachment: true, messageType: true } });
+        const deleted = await deleteMessagesWhere(conversationQuery, messages.map((message) => message.id));
+        const result = { deletedCount: deleted.count };
         await deleteCloudinaryResources(messages.map((message) => message.attachment));
+        await deleteSecureContent(messages.filter((message) => message.messageType === 'secure').map((message) => message.id));
 
         const io = req.app.get('io');
         if (io) {
@@ -729,7 +890,8 @@ exports.sendBump = async (req, res, next) => {
     try {
         const io = req.app.get('io');
         const connectProfile = req.body?.connectProfile;
-        const myProfile = req.body?.myProfile || req.profile?._id;
+        // A bump always comes from the signed-in profile.
+        const myProfile = req.profile?._id;
         const result = await require('../utils/sendBump').sendBump(io, {
             connectProfile,
             myProfile,
@@ -738,6 +900,41 @@ exports.sendBump = async (req, res, next) => {
             return res.status(400).json({ message: 'Bump failed', reason: result.reason });
         }
         return res.status(200).json({ message: 'Bump sent', skipped: !!result.skipped });
+    } catch (error) {
+        next(error);
+    }
+};
+
+// One-time read of a vanishing secure message by its receiver.
+exports.openSecureMessage = async (req, res, next) => {
+    try {
+        const result = await openSecureMessage({ messageId: req.body?.messageId, profileId: viewerId(req) });
+        res.set('Cache-Control', 'no-store');
+        if (!result.ok) {
+            return res.status(result.status || 400).json({ message: result.error, state: result.state || null });
+        }
+
+        const { message, openedAt } = result;
+        const io = req.app.get('io');
+        if (io) {
+            // Both participants on every device: the sender sees "Opened",
+            // the receiver's other devices lock the bubble.
+            io.to([message.room, String(message.senderId), String(message.receiverId)].filter(Boolean))
+                .emit('secureMessageOpened', {
+                    messageId: String(message.id),
+                    _id: String(message.id),
+                    room: message.room,
+                    senderId: String(message.senderId),
+                    receiverId: String(message.receiverId),
+                    openedAt,
+                });
+        }
+
+        return res.status(200).json({
+            messageId: String(message.id),
+            openedAt,
+            content: result.content,
+        });
     } catch (error) {
         next(error);
     }
