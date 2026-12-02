@@ -154,7 +154,10 @@ stub('../config/prisma', { prisma, isMySQLReady: () => true });
 stub('./socketAuth', { profileIdOf: (socket) => socket.handshake.query.profile });
 stub('../utils/checkIsActive', async () => false);
 stub('../utils/updateLastActive', async (id) => { lastActiveWrites.push(String(id)); });
-stub('../utils/pushNotifications', { sendDataPushToProfile: async () => {} });
+const dataPushes = [];
+stub('../utils/pushNotifications', {
+    sendDataPushToProfile: async (profileId, data) => { dataPushes.push({ profileId, data }); },
+});
 stub('../utils/chatNotifications', {
     notifyNewChatMessage: async (io, payload) => {
         notifications.push(payload);
@@ -477,4 +480,37 @@ test('an expression is never sent to someone who is not a connect', async () => 
     await sleep(100);
     assert.equal(ack.ok, false);
     assert.equal(leaked, false);
+});
+
+// ── live voice (background start by push) ──────────────────────────────
+const room = [A, B].sort().join('_');
+const pushesOfType = (type) => dataPushes.filter((push) => push.data.type === type);
+
+test('live voice start and stop also reach the friend by data push', async () => {
+    dataPushes.length = 0;
+    const started = once(bob, 'live-voice-start');
+    alice.emit('live-voice-start', { to: B, channelName: room });
+    const relayed = await started;
+    assert.equal(relayed.from, A);
+    await sleep(QUERY_DELAY_MS * 3);
+    const [startPush] = pushesOfType('live_voice_start');
+    assert.equal(startPush.profileId, B);
+    assert.equal(startPush.data.from, A);
+    assert.equal(startPush.data.channelName, room);
+
+    // A stop with only the room still finds the friend to push to.
+    alice.emit('live-voice-stop', { channelName: room });
+    await sleep(QUERY_DELAY_MS * 3);
+    const [stopPush] = pushesOfType('live_voice_stop');
+    assert.equal(stopPush.profileId, B);
+    assert.equal(stopPush.data.channelName, room);
+});
+
+test("live voice in someone else's room is never pushed", async () => {
+    dataPushes.length = 0;
+    const other = [B, 'e'.repeat(24)].sort().join('_');
+    alice.emit('live-voice-start', { to: B, channelName: other });
+    alice.emit('live-voice-stop', { channelName: other });
+    await sleep(QUERY_DELAY_MS * 4);
+    assert.deepEqual(dataPushes, []);
 });

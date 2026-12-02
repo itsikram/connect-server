@@ -101,6 +101,9 @@ module.exports = function messageSocket(io, socket, profileId) {
     return ids.length === 2 && ids.every(isValidObjectId) && ids.includes(me);
   };
   const roomWith = (otherId) => [me, String(otherId)].sort().join("_");
+  // The other profile of one of my 1:1 rooms (already checked by isOwnChatRoom).
+  const peerOfRoom = (roomId) =>
+    isOwnChatRoom(roomId) ? roomId.split("_").find((id) => id !== me) || null : null;
 
   // Delivery status (utils/messageStatus.js): messages waiting for this
   // profile count as delivered once its app is open - when this socket
@@ -1012,6 +1015,21 @@ module.exports = function messageSocket(io, socket, profileId) {
       // Also notify the 1:1 chat room so a peer that is in the conversation
       // still auto-joins if they are not currently addressed by profile id.
       io.to(String(channelName)).emit("live-voice-start", payload);
+      // Data-only push too, like speak_message: a phone with the app in the
+      // background, locked or closed has no live socket, and its native FCM
+      // service starts receiving live voice (the app ignores it on screen).
+      sendDataPushToProfile(String(to), {
+        type: "live_voice_start",
+        from: payload.from,
+        channelName: payload.channelName,
+        callerName: payload.callerName,
+        // Shown as-is by app builds older than LiveVoicePush (instead of a
+        // blank "new notification"); the shared id lets the stop replace it.
+        title: payload.callerName,
+        body: "Started live voice",
+        messageId: `live-voice-${payload.channelName}`,
+        priority: "high",
+      }).catch((e) => console.error("FCM live_voice_start send failed:", e?.message || e));
     } catch (e) {
       console.error("live-voice-start relay failed:", e?.message || e);
     }
@@ -1034,6 +1052,19 @@ module.exports = function messageSocket(io, socket, profileId) {
       // disconnects if they are not currently addressed by profile id.
       if (channelName) {
         io.to(String(channelName)).emit("live-voice-stop", payload);
+      }
+      // Clears a pending background start / "tap to listen" notification.
+      const peer = to || peerOfRoom(String(channelName || ""));
+      if (peer) {
+        sendDataPushToProfile(String(peer), {
+          type: "live_voice_stop",
+          from: String(profileId),
+          channelName: channelName ? String(channelName) : "",
+          title: "Live voice",
+          body: "Live voice ended",
+          messageId: `live-voice-${channelName || roomWith(peer)}`,
+          priority: "high",
+        }).catch((e) => console.error("FCM live_voice_stop send failed:", e?.message || e));
       }
     } catch (e) {
       console.error("live-voice-stop relay failed:", e?.message || e);
