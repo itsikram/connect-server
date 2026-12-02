@@ -112,6 +112,11 @@ Router.get('/server-settings', isAdminAuth, getAdminServerSettings);
 Router.put('/server-settings', isAdminRole, updateAdminServerSettings);
 Router.post('/server-settings/check', isAdminRole, checkAdminServers);
 
+// Quick apps shown on the web and Expo Menu page
+const quickApps = require('../controllers/quickAppsController');
+Router.get('/quick-apps', isAdminAuth, quickApps.getAdminQuickApps);
+Router.put('/quick-apps', isAdminRole, quickApps.updateAdminQuickApps);
+
 const driveSettings = require('../controllers/driveSettingsController');
 Router.get('/gdrive', isAdminAuth, driveSettings.getDriveSettings);
 Router.put('/gdrive', isAdminRole, driveSettings.updateDriveSettings);
