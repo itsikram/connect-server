@@ -14,6 +14,8 @@ Router.get('/',getData)
 Router.put('/', isAdminRole, updateData)
 // Live servers the web and Expo clients should use (set in admin → Settings → Servers).
 Router.get('/server-config', getClientServerConfig)
+// Quick apps on the Menu page (set in admin → Quick Apps)
+Router.get('/quick-apps', require('../controllers/quickAppsController').getPublicQuickApps)
 // Every Android APK version, newest first, for the web download page
 Router.get('/apk-versions', require('../controllers/apkController').listVersionsPublic)
 
