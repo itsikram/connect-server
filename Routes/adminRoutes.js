@@ -161,4 +161,22 @@ Router.delete('/ai-auto-post/:id', isAdminRole, aiAutoPostController.deleteGener
 Router.post('/ai-auto-post/pause', isAdminRole, (req, res, next) => aiAutoPostController.setPaused({ ...req, body: { ...(req.body || {}), paused: true } }, res, next));
 Router.post('/ai-auto-post/resume', isAdminRole, (req, res, next) => aiAutoPostController.setPaused({ ...req, body: { ...(req.body || {}), paused: false } }, res, next));
 
+// AI Content Studio: images (Gemini), presenter videos (HeyGen), copy and scripts (Claude / Gemini)
+const aiStudio = require('../controllers/aiStudioController');
+Router.get('/ai-studio/settings', isAdminRole, aiStudio.getSettings);
+Router.put('/ai-studio/settings', isAdminRole, aiStudio.updateSettings);
+Router.post('/ai-studio/test', isAdminRole, aiStudio.testProvider);
+Router.get('/ai-studio/claude-models', isAdminRole, aiStudio.listClaudeModels);
+Router.get('/ai-studio/heygen/avatars', isAdminRole, aiStudio.listAvatars);
+Router.get('/ai-studio/heygen/voices', isAdminRole, aiStudio.listVoices);
+Router.post('/ai-studio/ideas', isAdminRole, aiStudio.ideas);
+Router.get('/ai-studio/items', isAdminRole, aiStudio.list);
+Router.post('/ai-studio/items', isAdminRole, aiStudio.create);
+Router.get('/ai-studio/items/:id', isAdminRole, aiStudio.get);
+Router.put('/ai-studio/items/:id', isAdminRole, aiStudio.update);
+Router.post('/ai-studio/items/:id/publish', isAdminRole, aiStudio.publish);
+Router.post('/ai-studio/items/:id/unpublish', isAdminRole, aiStudio.unpublish);
+Router.post('/ai-studio/items/:id/regenerate', isAdminRole, aiStudio.regenerate);
+Router.delete('/ai-studio/items/:id', isAdminRole, aiStudio.remove);
+
 module.exports = Router;
