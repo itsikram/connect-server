@@ -458,8 +458,10 @@ logFirebaseAndGoogleCloudStatus().catch((e) => {
   );
 });
 
-// Enable pre-flight requests
-app.options("*", cors());
+// Enable pre-flight requests. Browsers may reuse a preflight answer for 2 h
+// (Chrome's cap): without it every authenticated API call from the web app
+// cost two round trips, e.g. fetching a call's token.
+app.options("*", cors({ maxAge: 7200 }));
 
 // Configure CORS
 app.use(
