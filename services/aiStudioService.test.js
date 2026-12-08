@@ -188,3 +188,59 @@ test("Claude switches to an available model when the configured one is gone", as
 test("Claude needs a key", async () => {
   await assert.rejects(() => completeClaude({ apiKey: "", model: "m", prompt: "hi" }), /not configured/);
 });
+
+// ---- HeyGen import (plan-credit workflow) ----
+test("parseHeygenLink accepts ids, HeyGen pages and direct https files only", () => {
+  const id = "0123456789abcdef0123456789abcdef";
+  assert.deepEqual(heygen.parseHeygenLink(id), { videoId: id });
+  assert.deepEqual(heygen.parseHeygenLink(`https://app.heygen.com/videos/${id}`), { videoId: id });
+  assert.deepEqual(heygen.parseHeygenLink(`https://app.heygen.com/share/${id}?sid=x`), { videoId: id });
+  assert.deepEqual(heygen.parseHeygenLink("https://files.example.com/v/clip.mp4"), { directUrl: "https://files.example.com/v/clip.mp4" });
+  assert.equal(heygen.parseHeygenLink("http://files.example.com/clip.mp4"), null);
+  assert.equal(heygen.parseHeygenLink("https://127.0.0.1/clip.mp4"), null);
+  assert.equal(heygen.parseHeygenLink("https://localhost/clip.mp4"), null);
+  assert.equal(heygen.parseHeygenLink("not a link"), null);
+});
+
+test("listVideos maps the HeyGen account videos", async () => {
+  reset(async () => ({
+    status: 200,
+    data: { data: [{ id: "v1", title: "Hello", status: "completed", created_at: 1765000000, duration: 12.5, thumbnail_url: "https://t", captioned_video_url: "https://c" }], has_more: true, next_token: "n2" },
+  }));
+  const result = await heygen.listVideos("key", { title: "Hel" });
+  assert.match(calls[0].url, /\/v3\/videos$/);
+  assert.equal(calls[0].params.title, "Hel");
+  assert.equal(result.nextToken, "n2");
+  assert.deepEqual(result.videos[0], { id: "v1", title: "Hello", status: "completed", createdAt: new Date(1765000000000).toISOString(), duration: 12.5, thumbnailUrl: "https://t", hasCaptions: true });
+});
+
+test("subtitles become a plain transcript", () => {
+  const srt = "1\n00:00:00,000 --> 00:00:02,000\nHello there\n\n2\n00:00:02,000 --> 00:00:04,000\nThree quick tips";
+  assert.equal(studio.subtitlesToText(srt), "Hello there Three quick tips");
+});
+
+test("HeyGen-app presenter is accepted and needs no avatar", () => {
+  const options = studio.normalizeOptions({ kind: "video", presenter: "heygen-app" });
+  assert.equal(options.presenter, "heygen-app");
+  assert.equal(studio.normalizeOptions({ kind: "video", presenter: "other" }).presenter, "avatar");
+});
+
+test("video caption prompt uses the transcript and language", () => {
+  const prompt = writer.buildVideoCaptionPrompt({ title: "Deadlines", transcript: "break work into steps", language: "Bangla" });
+  assert.match(prompt, /break work into steps/);
+  assert.match(prompt, /Bangla/);
+  assert.doesNotMatch(prompt, /"script"/);
+});
+
+test("every content pack brief is valid", () => {
+  const { PACKS } = require("./aiStudio/contentPacks");
+  for (const pack of PACKS) {
+    assert.ok(pack.briefs.length >= 3, pack.id);
+    for (const brief of pack.briefs) {
+      const options = studio.normalizeOptions(brief);
+      assert.equal(options.kind, brief.kind);
+      assert.ok(options.idea.length > 40, brief.idea);
+      if (brief.kind === "video") assert.equal(options.presenter, "heygen-app", "pack videos use plan credits");
+    }
+  }
+});

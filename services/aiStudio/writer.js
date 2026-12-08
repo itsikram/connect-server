@@ -161,6 +161,33 @@ const writeContent = async (kind, options) =>
     temperature: 0.85,
   });
 
+/** Caption + hashtags for a finished video (e.g. one made in the HeyGen web app). */
+const buildVideoCaptionPrompt = ({ title, transcript, notes, ...options }) => {
+  const language = languageOf(options);
+  return [
+    "Write the Connect post caption for a finished short video.",
+    `Video title: ${String(title || "untitled").slice(0, 200)}`,
+    transcript ? `What the presenter says (transcript): ${String(transcript).slice(0, 3000)}` : "No transcript is available; base the caption on the title and notes.",
+    notes ? `Notes from the admin: ${String(notes).slice(0, 800)}` : "",
+    `Language for the caption and hashtags: ${language}. Tone: ${options.tone || "engaging"}.`,
+    "Do not claim anything the video does not say.",
+    `Return a JSON object with exactly these fields:
+- "title": internal title, max 8 words
+- "hook": the first line that stops the scroll
+- "caption": 80-500 characters, starts with the hook, makes people want to watch, may use a few emojis
+- "hashtags": array of up to ${Math.min(8, Math.max(0, Number(options.maxHashtags ?? 5)))} short relevant hashtags without #
+- "category": one lowercase word such as technology, lifestyle, education, business, health, motivation`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+};
+
+const writeVideoCaption = async (input) =>
+  withFallback(input.writer, buildVideoCaptionPrompt(input), (text) => normalizeContent("caption", extractJson(text), input), {
+    maxTokens: 1200,
+    temperature: 0.75,
+  });
+
 /** Brainstorms post ideas: [{ title, idea, kind, format }]. */
 const brainstormIdeas = async ({ writer, niche, language, count = 6 }) => {
   const total = Math.min(12, Math.max(3, Number(count) || 6));
@@ -186,4 +213,14 @@ Return a JSON array of objects: {"title": max 8 words, "idea": one or two senten
   return withFallback(writer, prompt, parse, { maxTokens: 2000, temperature: 0.95 });
 };
 
-module.exports = { writeContent, brainstormIdeas, buildContentPrompt, normalizeContent, extractJson, writerOrder, WRITERS };
+module.exports = {
+  writeContent,
+  writeVideoCaption,
+  brainstormIdeas,
+  buildContentPrompt,
+  buildVideoCaptionPrompt,
+  normalizeContent,
+  extractJson,
+  writerOrder,
+  WRITERS,
+};

@@ -3,13 +3,16 @@
 //   Claude / Gemini  → caption, hashtags, video script, image prompts
 //   Gemini (image)   → post images and generated presenter portraits
 //   HeyGen           → talking-presenter videos (rendered asynchronously)
-// Generation runs in the background; the admin panel polls the item.
+//   HeyGen web app   → or the admin renders the script in HeyGen with plan
+//                      credits and imports the finished video (read-only API use)
+// Generation runs in a small background queue; the admin panel polls the item.
 const crypto = require("crypto");
 const { prisma, isValidId, jsonArray } = require("../utils/db");
 const { storeMedia } = require("../utils/mediaStorage");
 const { ensureOfficialAccount } = require("../utils/connectOfficialAccount");
 const { ensureTables, getStudioKey, resolveModels, shapeItem } = require("../utils/aiStudioStore");
-const { writeContent } = require("./aiStudio/writer");
+const { writeContent, writeVideoCaption } = require("./aiStudio/writer");
+const { getPack, STARTER_PACK_ID } = require("./aiStudio/contentPacks");
 const { generateGeminiImage, ASPECT_RATIOS } = require("./aiStudio/geminiImage");
 const heygen = require("./aiStudio/heygen");
 
@@ -19,6 +22,9 @@ const POLL_GAP_MS = 8000;
 const STALE_GENERATING_MS = 20 * 60 * 1000;
 const STALE_RENDER_MS = 3 * 60 * 60 * 1000;
 const running = new Set();
+const waiting = [];
+const MAX_PARALLEL = Math.max(1, Number(process.env.AI_STUDIO_CONCURRENCY) || 2);
+const PRESENTERS = ["avatar", "generated", "heygen-app"];
 
 const publicError = (error) => String(error?.message || "Generation failed").slice(0, 400);
 const clampText = (value, max) => String(value ?? "").trim().slice(0, max);
@@ -42,11 +48,14 @@ const normalizeOptions = (input = {}) => {
     aspectRatio: kind === "video" ? (heygen.VIDEO_ASPECTS.has(input.aspectRatio) ? input.aspectRatio : "9:16") : aspectRatio,
     variants: Math.min(4, Math.max(1, Number(input.variants) || 1)),
     headlineText: Boolean(input.headlineText),
-    presenter: input.presenter === "generated" ? "generated" : "avatar",
+    // avatar / generated: rendered by the HeyGen API (API credits)
+    // heygen-app: the admin records the script in the HeyGen web app (plan credits)
+    presenter: PRESENTERS.includes(input.presenter) ? input.presenter : "avatar",
     avatarId: clampText(input.avatarId, 128),
     voiceId: clampText(input.voiceId, 128),
     durationSec: Math.min(120, Math.max(15, Number(input.durationSec) || 40)),
     captions: input.captions !== false,
+    useCaptioned: input.useCaptioned !== false,
     authorProfile: isValidId(String(input.authorProfile || "")) ? String(input.authorProfile) : "",
     autoPublish: Boolean(input.autoPublish),
   };
@@ -133,6 +142,18 @@ const startVideo = async (item, written, options, models) => {
   return { job, presenterUrl, imageModel };
 };
 
+/** Runs queued generations a few at a time so provider rate limits are respected. */
+const pump = () => {
+  while (running.size < MAX_PARALLEL && waiting.length) {
+    const id = waiting.shift();
+    runGeneration(id).finally(pump);
+  }
+};
+const enqueue = (id) => {
+  if (!waiting.includes(id) && !running.has(id)) waiting.push(id);
+  setImmediate(pump);
+};
+
 /** Runs the whole pipeline for a freshly created item (in the background). */
 const runGeneration = async (itemId) => {
   if (running.has(itemId)) return;
@@ -159,6 +180,12 @@ const runGeneration = async (itemId) => {
 
     if (options.kind === "text") {
       await finishReady(item.id, { stage: null });
+      return;
+    }
+
+    if (options.kind === "video" && options.presenter === "heygen-app") {
+      // The admin records this script in the HeyGen web app (plan credits), then attaches the video
+      await updateItem(item.id, { status: "awaiting", stage: null });
       return;
     }
 
@@ -204,7 +231,7 @@ const createItem = async ({ input, adminId }) => {
   await ensureTables();
   const options = normalizeOptions(input);
   if (!options.idea) throw Object.assign(new Error("Describe the idea for the content first."), { status: 400 });
-  if (options.kind === "video") {
+  if (options.kind === "video" && options.presenter !== "heygen-app") {
     if (!(await getStudioKey("heygen"))) throw Object.assign(new Error("HeyGen is not configured. Add a HeyGen API key in Settings."), { status: 400 });
     if (options.presenter === "avatar" && !options.avatarId) throw Object.assign(new Error("Pick a HeyGen avatar."), { status: 400 });
     if (!options.voiceId) throw Object.assign(new Error("Pick a HeyGen voice."), { status: 400 });
@@ -226,7 +253,7 @@ const createItem = async ({ input, adminId }) => {
       createdBy: adminId ? String(adminId) : null,
     },
   });
-  setImmediate(() => runGeneration(item.id));
+  enqueue(item.id);
   return shapeItem(item);
 };
 
@@ -259,30 +286,223 @@ const refreshVideo = async (row, { force = false } = {}) => {
       return shapeItem(await prisma.aIStudioItem.findUnique({ where: { id: item.id } }));
     }
     await updateItem(item.id, { stage: "saving video" });
-    let videoUrl = status.videoUrl;
+    const imported = item.options.source === "heygen-import";
+    const sourceVideo = imported && item.options.useCaptioned !== false && status.captionedVideoUrl ? status.captionedVideoUrl : status.videoUrl;
+    let videoUrl = sourceVideo;
     let thumbnailUrl = status.thumbnailUrl;
     let warning = null;
     try {
-      videoUrl = await persist({ sourceUrl: status.videoUrl, mimeType: "video/mp4", name: "ai-studio.mp4" });
+      videoUrl = await persist({ sourceUrl: sourceVideo, mimeType: "video/mp4", name: "ai-studio.mp4" });
       if (status.thumbnailUrl) {
         thumbnailUrl = await persist({ sourceUrl: status.thumbnailUrl, mimeType: "image/jpeg", name: "ai-studio-thumb.jpg" }).catch(() => status.thumbnailUrl);
       }
     } catch (error) {
       console.warn("[ai-studio] could not copy the HeyGen video:", error?.message || error);
-      warning = "The video could not be copied to Google Drive / Cloudinary, so it uses HeyGen's temporary link, which expires. Set up media storage and regenerate before publishing.";
+      warning = "The video could not be copied to Google Drive / Cloudinary, so it uses HeyGen's temporary link, which expires. Set up media storage and try again before publishing.";
     }
+    const copy = item.caption ? {} : await captionForVideo(item, { title: status.title, subtitleUrl: status.subtitleUrl });
     return await finishReady(item.id, {
+      ...copy,
       videoUrl,
       thumbnailUrl: thumbnailUrl || jsonArray(item.images)[0] || null,
       stage: null,
       error: warning,
-      options: { ...item.options, duration: status.duration },
+      options: { ...item.options, ...(copy.options || {}), duration: status.duration },
     });
   } catch (error) {
     // Network / HeyGen hiccup: keep waiting, the next poll tries again
     await updateItem(item.id, { stage: "rendering video" }).catch(() => {});
     console.warn("[ai-studio] HeyGen status check failed:", error?.message || error);
     return shapeItem(await prisma.aIStudioItem.findUnique({ where: { id: item.id } }));
+  }
+};
+
+const badRequest = (message, status = 400) => Object.assign(new Error(message), { status });
+
+/** SRT / VTT subtitles → plain transcript text. */
+const subtitlesToText = (text) =>
+  String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^\d+$/.test(line) && !/-->/.test(line) && !/^WEBVTT/i.test(line))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .slice(0, 4000);
+
+/** Writes a caption for an imported video that has none. Never throws. */
+const captionForVideo = async (item, { title, subtitleUrl } = {}) => {
+  try {
+    await updateItem(item.id, { stage: "writing caption" });
+    let transcript = item.script || "";
+    if (!transcript && subtitleUrl) {
+      const axios = require("axios");
+      const response = await axios.get(subtitleUrl, { responseType: "text", timeout: 20000, validateStatus: () => true });
+      if (response.status < 400) transcript = subtitlesToText(response.data);
+    }
+    const options = normalizeOptions({ ...item.options, kind: "video" });
+    const { data, writer, model } = await writeVideoCaption({ ...options, title: title || item.title, transcript, notes: item.prompt });
+    return {
+      title: data.title,
+      caption: data.caption,
+      hashtags: data.hashtags,
+      writer,
+      writerModel: model,
+      options: { category: data.category, hook: data.hook },
+    };
+  } catch (error) {
+    console.warn("[ai-studio] caption for imported video failed:", error?.message || error);
+    return { caption: title || item.title || "", title: title || item.title };
+  }
+};
+
+/** Copies a video from a direct file link into storage and finishes the item. */
+const importDirect = async (itemId) => {
+  const item = shapeItem(await prisma.aIStudioItem.findUnique({ where: { id: itemId } }));
+  if (!item || item.status !== "processing") return;
+  try {
+    const videoUrl = await persist({ sourceUrl: item.options.importUrl, mimeType: "video/mp4", name: "ai-studio-import.mp4" });
+    let thumbnailUrl = null;
+    try {
+      const generateThumbnail = require("../utils/generateThumbnail");
+      thumbnailUrl = (await generateThumbnail(videoUrl))?.secure_url || null;
+    } catch (_) {
+      // Watch shows the video without a poster frame
+    }
+    const copy = item.caption ? {} : await captionForVideo(item, {});
+    await finishReady(item.id, { ...copy, videoUrl, thumbnailUrl, stage: null, error: null, options: { ...item.options, ...(copy.options || {}) } });
+  } catch (error) {
+    await updateItem(item.id, { status: "failed", stage: null, error: `Could not copy the video: ${publicError(error)}` }).catch(() => {});
+  }
+};
+
+/**
+ * Brings a finished video into an item: a HeyGen video id / link (read through
+ * the API key, which spends no credits) or a direct https link to the file.
+ */
+const startImport = async (row, link, { useCaptioned = true } = {}) => {
+  const item = shapeItem(row);
+  const parsed = heygen.parseHeygenLink(link);
+  if (!parsed) throw badRequest("Paste a HeyGen video link or ID, or a direct https link to the video file.");
+  const base = { ...item.options, useCaptioned: useCaptioned !== false, renderStartedAt: new Date().toISOString() };
+  if (parsed.videoId) {
+    const apiKey = await getStudioKey("heygen");
+    if (!apiKey) throw badRequest("Add your HeyGen API key in Settings so the studio can find the video. Reading a video uses no credits.");
+    try {
+      await heygen.getVideo(apiKey, parsed.videoId, "v3");
+    } catch (error) {
+      if (error.status === 404 || error.status === 403) {
+        throw badRequest("HeyGen didn't return that video for this API key. Check the link, or paste the video's download link instead.");
+      }
+      throw error;
+    }
+    const updated = await updateItem(item.id, {
+      status: "processing",
+      stage: "importing video",
+      providerJobId: parsed.videoId,
+      options: { ...base, source: "heygen-import", heygenApi: "v3" },
+      error: null,
+      checkedAt: null,
+    });
+    setImmediate(() => refreshVideo(updated, { force: true }).catch(() => {}));
+    return shapeItem(updated);
+  }
+  const updated = await updateItem(item.id, {
+    status: "processing",
+    stage: "importing video",
+    providerJobId: null,
+    options: { ...base, source: "link-import", importUrl: parsed.directUrl },
+    error: null,
+  });
+  setImmediate(() => importDirect(item.id));
+  return shapeItem(updated);
+};
+
+/** Attaches the HeyGen-app render to a script item ("needs video"). */
+const attachVideo = async (row, { link, useCaptioned } = {}) => {
+  const item = shapeItem(row);
+  if (item.kind !== "video") throw badRequest("Only video items can take a video");
+  if (!["awaiting", "failed", "ready"].includes(item.status)) throw badRequest("This item is busy or already published", 409);
+  return startImport(item, link, { useCaptioned });
+};
+
+/** A new library item from a video already made in HeyGen (or any video link). */
+const importVideo = async ({ input = {}, adminId }) => {
+  await ensureTables();
+  const options = normalizeOptions({ ...input, kind: "video", presenter: "heygen-app", idea: input.notes || input.idea || "" });
+  const { autoPublish, authorProfile, ...stored } = options;
+  const item = await prisma.aIStudioItem.create({
+    data: {
+      kind: "video",
+      status: "processing",
+      stage: "importing video",
+      prompt: options.idea || null,
+      title: "Imported video",
+      options: { ...stored, imported: true },
+      author: authorProfile || null,
+      autoPublish,
+      createdBy: adminId ? String(adminId) : null,
+    },
+  });
+  try {
+    return await startImport(item, input.link, { useCaptioned: input.useCaptioned });
+  } catch (error) {
+    await updateItem(item.id, { status: "deleted", stage: null }).catch(() => {});
+    throw error;
+  }
+};
+
+/** Queues every brief of a content pack as a library item. */
+const createPack = async ({ packId, adminId, overrides = {} }) => {
+  await ensureTables();
+  const pack = getPack(packId);
+  if (!pack) throw badRequest("Unknown content pack", 404);
+  const { loadStudioSettings } = require("../utils/aiStudioStore");
+  const defaults = (await loadStudioSettings()).defaults || {};
+  const created = [];
+  for (const brief of pack.briefs) {
+    const options = normalizeOptions({
+      writer: overrides.writer || defaults.writer,
+      language: overrides.language || defaults.language,
+      ...brief,
+      authorProfile: overrides.authorProfile || defaults.authorProfile,
+    });
+    const { autoPublish, authorProfile, ...stored } = options;
+    const item = await prisma.aIStudioItem.create({
+      data: {
+        kind: options.kind,
+        status: "generating",
+        stage: "queued",
+        prompt: options.idea,
+        title: options.idea.slice(0, 120),
+        options: { ...stored, pack: pack.id },
+        author: authorProfile || null,
+        autoPublish: false,
+        // Marks pack items so the automatic starter pack never runs twice
+        createdBy: `pack:${pack.id}`,
+      },
+    });
+    enqueue(item.id);
+    created.push(shapeItem(item));
+  }
+  return created;
+};
+
+// The starter pack is generated once, automatically, as soon as a writer and
+// Gemini images are configured. Deleting its items never brings them back.
+let starterDone = false;
+const maybeRunStarterPack = async () => {
+  if (starterDone || process.env.AI_STUDIO_STARTER_PACK === "false") return;
+  const hasWriter = Boolean((await getStudioKey("claude")) || (await getStudioKey("gemini")));
+  if (!hasWriter || !(await getStudioKey("gemini"))) return;
+  starterDone = true;
+  try {
+    // Counts deleted items too, so removing the pack never regenerates it
+    if (await prisma.aIStudioItem.count({ where: { createdBy: `pack:${STARTER_PACK_ID}` } })) return;
+    const items = await createPack({ packId: STARTER_PACK_ID, adminId: null });
+    console.log(`[ai-studio] generating the starter content pack (${items.length} items)`);
+  } catch (error) {
+    starterDone = false;
+    console.warn("[ai-studio] starter pack not started:", error?.message || error);
   }
 };
 
@@ -411,6 +631,7 @@ const regenerateItem = async (row, overrides = {}) => {
     throw Object.assign(new Error("This item is still being generated"), { status: 409 });
   }
   if (item.status === "published") throw Object.assign(new Error("Unpublish it before regenerating"), { status: 409 });
+  if (item.options?.imported) throw badRequest("Imported videos can't be regenerated — edit the caption instead.", 409);
   const options = normalizeOptions({ ...item.options, kind: item.kind, idea: item.prompt, ...overrides });
   const { autoPublish, authorProfile, ...stored } = options;
   await updateItem(item.id, {
@@ -425,7 +646,7 @@ const regenerateItem = async (row, overrides = {}) => {
     providerJobId: null,
     checkedAt: null,
   });
-  setImmediate(() => runGeneration(item.id));
+  enqueue(item.id);
   return getItem(item.id, { refresh: false });
 };
 
@@ -438,6 +659,7 @@ const deleteItem = async (row) => {
 /** Background tick: finishes HeyGen renders and fails jobs that were cut off. */
 const tick = async () => {
   await ensureTables();
+  await maybeRunStarterPack();
   const processing = await prisma.aIStudioItem.findMany({ where: { status: "processing" }, take: 20, orderBy: { updatedAt: "asc" } });
   for (const row of processing) await refreshVideo(row).catch(() => {});
   // A save that was cut off mid-copy: let the next check try again
@@ -446,7 +668,11 @@ const tick = async () => {
     data: { stage: "rendering video", checkedAt: null },
   });
   await prisma.aIStudioItem.updateMany({
-    where: { status: "generating", updatedAt: { lt: new Date(Date.now() - STALE_GENERATING_MS) } },
+    where: {
+      status: "generating",
+      updatedAt: { lt: new Date(Date.now() - STALE_GENERATING_MS) },
+      id: { notIn: [...waiting, ...running] },
+    },
     data: { status: "failed", stage: null, error: "Generation was interrupted (server restart). Regenerate to try again." },
   });
 };
@@ -454,6 +680,11 @@ const tick = async () => {
 module.exports = {
   normalizeOptions,
   createItem,
+  importVideo,
+  attachVideo,
+  createPack,
+  maybeRunStarterPack,
+  subtitlesToText,
   runGeneration,
   refreshVideo,
   getItem,
