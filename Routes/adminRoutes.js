@@ -163,6 +163,7 @@ Router.post('/ai-auto-post/resume', isAdminRole, (req, res, next) => aiAutoPostC
 
 // AI Content Studio: images (Gemini), presenter videos (HeyGen), copy and scripts (Claude / Gemini)
 const aiStudio = require('../controllers/aiStudioController');
+Router.use('/ai-studio', aiStudio.rememberBase);
 Router.get('/ai-studio/settings', isAdminRole, aiStudio.getSettings);
 Router.put('/ai-studio/settings', isAdminRole, aiStudio.updateSettings);
 Router.post('/ai-studio/test', isAdminRole, aiStudio.testProvider);
