@@ -4,6 +4,7 @@ const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
 const { withCloudinaryAccount } = require('../utils/cloudinary')
 const { isDriveStorageEnabled } = require('../utils/googleDrive')
 const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
+const { keepConnectSoundFields } = require('../utils/connectSounds')
 
 const defaultSettings = () => ({
     isShareEmotion: false,
@@ -129,6 +130,15 @@ exports.updateSetting = async (req, res, next) => {
         if (!existing) {
             const saved = await createSetting(profileId, settingObject)
             return res.status(200).json(saved)
+        }
+
+        // Per-connection ringtone / message sound survive a save from an
+        // older app build that does not know those fields.
+        if (settingObject.connectChatSettings && typeof settingObject.connectChatSettings === 'object') {
+            settingObject.connectChatSettings = keepConnectSoundFields(
+                existing.connectChatSettings,
+                settingObject.connectChatSettings,
+            )
         }
 
         const updatedSetting = await prisma.setting.update({

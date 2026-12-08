@@ -129,6 +129,9 @@ exports.saveNotification = async (io, data) => {
       link: notificationLink,
       type: notificationType,
       tag: data.pushTag || `connect-${String(dedupeId)}`,
+      // Per-connection message sound (chat pushes only; see connectSounds).
+      ...(data.pushSound ? { sound: data.pushSound } : {}),
+      ...(data.pushSilent ? { silent: true } : {}),
       data: data.data || {},
     }).catch((err) => {
       console.warn(
