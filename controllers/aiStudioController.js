@@ -4,6 +4,7 @@ const { toAdminSettings, saveStudioSettings, getStudioKey, resolveModels } = req
 const { brainstormIdeas } = require("../services/aiStudio/writer");
 const { completeClaude, listClaudeModels } = require("../services/aiStudio/claude");
 const heygen = require("../services/aiStudio/heygen");
+const { listPacks } = require("../services/aiStudio/contentPacks");
 
 const send = (res, error, fallback = 500) => {
   const status = error?.status && error.status >= 400 && error.status < 600 ? error.status : fallback;
@@ -98,6 +99,63 @@ exports.listVoices = async (req, res) => {
     );
   } catch (error) {
     return send(res, error, 502);
+  }
+};
+
+/** Videos in the HeyGen account (made in the web app with plan credits, or by the API). */
+exports.listHeygenVideos = async (req, res) => {
+  try {
+    const apiKey = await getStudioKey("heygen");
+    if (!apiKey) return res.json({ videos: [], nextToken: null });
+    return res.json(await heygen.listVideos(apiKey, { token: req.query.token, title: req.query.q }));
+  } catch (error) {
+    return send(res, error, 502);
+  }
+};
+
+/** New library item from a finished HeyGen video (or a direct video link). */
+exports.importVideo = async (req, res) => {
+  try {
+    return res.status(202).json(await studio.importVideo({ input: req.body || {}, adminId: req.admin?._id }));
+  } catch (error) {
+    return send(res, error);
+  }
+};
+
+/** Attaches the HeyGen-app render to a script item. */
+exports.attach = async (req, res) => {
+  try {
+    const item = await studio.getItem(req.params.id, { refresh: false });
+    if (!item) return notFound(res);
+    return res.status(202).json(await studio.attachVideo(item, { link: req.body?.link, useCaptioned: req.body?.useCaptioned }));
+  } catch (error) {
+    return send(res, error);
+  }
+};
+
+exports.listPacks = async (req, res) => {
+  try {
+    const { prisma } = require("../utils/db");
+    const { ensureTables } = require("../utils/aiStudioStore");
+    await ensureTables();
+    const packs = listPacks();
+    const used = await Promise.all(packs.map((pack) => prisma.aIStudioItem.count({ where: { createdBy: `pack:${pack.id}` } })));
+    return res.json({ packs: packs.map((pack, index) => ({ ...pack, generated: used[index] })) });
+  } catch (error) {
+    return send(res, error);
+  }
+};
+
+exports.runPack = async (req, res) => {
+  try {
+    const items = await studio.createPack({
+      packId: req.params.id,
+      adminId: req.admin?._id,
+      overrides: { writer: req.body?.writer, language: req.body?.language, authorProfile: req.body?.authorProfile },
+    });
+    return res.status(202).json({ items });
+  } catch (error) {
+    return send(res, error);
   }
 };
 
