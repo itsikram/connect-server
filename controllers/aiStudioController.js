@@ -14,6 +14,12 @@ const send = (res, error, fallback = 500) => {
 
 const notFound = (res) => res.status(404).json({ message: "Content not found" });
 
+/** Every studio request tells background jobs this server's public address (for media links). */
+exports.rememberBase = (req, res, next) => {
+  studio.rememberBase(req);
+  next();
+};
+
 exports.getSettings = async (req, res) => {
   try {
     return res.json(await toAdminSettings());
