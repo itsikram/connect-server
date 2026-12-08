@@ -152,11 +152,66 @@ const getVideo = async (apiKey, videoId, api = "v3") => {
   const error = data.failure_message || data.error?.message || (typeof data.error === "string" ? data.error : "") || "";
   return {
     status,
+    title: data.title || null,
     videoUrl: data.video_url || null,
+    captionedVideoUrl: data.captioned_video_url || null,
+    subtitleUrl: data.subtitle_url || data.caption_url || null,
     thumbnailUrl: data.thumbnail_url || null,
     duration: Number(data.duration) || null,
     error: status === "failed" ? String(error || "HeyGen could not render the video").slice(0, 300) : "",
   };
+};
+
+/** Videos in the HeyGen account, newest first (including ones made in the HeyGen web app). */
+const listVideos = async (apiKey, { token, title, limit = 20 } = {}) => {
+  const params = { limit: Math.min(100, Math.max(1, Number(limit) || 20)) };
+  if (token) params.token = String(token).slice(0, 500);
+  if (title) params.title = String(title).slice(0, 120);
+  const response = await call(apiKey, "get", "/v3/videos", { params });
+  if (response.status >= 400) throw fail(response);
+  return {
+    videos: (Array.isArray(response.data?.data) ? response.data.data : [])
+      .filter((video) => video?.id)
+      .map((video) => ({
+        id: video.id,
+        title: video.title || "Untitled video",
+        status: String(video.status || "processing").toLowerCase(),
+        createdAt: video.created_at ? new Date(Number(video.created_at) * 1000).toISOString() : null,
+        duration: Number(video.duration) || null,
+        thumbnailUrl: video.thumbnail_url || null,
+        hasCaptions: Boolean(video.captioned_video_url),
+      })),
+    nextToken: response.data?.has_more ? response.data?.next_token || null : null,
+  };
+};
+
+/**
+ * Reads what an admin pasted: a HeyGen video id, a HeyGen page / share link, or
+ * a direct video file link. Returns { videoId } or { directUrl } (or null).
+ */
+const parseHeygenLink = (value) => {
+  const text = String(value || "").trim();
+  if (!text) return null;
+  if (/^[a-z0-9_-]{16,64}$/i.test(text)) return { videoId: text };
+  let url;
+  try {
+    url = new URL(text);
+  } catch (_) {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const isHeygenPage = /(^|\.)heygen\.com$/i.test(url.hostname) && !/\.(mp4|mov|webm)$/i.test(url.pathname);
+  if (isHeygenPage) {
+    const fromQuery = url.searchParams.get("video_id") || url.searchParams.get("id");
+    if (fromQuery && /^[a-z0-9_-]{16,64}$/i.test(fromQuery)) return { videoId: fromQuery };
+    const segment = url.pathname.split("/").filter(Boolean).reverse().find((part) => /^[a-z0-9_-]{16,64}$/i.test(part));
+    return segment ? { videoId: segment } : null;
+  }
+  // Direct files: public https hosts only (no localhost / IP literals)
+  const host = url.hostname.toLowerCase();
+  const internal = host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || /^[\d.]+$/.test(host) || host.includes(":");
+  if (url.protocol === "https:" && !internal && host.includes(".")) return { directUrl: url.toString() };
+  return null;
 };
 
 /** Cheap call that proves the key works. */
@@ -166,4 +221,4 @@ const pingHeygen = async (apiKey) => {
   return true;
 };
 
-module.exports = { listAvatars, listVoices, createVideo, getVideo, pingHeygen, VIDEO_ASPECTS };
+module.exports = { listAvatars, listVoices, listVideos, createVideo, getVideo, parseHeygenLink, pingHeygen, VIDEO_ASPECTS };

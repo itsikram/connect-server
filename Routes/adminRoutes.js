@@ -169,6 +169,10 @@ Router.post('/ai-studio/test', isAdminRole, aiStudio.testProvider);
 Router.get('/ai-studio/claude-models', isAdminRole, aiStudio.listClaudeModels);
 Router.get('/ai-studio/heygen/avatars', isAdminRole, aiStudio.listAvatars);
 Router.get('/ai-studio/heygen/voices', isAdminRole, aiStudio.listVoices);
+Router.get('/ai-studio/heygen/videos', isAdminRole, aiStudio.listHeygenVideos);
+Router.post('/ai-studio/import', isAdminRole, aiStudio.importVideo);
+Router.get('/ai-studio/packs', isAdminRole, aiStudio.listPacks);
+Router.post('/ai-studio/packs/:id', isAdminRole, aiStudio.runPack);
 Router.post('/ai-studio/ideas', isAdminRole, aiStudio.ideas);
 Router.get('/ai-studio/items', isAdminRole, aiStudio.list);
 Router.post('/ai-studio/items', isAdminRole, aiStudio.create);
@@ -177,6 +181,7 @@ Router.put('/ai-studio/items/:id', isAdminRole, aiStudio.update);
 Router.post('/ai-studio/items/:id/publish', isAdminRole, aiStudio.publish);
 Router.post('/ai-studio/items/:id/unpublish', isAdminRole, aiStudio.unpublish);
 Router.post('/ai-studio/items/:id/regenerate', isAdminRole, aiStudio.regenerate);
+Router.post('/ai-studio/items/:id/attach', isAdminRole, aiStudio.attach);
 Router.delete('/ai-studio/items/:id', isAdminRole, aiStudio.remove);
 
 module.exports = Router;
