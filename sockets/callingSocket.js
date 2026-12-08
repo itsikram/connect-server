@@ -1,10 +1,26 @@
 const { prisma, populated } = require('../utils/db')
 
 // Name + picture of a profile (null when there is no such profile).
-const findCallProfile = (id) =>
-    id
-        ? prisma.profile.findUnique({ where: { id: String(id) }, select: { id: true, fullName: true, profilePic: true } })
-        : Promise.resolve(null)
+// Name and photo for call screens and pushes. Cached briefly: ringing must
+// not wait on the database for someone who called (or was called) a moment
+// ago. A rename shows up within the cache time.
+const CALL_PROFILE_TTL_MS = 5 * 60 * 1000;
+const callProfileCache = new Map();
+const findCallProfile = async (id) => {
+    if (!id) return null;
+    const key = String(id);
+    const hit = callProfileCache.get(key);
+    if (hit && Date.now() - hit.at < CALL_PROFILE_TTL_MS) return hit.profile;
+    const profile = await prisma.profile.findUnique({
+        where: { id: key },
+        select: { id: true, fullName: true, profilePic: true },
+    });
+    if (profile) {
+        if (callProfileCache.size > 5000) callProfileCache.clear();
+        callProfileCache.set(key, { profile, at: Date.now() });
+    }
+    return profile;
+}
 const { sendPushToProfile } = require('../utils/pushNotifications')
 const { sendWebPushToProfile } = require('../utils/webPush')
 const { getIncomingCallAlertForProfile } = require('../utils/ringtone')
@@ -484,9 +500,12 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
             await logCallMessage(io, { callerId: me, calleeId, isAudio: !!isAudio, callEvent: 'missed', call });
         }, RING_TIMEOUT_MS);
 
-        // Visible notification + data (Expo / FCM). Data-only is often silent on iOS.
-        try {
-            await sendPushToProfile(calleeId, {
+        // Visible notification + data (Expo / FCM; data-only is often silent
+        // on iOS) and, for iOS Home Screen / PWA (no FCM), Web Push: sent at
+        // the same time, so no device rings late because another push was
+        // still being sent.
+        await Promise.all([
+            sendPushToProfile(calleeId, {
                 title: isAudio ? 'Incoming audio call' : 'Incoming video call',
                 body: `${callerName} is calling`,
                 channelId: 'incoming_calls_v3',
@@ -498,21 +517,15 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
                     callerProfilePic,
                     channelName: call.channelName,
                 }
-            });
-        } catch (e) { }
-        // Don't send a web "incoming call" notification for a call that was
-        // cancelled while the FCM push was being sent.
-        if (!isStillRinging()) return;
-        // iOS Home Screen / PWA (no FCM) — wake via Web Push
-        try {
-            await sendIncomingCallWebPush(calleeId, {
+            }).catch(() => {}),
+            sendIncomingCallWebPush(calleeId, {
                 isAudio: !!isAudio,
                 callerId: me,
                 callerName,
                 callerProfilePic,
                 channelName: call.channelName,
-            });
-        } catch (e) { }
+            }).catch(() => {}),
+        ]);
     };
 
     socket.on('video-call', (data) => startCall(data, false));

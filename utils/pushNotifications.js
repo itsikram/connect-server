@@ -283,7 +283,32 @@ async function sendExpoPushBatch(messages) {
  * @param {{ title?: string, body?: string, data?: Record<string,string>, channelId?: string }} notification
  * @returns {Promise<{ successCount: number, failureCount: number }>}
  */
+/**
+ * Incoming calls: the Expo batch (iPhone app) and the FCM send (Android) go
+ * out at the same time, so Android does not ring only after Expo's HTTP call
+ * has finished. Everything else goes through sendPushToTokensNow as before.
+ */
 async function sendPushToTokens(tokens = [], notification = {}) {
+  if (notification?.data?.type === 'incoming_call' && Array.isArray(tokens)) {
+    const isExpo = (t) => t != null && isExpoPushToken(String(t).trim());
+    const expo = tokens.filter(isExpo);
+    const rest = tokens.filter((t) => !isExpo(t));
+    if (expo.length > 0 && rest.length > 0) {
+      const [a, b] = await Promise.all([
+        sendPushToTokensNow(expo, notification),
+        sendPushToTokensNow(rest, notification),
+      ]);
+      return {
+        successCount: (a?.successCount || 0) + (b?.successCount || 0),
+        failureCount: (a?.failureCount || 0) + (b?.failureCount || 0),
+        invalidTokens: [...new Set([...(a?.invalidTokens || []), ...(b?.invalidTokens || [])])],
+      };
+    }
+  }
+  return sendPushToTokensNow(tokens, notification);
+}
+
+async function sendPushToTokensNow(tokens = [], notification = {}) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
     console.warn('Push send skipped: no device tokens');
     return { successCount: 0, failureCount: 0 };
@@ -556,6 +581,11 @@ async function sendPushToTokens(tokens = [], notification = {}) {
 async function sendPushToProfile(profileId, notification = {}) {
 
   if (!profileId) return { successCount: 0, failureCount: 0 };
+  // An incoming call's ringtone lookup runs alongside the profile lookup.
+  const alertPending = notification?.data?.type === 'incoming_call'
+    ? getIncomingCallAlertForProfile(profileId)
+    : null;
+  if (alertPending) alertPending.catch(() => {});
   const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
   if (skipWhileFocused(profile?.id || profileId, notification)) {
     return { successCount: 0, failureCount: 0, skipped: 'focused' };
@@ -568,7 +598,7 @@ async function sendPushToProfile(profileId, notification = {}) {
     if (image) nextNotification = { ...notification, image };
   }
   if (notification?.data?.type === 'incoming_call') {
-    const alert = await getIncomingCallAlertForProfile(profileId);
+    const alert = await alertPending;
     nextNotification = {
       ...notification,
       channelId: alert.channelId,
