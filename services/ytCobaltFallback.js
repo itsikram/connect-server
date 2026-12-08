@@ -337,4 +337,8 @@ const downloadViaCobalt = async ({
 
 module.exports = {
   downloadViaCobalt,
+  // Used by the Facebook downloader (fbDownloadService)
+  getCobaltInstances,
+  requestCobalt,
+  downloadFileFromUrl,
 };

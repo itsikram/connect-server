@@ -38,6 +38,7 @@ const configRoutes = require("./configRoutes");
 const paymentsRoutes = require("./paymentsRoutes");
 const walletRoutes = require("./walletRoutes");
 const tipsRoutes = require("./tipsRoutes");
+const fbDownloadRoutes = require("./fbDownloadRoutes");
 
 let rootRoute = async (req, res) => {
   return res.sendFile(path.join(__dirname, "build", "index.html"));
@@ -203,6 +204,10 @@ const routes = [
   {
     path: "/api/tips",
     handler: tipsRoutes,
+  },
+  {
+    path: "/api/fb-download",
+    handler: fbDownloadRoutes,
   },
 ];
 

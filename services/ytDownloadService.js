@@ -232,11 +232,12 @@ const uploadDownloadedMedia = (filePath, folder = "yt-downloads", audioOnly = fa
     mimeType: audioOnly ? undefined : "video/mp4",
   });
 
-const createWatchFromVideo = async (videoUrl, caption, profileId, youtubeId) => {
+const createWatchFromVideo = async (videoUrl, caption, profileId, youtubeId, fallbackCaption = "YouTube Video") => {
+  // caption is a TEXT column; Facebook captions run longer than YouTube titles.
   const watchCaption =
-    String(caption || "YouTube Video")
+    String(caption || fallbackCaption)
       .trim()
-      .slice(0, 500) || "YouTube Video";
+      .slice(0, 5000) || fallbackCaption;
   let thumbnail = "";
   try {
     const result = await generateAndUploadThumbnail(videoUrl);
@@ -941,4 +942,10 @@ module.exports = {
   searchYouTubeVideos,
   extractYouTubeVideoId,
   downloadViaLiveYtServer,
+  // Shared with the Facebook downloader (fbDownloadService)
+  updateProgress,
+  acquireDownloadSlot,
+  releaseDownloadSlot,
+  uploadDownloadedMedia,
+  createWatchFromVideo,
 };
