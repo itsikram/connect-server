@@ -16,6 +16,7 @@ const findProfileByIdOrUser = (id, select) => {
   return prisma.profile.findFirst({ where: { OR: [{ id: key }, { user: key }] }, select });
 };
 const { getIncomingCallAlertForProfile } = require('./ringtone');
+const { getMessageAlertConfig, normalizeNotificationSoundId } = require('./connectSounds');
 const { messagePreview } = require('./messagePreview');
 const { resolvePushImageUrl, lookupSenderImage } = require('./pushImage');
 const { isProfileFocused } = require('../sockets/presence');
@@ -188,7 +189,7 @@ function sanitizeFcmDataKeys(data) {
  * Service Extension attach the image.
  * @param {{ tokens: string[], title: string, body: string, data: Record<string,string>, imageUrl: string, channelId: string, ttl?: number }} opts
  */
-function avatarMulticastPayload({ tokens, title, body, data, imageUrl, channelId, ttl }) {
+function avatarMulticastPayload({ tokens, title, body, data, imageUrl, channelId, ttl, iosSound = 'default' }) {
   return {
     tokens,
     data: { ...data, title, body, image: imageUrl, channelId },
@@ -205,7 +206,8 @@ function avatarMulticastPayload({ tokens, title, body, data, imageUrl, channelId
       payload: {
         aps: {
           alert: { title, body },
-          sound: 'default',
+          // null = silent (the receiver muted this connection's messages).
+          ...(iosSound ? { sound: iosSound } : {}),
           'mutable-content': 1,
         },
       },
@@ -583,7 +585,7 @@ async function sendPushToProfile(profileId, notification = {}) {
   if (!profileId) return { successCount: 0, failureCount: 0 };
   // An incoming call's ringtone lookup runs alongside the profile lookup.
   const alertPending = notification?.data?.type === 'incoming_call'
-    ? getIncomingCallAlertForProfile(profileId)
+    ? getIncomingCallAlertForProfile(profileId, notification.data.callerId)
     : null;
   if (alertPending) alertPending.catch(() => {});
   const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
@@ -634,7 +636,7 @@ module.exports = {
  * @param {string[]} fcmTokens
  * @param {{ title: string, body: string, data: Record<string, string> }} opts
  */
-async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) {
+async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl, sound }) {
   if (!fcmTokens || fcmTokens.length === 0) {
     return { successCount: 0, failureCount: 0 };
   }
@@ -643,7 +645,9 @@ async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) 
     console.warn('[firebase] Skipping chat FCM send because Firebase Admin is not initialized for this process.');
     return { successCount: 0, failureCount: fcmTokens.length };
   }
-  const chatChannelId = 'messages_chat_peek_v3';
+  // The receiver's sound for this sender (see utils/connectSounds).
+  const alert = sound || getMessageAlertConfig('default');
+  const chatChannelId = alert.channelId;
   try {
     const res = await admin.messaging().sendEachForMulticast(imageUrl
       ? avatarMulticastPayload({
@@ -654,6 +658,7 @@ async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) 
         imageUrl,
         channelId: chatChannelId,
         ttl: 60 * 60 * 1000,
+        iosSound: alert.iosSound,
       })
       : {
         tokens: fcmTokens,
@@ -674,7 +679,7 @@ async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) 
             body: body || ' ',
             channelId: chatChannelId,
             // Android 7 has no channels: without these the message is silent.
-            sound: 'default',
+            ...(alert.androidSound ? { sound: alert.androidSound } : {}),
             priority: 'high',
           },
         },
@@ -689,7 +694,7 @@ async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) 
                 title: title || 'Message',
                 body: body || ' ',
               },
-              sound: 'default',
+              ...(alert.iosSound ? { sound: alert.iosSound } : {}),
             },
           },
         },
@@ -713,7 +718,7 @@ async function sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl }) 
  * @param {string[]} tokens
  * @param {{ title: string, body: string, data: Record<string, string> }} opts
  */
-async function sendChatMessagePushToTokens(tokens = [], { title, body, data, imageUrl }) {
+async function sendChatMessagePushToTokens(tokens = [], { title, body, data, imageUrl, soundId }) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
     console.warn('[FCM chat] no tokens');
     return { successCount: 0, failureCount: 0 };
@@ -733,15 +738,16 @@ async function sendChatMessagePushToTokens(tokens = [], { title, body, data, ima
   let failureCount = 0;
 
   if (expoTokens.length > 0) {
-    const channelId = EXPO_DEFAULT_ANDROID_CHANNEL_ID;
+    const expoAlert = getMessageAlertConfig(soundId, { expo: true });
     const messages = expoTokens.map((to) => ({
       to,
       title: title || 'Message',
       body: body || ' ',
       data,
-      sound: 'default',
+      // Expo: Android takes the sound from the channel, iOS from `sound`.
+      ...(expoAlert.iosSound ? { sound: expoAlert.iosSound } : {}),
       priority: 'high',
-      channelId,
+      channelId: expoAlert.channelId,
       ...(imageUrl ? { richContent: { image: imageUrl } } : {}),
     }));
     const expoResult = await sendExpoPushBatch(messages);
@@ -750,7 +756,13 @@ async function sendChatMessagePushToTokens(tokens = [], { title, body, data, ima
   }
 
   if (fcmTokens.length > 0) {
-    const fcmResult = await sendFcmChatMulticast(fcmTokens, { title, body, data, imageUrl });
+    const fcmResult = await sendFcmChatMulticast(fcmTokens, {
+      title,
+      body,
+      data,
+      imageUrl,
+      sound: getMessageAlertConfig(soundId),
+    });
     successCount += fcmResult.successCount;
     failureCount += fcmResult.failureCount;
   }
@@ -864,6 +876,8 @@ async function sendDataPushToProfile(profileId, data = {}) {
  */
 async function sendChatMessageDataPush(receiverId, payload) {
   const { senderId, updatedMessage, senderName, senderPP, connectProfile, room } = payload || {};
+  // The receiver's message sound for this sender ('default' when unset).
+  const soundId = normalizeNotificationSoundId(payload?.notificationSound);
   if (!receiverId || !senderId || String(receiverId) === String(senderId)) {
     return { successCount: 0, failureCount: 0 };
   }
@@ -888,6 +902,7 @@ async function sendChatMessageDataPush(receiverId, payload) {
     senderName: String(senderName || ''),
     senderPic: String(connectProfile.profilePic || senderPP || ''),
     image: imageUrl,
+    notificationSound: soundId,
   });
 
   const profile = await findProfileByIdOrUser(receiverId, { id: true, deviceTokens: true });
@@ -903,7 +918,7 @@ async function sendChatMessageDataPush(receiverId, payload) {
   }
 
   // Web Push is sent once from saveNotification — do not send here or iOS gets duplicates
-  return sendChatMessagePushToTokens(tokens, { title, body, data, imageUrl });
+  return sendChatMessagePushToTokens(tokens, { title, body, data, imageUrl, soundId });
 }
 
 module.exports.sendDataPushToTokens = sendDataPushToTokens;

@@ -150,7 +150,7 @@ async function sendIncomingCallWebPush(to, {
 }) {
     const audio = !!isAudio;
     const name = callerName || 'Someone';
-    const alert = await getIncomingCallAlertForProfile(to);
+    const alert = await getIncomingCallAlertForProfile(to, callerId);
     return sendWebPushToProfile(to, {
         title: audio ? 'Incoming audio call' : 'Incoming video call',
         body: `${name} is calling`,

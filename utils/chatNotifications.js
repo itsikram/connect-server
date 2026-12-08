@@ -6,6 +6,7 @@ const { prisma, jsonArray } = require('./db');
 const { sendChatMessageDataPush } = require('./pushNotifications');
 const { messagePreview } = require('./messagePreview');
 const { wantsPushForType } = require('./notificationPrefs');
+const { getConnectSoundPrefs, getMessageAlertConfig } = require('./connectSounds');
 
 // messageId -> timestamp; guards against a double fan-out for one message.
 const recentlyNotified = new Map();
@@ -34,6 +35,9 @@ async function notifyNewChatMessage(io, {
   if (messageId) recentlyNotified.set(messageId, now);
 
   const preview = messagePreview(updatedMessage);
+  // The sound the receiver picked for this sender (chat → User information → Sounds).
+  const { notificationSound } = await getConnectSoundPrefs(receiverId, senderId);
+  const webAlert = getMessageAlertConfig(notificationSound);
 
   // 1) Mobile push (independent of the web path so one failing never blocks the other)
   try {
@@ -45,6 +49,7 @@ async function notifyNewChatMessage(io, {
       senderPP,
       connectProfile: senderProfile,
       room,
+      notificationSound,
     });
     console.log('[FCM chat] push result', {
       receiverId: String(receiverId),
@@ -80,6 +85,8 @@ async function notifyNewChatMessage(io, {
       icon: senderPP,
       type: 'message',
       browserIds: activeBrowserIds,
+      pushSound: webAlert.webSrc,
+      pushSilent: webAlert.silent,
       data: {
         senderId: String(senderId),
         receiverId: String(receiverId),
