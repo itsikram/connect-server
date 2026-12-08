@@ -1,0 +1,190 @@
+// AI Content Studio: prompt building, parsing and the Claude / Gemini / HeyGen
+// clients. Prisma and HTTP are stubbed, so no database or network is needed.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+// ---- stubs (installed before the modules under test are loaded) ----
+const stub = (request, exports) => {
+  const resolved = require.resolve(request);
+  require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
+};
+stub("../config/prisma", { prisma: {}, connectMySQL: async () => true, isMySQLReady: () => true });
+
+let handler = async () => ({ status: 500, data: {} });
+const calls = [];
+const fakeAxios = (config) => {
+  calls.push({ method: config.method, url: config.url, data: config.data, params: config.params });
+  return handler(config);
+};
+fakeAxios.post = (url, data, config = {}) => fakeAxios({ ...config, method: "post", url, data });
+fakeAxios.get = (url, config = {}) => fakeAxios({ ...config, method: "get", url });
+fakeAxios.create = () => fakeAxios;
+stub("axios", fakeAxios);
+
+const reset = (fn) => {
+  calls.length = 0;
+  handler = fn;
+};
+
+const writer = require("./aiStudio/writer");
+const { generateGeminiImage } = require("./aiStudio/geminiImage");
+const heygen = require("./aiStudio/heygen");
+const { completeClaude } = require("./aiStudio/claude");
+const studio = require("./aiStudioService");
+
+// ---- writer ----
+test("content prompt asks for the right fields per kind and keeps the language", () => {
+  const video = writer.buildContentPrompt("video", { idea: "sleep tips", language: "Bangla", presenter: "generated", durationSec: 30 });
+  assert.match(video, /Bangla/);
+  assert.match(video, /"script"/);
+  assert.match(video, /"presenterPrompt"/);
+  assert.doesNotMatch(video, /"imagePrompt"/);
+  const image = writer.buildContentPrompt("image", { idea: "coffee", headlineText: true, imageStyle: "3D render" });
+  assert.match(image, /"imagePrompt"/);
+  assert.match(image, /"headline"/);
+  assert.match(image, /3D render/);
+});
+
+test("extractJson tolerates code fences and surrounding prose", () => {
+  assert.deepEqual(writer.extractJson('```json\n{"a":1}\n```'), { a: 1 });
+  assert.deepEqual(writer.extractJson('Here you go: {"a":2} hope it helps'), { a: 2 });
+  assert.deepEqual(writer.extractJson('ideas: [{"t":1}]', "["), [{ t: 1 }]);
+  assert.throws(() => writer.extractJson("no json here"));
+});
+
+test("normalizeContent validates and cleans the AI reply", () => {
+  const out = writer.normalizeContent(
+    "image",
+    { title: "T", caption: "A caption that is long enough", hashtags: ["#One", "two words", ""], imagePrompt: "a detailed prompt for the image model", category: "Tech!" },
+    { maxHashtags: 5 },
+  );
+  assert.deepEqual(out.hashtags, ["One", "twowords"]);
+  assert.equal(out.category, "tech");
+  assert.throws(() => writer.normalizeContent("video", { caption: "A caption that is long enough", script: "" }, {}), /script/);
+  assert.throws(() => writer.normalizeContent("image", { caption: "A caption that is long enough" }, {}), /image prompt/);
+});
+
+// ---- service helpers ----
+test("normalizeOptions clamps values and picks kind-specific defaults", () => {
+  const video = studio.normalizeOptions({ kind: "video", aspectRatio: "21:9", variants: 9, durationSec: 999, writer: "x" });
+  assert.equal(video.aspectRatio, "9:16");
+  assert.equal(video.variants, 4);
+  assert.equal(video.durationSec, 120);
+  assert.equal(video.writer, "auto");
+  const image = studio.normalizeOptions({ kind: "image", aspectRatio: "16:9", authorProfile: "not-an-id" });
+  assert.equal(image.aspectRatio, "16:9");
+  assert.equal(image.authorProfile, "");
+  assert.equal(studio.normalizeOptions({ kind: "nope" }).kind, "image");
+});
+
+test("captionWithTags appends only hashtags the caption does not already have", () => {
+  assert.equal(studio.captionWithTags({ caption: "Hello #one", hashtags: ["one", "two"] }), "Hello #one\n\n#two");
+  assert.equal(studio.captionWithTags({ caption: "Hi", hashtags: [] }), "Hi");
+});
+
+test("image prompt carries the headline only when asked", () => {
+  const withText = studio.imagePromptFor({ imagePrompt: "a cat", headline: "Big News" }, { imageStyle: "poster", headlineText: true });
+  assert.match(withText, /Big News/);
+  const noText = studio.imagePromptFor({ imagePrompt: "a cat", headline: "Big News" }, { imageStyle: "poster", headlineText: false });
+  assert.doesNotMatch(noText, /Big News/);
+  assert.match(noText, /No text/);
+});
+
+// ---- Gemini image ----
+const imageReply = { status: 200, data: { candidates: [{ content: { parts: [{ text: "ok" }, { inlineData: { mimeType: "image/png", data: Buffer.from("png").toString("base64") } }] } }] } };
+
+test("Gemini image returns decoded bytes and sends the aspect ratio", async () => {
+  reset(async () => imageReply);
+  const result = await generateGeminiImage({ apiKey: "k", model: "gemini-3.1-flash-image", prompt: "p", aspectRatio: "4:5" });
+  assert.equal(result.buffer.toString(), "png");
+  assert.equal(result.mimeType, "image/png");
+  assert.equal(calls[0].data.generationConfig.imageConfig.aspectRatio, "4:5");
+  assert.match(calls[0].url, /gemini-3\.1-flash-image:generateContent$/);
+});
+
+test("Gemini image falls back to the next model when one is retired", async () => {
+  reset(async (config) => (config.url.includes("old-model") ? { status: 404, data: { error: { message: "model not found" } } } : imageReply));
+  const result = await generateGeminiImage({ apiKey: "k", model: "old-model", prompt: "p", aspectRatio: "1:1" });
+  assert.equal(result.model, "gemini-3.1-flash-image");
+});
+
+test("Gemini image retries without imageConfig when the model rejects it", async () => {
+  reset(async (config) =>
+    config.data.generationConfig.imageConfig ? { status: 400, data: { error: { message: "Invalid imageConfig aspect ratio" } } } : imageReply,
+  );
+  const result = await generateGeminiImage({ apiKey: "k", model: "m", prompt: "p", aspectRatio: "9:16" });
+  assert.equal(result.buffer.toString(), "png");
+  assert.equal(calls.length, 2);
+});
+
+test("Gemini image needs a key", async () => {
+  await assert.rejects(() => generateGeminiImage({ apiKey: "", model: "m", prompt: "p" }), /not configured/);
+});
+
+// ---- HeyGen ----
+test("HeyGen avatar video uses the v3 body", async () => {
+  reset(async () => ({ status: 200, data: { data: { video_id: "vid1", status: "waiting" } } }));
+  const job = await heygen.createVideo("key", { avatarId: "look1", script: "Hello there", voiceId: "voice1", aspectRatio: "9:16", captions: true });
+  assert.deepEqual(job, { videoId: "vid1", api: "v3" });
+  assert.match(calls[0].url, /\/v3\/videos$/);
+  assert.equal(calls[0].data.type, "avatar");
+  assert.equal(calls[0].data.avatar_id, "look1");
+  assert.equal(calls[0].data.voice_id, "voice1");
+  assert.deepEqual(calls[0].data.caption, { file_format: "srt", style: "default" });
+});
+
+test("HeyGen generated presenter is sent as a base64 image", async () => {
+  reset(async () => ({ status: 200, data: { data: { video_id: "vid2" } } }));
+  await heygen.createVideo("key", { image: { buffer: Buffer.from("img"), mimeType: "image/jpeg" }, script: "Hi", voiceId: "v" });
+  assert.equal(calls[0].data.type, "image");
+  assert.deepEqual(calls[0].data.image, { type: "base64", media_type: "image/jpeg", data: Buffer.from("img").toString("base64") });
+});
+
+test("HeyGen falls back to v2 when v3 is unavailable", async () => {
+  reset(async (config) =>
+    config.url.endsWith("/v3/videos") ? { status: 404, data: { error: { message: "Not found" } } } : { status: 200, data: { data: { video_id: "old1" } } },
+  );
+  const job = await heygen.createVideo("key", { avatarId: "a", script: "Hi", voiceId: "v", aspectRatio: "16:9" });
+  assert.deepEqual(job, { videoId: "old1", api: "v2" });
+  assert.deepEqual(calls[1].data.dimension, { width: 1280, height: 720 });
+});
+
+test("HeyGen status maps to processing / completed / failed", async () => {
+  reset(async () => ({ status: 200, data: { data: { status: "waiting" } } }));
+  assert.equal((await heygen.getVideo("key", "v")).status, "processing");
+  reset(async () => ({ status: 200, data: { data: { status: "completed", video_url: "https://x/v.mp4", thumbnail_url: "https://x/t.jpg", duration: 31.5 } } }));
+  const done = await heygen.getVideo("key", "v");
+  assert.equal(done.status, "completed");
+  assert.equal(done.videoUrl, "https://x/v.mp4");
+  assert.equal(done.duration, 31.5);
+  reset(async () => ({ status: 200, data: { data: { status: "failed", failure_message: "Avatar rendering timed out" } } }));
+  const failed = await heygen.getVideo("key", "v");
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /timed out/);
+});
+
+test("HeyGen requires a voice", async () => {
+  await assert.rejects(() => heygen.createVideo("key", { avatarId: "a", script: "Hi" }), /voice/);
+});
+
+// ---- Claude ----
+test("Claude returns the text blocks", async () => {
+  reset(async () => ({ status: 200, data: { model: "claude-sonnet-5-5", content: [{ type: "text", text: '{"ok":true}' }] } }));
+  const result = await completeClaude({ apiKey: "k", model: "claude-sonnet-5-5", prompt: "hi" });
+  assert.equal(result.text, '{"ok":true}');
+  assert.equal(calls[0].data.messages[0].content, "hi");
+});
+
+test("Claude switches to an available model when the configured one is gone", async () => {
+  reset(async (config) => {
+    if (config.method === "get") return { status: 200, data: { data: [{ id: "claude-opus-9" }, { id: "claude-sonnet-9" }] } };
+    if (config.data.model === "claude-sonnet-old") return { status: 404, data: { error: { type: "not_found_error", message: "model: claude-sonnet-old" } } };
+    return { status: 200, data: { model: config.data.model, content: [{ type: "text", text: "OK" }] } };
+  });
+  const result = await completeClaude({ apiKey: "k", model: "claude-sonnet-old", prompt: "hi" });
+  assert.equal(result.model, "claude-sonnet-9");
+});
+
+test("Claude needs a key", async () => {
+  await assert.rejects(() => completeClaude({ apiKey: "", model: "m", prompt: "hi" }), /not configured/);
+});

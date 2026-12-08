@@ -779,6 +779,69 @@ model AiSettings {
   @@map("aisettings")
 }
 
+/// Singleton (singletonKey = "default"). Admin → AI Content Studio settings:
+/// API keys for Claude (Anthropic), Gemini (optional override of AiSettings'
+/// Gemini key) and HeyGen, chosen models and form defaults. Keys never leave the
+/// server. The table is also created at runtime by utils/aiStudioStore.js so
+/// live servers need no db push.
+model AIStudioSettings {
+  id               String   @id @default(cuid()) @db.VarChar(32)
+  singletonKey     String   @unique @default("default") @db.VarChar(32)
+  anthropicKey     String?  @db.Text
+  geminiKey        String?  @db.Text
+  heygenKey        String?  @db.Text
+  claudeModel      String   @default("") @db.VarChar(128)
+  geminiTextModel  String   @default("") @db.VarChar(128)
+  geminiImageModel String   @default("") @db.VarChar(128)
+  /// { writer, language, tone, imageStyle, aspectRatio, avatarId, voiceId, authorProfile }
+  defaults         Json?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@map("aistudiosettings")
+}
+
+/// One piece of content made in Admin → AI Content Studio. kind: image | video
+/// | text. status: generating | processing (HeyGen render) | ready | failed |
+/// published | deleted. Created at runtime by utils/aiStudioStore.js too.
+model AIStudioItem {
+  id            String    @id @default(cuid()) @db.VarChar(32)
+  kind          String    @db.VarChar(16)
+  status        String    @default("generating") @db.VarChar(16)
+  stage         String?   @db.VarChar(64)
+  prompt        String?   @db.Text
+  title         String?   @db.VarChar(191)
+  caption       String?   @db.Text
+  hashtags      Json?
+  script        String?   @db.Text
+  imagePrompt   String?   @db.Text
+  /// Stored image URLs (image posts, presenter portrait)
+  images        Json?
+  videoUrl      String?   @db.Text
+  thumbnailUrl  String?   @db.Text
+  /// HeyGen video id while the render runs
+  providerJobId String?   @db.VarChar(128)
+  writer        String?   @db.VarChar(32)
+  writerModel   String?   @db.VarChar(128)
+  imageModel    String?   @db.VarChar(128)
+  /// Generation options (language, tone, style, aspect ratio, avatar, voice, ...)
+  options       Json?
+  author        String?   @db.VarChar(32)
+  autoPublish   Boolean   @default(false)
+  publishedType String?   @db.VarChar(16)
+  publishedId   String?   @db.VarChar(32)
+  error         String?   @db.Text
+  createdBy     String?   @db.VarChar(32)
+  checkedAt     DateTime?
+  publishedAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("aistudioitems")
+}
+
 model UserInterestProfile {
   id               String   @id @default(cuid()) @db.VarChar(32)
   profile          String   @unique @db.VarChar(32)

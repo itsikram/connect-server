@@ -46,6 +46,7 @@ const { startDailyPromptWorker } = require("./utils/dailyPromptWorker");
 const { startFitnessReminderWorker } = require("./utils/fitnessReminderWorker");
 const { startTaskReminderWorker } = require("./utils/taskReminderWorker");
 const { startAiAutoPostWorker } = require("./utils/aiAutoPostWorker");
+const { startAiStudioWorker } = require("./utils/aiStudioWorker");
 const { startCpuSampler, getMetrics } = require("./utils/cpuMetrics");
 const {
   attachPeerAdapter,
@@ -1086,6 +1087,7 @@ connectMySQL().then((ready) => {
     startFitnessReminderWorker();
     startTaskReminderWorker();
     startAiAutoPostWorker();
+    startAiStudioWorker();
     // Replaces Mongo's TTL indexes (recovery chat retention, yt-download progress).
     startDbCleanupWorker();
     // Wipes expired secure-message content and deletes their attachments.
