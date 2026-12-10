@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const { prisma } = require('../utils/db');
+const { jwtVerifyKey } = require('../utils/jwtKey');
 
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
 
@@ -16,7 +17,7 @@ const verifyToken = async (req, res, next) => {
     }
 
     // Verify JWT token
-    const decoded = jwt.verify(token, SECRET_KEY);
+    const decoded = jwt.verify(token, jwtVerifyKey(SECRET_KEY));
     const userId = decoded.user_id || decoded.id;
 
     // Get user from database

@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const { prisma } = require('../utils/db');
+const { jwtVerifyKey } = require('../utils/jwtKey');
 
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
 
@@ -18,7 +19,7 @@ const isAdminAuth = async (req, res, next) => {
       token = token.slice(7).trim();
     }
 
-    const decoded = jwt.verify(token, SECRET_KEY);
+    const decoded = jwt.verify(token, jwtVerifyKey(SECRET_KEY));
     if (!decoded?.admin_id) {
       return res.status(401).json({ message: 'Admin authentication required' });
     }

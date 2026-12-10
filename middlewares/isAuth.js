@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const { prisma, populated, pluck } = require("../utils/db");
 const cache = require("../utils/cache");
+const { jwtVerifyKey } = require("../utils/jwtKey");
 
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
 
@@ -30,7 +31,7 @@ const readAuthProfile = async (userId) => {
 const AUTH_PROFILE_TTL_MS = 30 * 1000;
 const AUTH_PROFILE_TAGS = ["Profile", "User", "ProfileConnect", "Block"];
 
-// Deep copy of a Prisma row (reads the computed `_id` getters, keeps Dates).
+// Deep copy of a cached Prisma row (keeps Dates and `_id`).
 const copyRow = (value) => {
   if (value === null || typeof value !== "object") return value;
   if (value instanceof Date) return new Date(value);
@@ -75,7 +76,7 @@ let isAuth = async (req, res, next) => {
       });
     }
 
-    let { user_id } = jwt.verify(token, SECRET_KEY);
+    let { user_id } = jwt.verify(token, jwtVerifyKey(SECRET_KEY));
     let profileData = await loadAuthProfile(user_id);
     if (!profileData) {
       return res.status(401).json({
