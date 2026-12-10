@@ -4,12 +4,19 @@
 // whole process shares one connection pool.
 //
 // The client is extended so rows keep their Mongo shape:
-// - every result has a computed `_id` equal to `id` (nested includes too), so
-//   API responses and socket payloads that read `_id` keep working
+// - every row that has an `id` also gets `_id` equal to it (nested includes
+//   too), so API responses and socket payloads that read `_id` keep working.
+//   A select may name `_id` like a column: `select: { _id: true }` returns
+//   `_id` without `id`, `select: { id: true }` returns both.
 // - top-level create / createMany / upsert fill `id` with a new ObjectId-style
 //   hex string when none is given. Nested creates should pass `id: newId()`;
 //   otherwise the schema's cuid() default applies.
-const { PrismaClient } = require("@prisma/client");
+//
+// `_id` is set as a plain property after each query. (It used to be a Prisma
+// `result` extension field, which wraps every row in a Proxy: serializing a
+// response was ~4x slower and every property read ~8x slower, which made the
+// single API process CPU-bound under load.)
+const { PrismaClient, Prisma } = require("@prisma/client");
 const { applyDatabaseUrl } = require("./databaseUrl");
 
 // Before the client is created: it reads DATABASE_URL at construction.
@@ -24,23 +31,82 @@ const withId = (data) =>
 const isPlainObject = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date);
 
-// A computed field is only returned for a `select` that names it, so every
-// selection that picks `id` also picks `_id` (nested relation selects too).
-// Without this, `select: { id: true, ... }` rows would lose their `_id`.
-function addComputedIdToSelects(args) {
-  if (!isPlainObject(args)) return;
+// Model name -> Map(relation field -> related model name).
+const RELATIONS = new Map(
+  Prisma.dmmf.datamodel.models.map((model) => [
+    model.name,
+    new Map(model.fields.filter((field) => field.kind === "object").map((field) => [field.name, field.type])),
+  ]),
+);
+
+// What a query's select / include asked for, per relation level:
+//   hideId   the select named `_id` but not `id`: return `_id` only
+//   skipId   the select said `_id: false`
+const DEFAULT_PLAN = Object.freeze({ hideId: false, skipId: false, relations: null });
+
+function planRelations(selection, plan) {
+  for (const [key, value] of Object.entries(selection)) {
+    if (key === "_count" || !isPlainObject(value)) continue;
+    const nested = prepareSelection(value);
+    selection[key] = nested.args;
+    if (nested.plan !== DEFAULT_PLAN) (plan.relations ||= {})[key] = nested.plan;
+  }
+}
+
+/**
+ * Removes `_id` from selects (it is not a column) and returns the args to run
+ * plus the plan addIds() follows. The caller's args objects are not changed;
+ * shared select constants (e.g. `{ id: true, _id: true, ... }`) stay as they are.
+ */
+function prepareSelection(args) {
+  if (!isPlainObject(args) || (!isPlainObject(args.select) && !isPlainObject(args.include))) {
+    return { args, plan: DEFAULT_PLAN };
+  }
+  const plan = { hideId: false, skipId: false, relations: null };
+  const next = { ...args };
   if (isPlainObject(args.select)) {
-    const selection = args.select;
-    if (selection.id === true && !("_id" in selection)) selection._id = true;
-    for (const [key, value] of Object.entries(selection)) {
-      if (key !== "_count" && isPlainObject(value)) addComputedIdToSelects(value);
+    const select = { ...args.select };
+    if ("_id" in select) {
+      const wantsId = Boolean(select._id);
+      delete select._id;
+      if (!wantsId) plan.skipId = true;
+      else if (!select.id) {
+        select.id = true;
+        plan.hideId = true;
+      }
     }
+    planRelations(select, plan);
+    next.select = select;
   }
   if (isPlainObject(args.include)) {
-    for (const [key, value] of Object.entries(args.include)) {
-      if (key !== "_count" && isPlainObject(value)) addComputedIdToSelects(value);
+    const include = { ...args.include };
+    planRelations(include, plan);
+    next.include = include;
+  }
+  return { args: next, plan };
+}
+
+/** Adds `_id` to `value` (a row or rows of `model`) and to its included relations. */
+function addIds(value, model, plan) {
+  if (Array.isArray(value)) {
+    for (const row of value) addIds(row, model, plan);
+    return value;
+  }
+  if (!isPlainObject(value)) return value;
+  const relations = RELATIONS.get(model);
+  if (relations) {
+    for (const key of Object.keys(value)) {
+      const related = relations.get(key);
+      if (related && value[key] !== null && typeof value[key] === "object") {
+        addIds(value[key], related, plan.relations?.[key] || DEFAULT_PLAN);
+      }
     }
   }
+  if (!plan.skipId && Object.prototype.hasOwnProperty.call(value, "id")) {
+    value._id = value.id;
+    if (plan.hideId) delete value.id;
+  }
+  return value;
 }
 
 // Operations whose `select` describes rows (not counts / aggregates).
@@ -83,26 +149,32 @@ const base = new PrismaClient({
   log: process.env.NODE_ENV === "production" ? ["error"] : ["warn", "error"],
 });
 
+// updateMany / deleteMany / createMany that matched no rows changed nothing,
+// so cached reads stay valid. (E.g. the "mark delivered" update every socket
+// connect runs used to drop every user's cached chat list.)
+const changedNothing = (operation, result) =>
+  (operation === "updateMany" || operation === "deleteMany" || operation === "createMany") &&
+  result?.count === 0;
+
 const prisma = base.$extends({
-  result: {
-    $allModels: {
-      _id: {
-        needs: { id: true },
-        compute: (row) => row.id,
-      },
-    },
-  },
   query: {
     $allModels: {
       async $allOperations({ model, operation, args, query }) {
-        if (ROW_OPERATIONS.has(operation)) addComputedIdToSelects(args);
+        let plan = null;
+        if (ROW_OPERATIONS.has(operation)) ({ args, plan } = prepareSelection(args));
         const started = performance.now();
+        let result;
         try {
-          return await query(args);
+          result = await query(args);
+          return plan ? addIds(result, model, plan) : result;
         } finally {
           recordQuery(performance.now() - started);
           // After the write (success or not): drop cached reads of this table.
-          if (WRITE_OPERATIONS.has(operation) && !isPresenceOnlyWrite(model, operation, args)) {
+          if (
+            WRITE_OPERATIONS.has(operation) &&
+            !isPresenceOnlyWrite(model, operation, args) &&
+            !changedNothing(operation, result)
+          ) {
             invalidateModels([model]);
           }
         }

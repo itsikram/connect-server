@@ -14,6 +14,7 @@
 // Sockets that claim no profile at all connect anonymously in both modes.
 
 const jwt = require("jsonwebtoken");
+const { jwtVerifyKey } = require("../utils/jwtKey");
 
 const clean = (value) => {
   const id = value == null ? "" : String(value).trim();
@@ -43,7 +44,7 @@ const reasonOf = (error) => {
  *                          when the database can't answer)
  */
 function createSocketAuth({
-  verifyToken = (token) => jwt.verify(token, process.env.JWT_SECRET_KEY).user_id,
+  verifyToken = (token) => jwt.verify(token, jwtVerifyKey()).user_id,
   loadProfileId = defaultLoadProfileId,
   mode = () => (String(process.env.SOCKET_AUTH_MODE || "").trim().toLowerCase() === "grace" ? "grace" : "strict"),
   log = (message, data) => console.warn(message, data),

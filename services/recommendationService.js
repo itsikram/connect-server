@@ -1,10 +1,11 @@
-const { prisma, jsonObject } = require('../utils/db');
+const { prisma, jsonArray, jsonObject } = require('../utils/db');
 const cache = require('../utils/cache');
 const { CONTENT_TAGS } = require('../utils/cacheResponse');
 
-// Ranked lists are kept for a minute (dropped at once on any content / graph
-// write) so paging and refreshes don't re-rank 500 candidates; interest
-// profiles change slowly and are kept for 10 minutes.
+// Ranked id lists and the pages loaded from them are kept for a minute
+// (dropped at once on any content / graph write) so paging and refreshes
+// don't re-rank 500 candidates; interest profiles change slowly and are kept
+// for 10 minutes.
 const RANKED_TTL_MS = 60 * 1000;
 const RANKED_KEEP = 200;
 const INTEREST_TTL_MS = 10 * 60 * 1000;
@@ -67,32 +68,19 @@ const getRecommendations = async ({
     const profile = await cache.wrap(`interest:${profileId}`, INTEREST_TTL_MS, INTEREST_TAGS, () =>
         rebuildInterestProfile(profileId),
     );
-    const fetchCandidates = async (where) => {
-        const commentOptions = {
-            comments: commentInclude(FEED_COMMENT_AUTHOR),
-            commentsExtra: { orderBy: { createdAt: 'desc' }, take: 50 },
-        };
-        const take = Math.max(limit * 50, 500);
-        if (kind === 'watch') {
-            const rows = await prisma.watch.findMany({
-                where,
-                orderBy: { createdAt: 'desc' },
-                take,
-                include: watchInclude({ author: FEED_AUTHOR, ...commentOptions }),
-            });
-            return rows.map(shapeWatch);
-        }
-        const rows = await prisma.post.findMany({
+    const delegate = kind === 'watch' ? prisma.watch : prisma.post;
+
+    // Ranking needs only these fields of each candidate, so the 500+
+    // candidates are read with counts instead of every react / share /
+    // viewer / comment row; full content is loaded for the page shown.
+    const fetchCandidates = (where) => delegate
+        .findMany({
             where,
             orderBy: { createdAt: 'desc' },
-            take,
-            include: {
-                ...postInclude({ author: FEED_AUTHOR, ...commentOptions }),
-                parentPostDoc: { select: { id: true, author: true, caption: true, photos: true, type: true, createdAt: true } },
-            },
-        });
-        return rows.map(shapePost);
-    };
+            take: Math.max(limit * 50, 500),
+            select: RANK_SELECT,
+        })
+        .then((rows) => rows.map(rankFields));
 
     const rankAll = async () => {
         let candidates = await fetchCandidates(filter);
@@ -102,30 +90,81 @@ const getRecommendations = async ({
             candidates = await fetchCandidates(fallbackFilter);
             fallbackUsed = candidates.length > 0;
         }
-        return { ranked: rankItems(candidates, profile, { profileId, connects: context?.connects }), fallbackUsed };
+        const ranked = rankItems(candidates, profile, { profileId, connects: context?.connects });
+        return { ids: ranked.map((item) => item.id), fallbackUsed };
     };
 
     const start = (page - 1) * limit;
     let result;
+    let items;
     if (start + limit <= RANKED_KEEP) {
         // The filters (connects / blocked lists) are part of the key, so a
         // changed audience never reuses another audience's ranking.
         const key = `rank:${kind}:${profileId}:${JSON.stringify([filter, fallbackFilter])}`;
         result = await cache.wrap(key, RANKED_TTL_MS, CONTENT_TAGS, async () => {
             const full = await rankAll();
-            return { ranked: full.ranked.slice(0, RANKED_KEEP), total: full.ranked.length, fallbackUsed: full.fallbackUsed };
+            return { ids: full.ids.slice(0, RANKED_KEEP), total: full.ids.length, fallbackUsed: full.fallbackUsed };
         });
+        items = await cache.wrap(`${key}:page:${start}:${limit}`, RANKED_TTL_MS, CONTENT_TAGS, () =>
+            loadFeedItems(kind, result.ids.slice(start, start + limit)),
+        );
     } else {
         const full = await rankAll();
-        result = { ranked: full.ranked, total: full.ranked.length, fallbackUsed: full.fallbackUsed };
+        result = { ids: full.ids, total: full.ids.length, fallbackUsed: full.fallbackUsed };
+        items = await loadFeedItems(kind, full.ids.slice(start, start + limit));
     }
-    const { ranked, fallbackUsed } = result;
     return {
-        items: ranked.slice(start, start + limit),
+        items,
         hasMore: start + limit < result.total,
         coldStart: !profile || !profile.interactionCount,
-        fallbackUsed,
+        fallbackUsed: result.fallbackUsed,
     };
+};
+
+// Ranked candidates: the fields rankItems reads, in the shape it reads them
+// from a full shaped post / watch.
+const RANK_SELECT = {
+    id: true,
+    createdAt: true,
+    aiCategories: true,
+    aiEmbedding: true,
+    authorDoc: { select: { id: true } },
+    _count: { select: { reacts: true, shares: true, comments: true } },
+};
+// The full item loads at most this many comments (FEED_COMMENTS take).
+const FEED_COMMENT_LIMIT = 50;
+const rankFields = (row) => ({
+    id: row.id,
+    createdAt: row.createdAt,
+    // A missing author profile shapes to author: null, as on the full item.
+    author: row.authorDoc ? { _id: row.authorDoc.id } : null,
+    aiMetadata: {
+        categories: jsonArray(row.aiCategories),
+        embedding: Array.isArray(row.aiEmbedding) ? row.aiEmbedding : undefined,
+    },
+    reacts: { length: row._count.reacts },
+    shares: { length: row._count.shares },
+    comments: { length: Math.min(row._count.comments, FEED_COMMENT_LIMIT) },
+});
+
+const FEED_COMMENTS = {
+    comments: commentInclude(FEED_COMMENT_AUTHOR),
+    commentsExtra: { orderBy: { createdAt: 'desc' }, take: FEED_COMMENT_LIMIT },
+};
+const FEED_POST_INCLUDE = {
+    ...postInclude({ author: FEED_AUTHOR, ...FEED_COMMENTS }),
+    parentPostDoc: { select: { id: true, author: true, caption: true, photos: true, type: true, createdAt: true } },
+};
+const FEED_WATCH_INCLUDE = watchInclude({ author: FEED_AUTHOR, ...FEED_COMMENTS });
+
+/** Full shaped posts / watches for `ids`, in that order (rows deleted since ranking are skipped). */
+const loadFeedItems = async (kind, ids) => {
+    if (!ids.length) return [];
+    const rows = kind === 'watch'
+        ? (await prisma.watch.findMany({ where: { id: { in: ids } }, include: FEED_WATCH_INCLUDE })).map(shapeWatch)
+        : (await prisma.post.findMany({ where: { id: { in: ids } }, include: FEED_POST_INCLUDE })).map(shapePost);
+    const byId = new Map(rows.map((row) => [String(row.id), row]));
+    return ids.map((id) => byId.get(String(id))).filter(Boolean);
 };
 
 const normalizeCategories = (categories) => [...new Set((Array.isArray(categories) ? categories : [])

@@ -26,16 +26,28 @@ const noCacheForLocalhost = (req, res, next) => {
 const staticExceptApi = (handler) => (req, res, next) =>
     (req.path.startsWith('/api/') ? next() : handler(req, res, next));
 
+// In production every log line is a synchronous write to the host's log file,
+// made on the single API thread for each request. There only failed (4xx/5xx)
+// and slow requests are logged, unless LOG_REQUESTS=1.
+const SLOW_REQUEST_MS = Number(process.env.LOG_SLOW_REQUEST_MS) || 1000;
+const logOnlyNotable = () =>
+    process.env.NODE_ENV === "production" && process.env.LOG_REQUESTS !== "1";
+const isNotable = (req, res) =>
+    res.statusCode >= 400 || Number(morgan["response-time"](req, res)) >= SLOW_REQUEST_MS;
+
 const middilewares = [
     morgan("dev", {
-        skip: (req) => {
+        skip: (req, res) => {
             const url = req.originalUrl || req.url || "";
-            return (
+            if (
                 url.startsWith("/health") ||
                 url.startsWith("/api/health") ||
                 url.startsWith("/api/personal-drive/callback") ||
                 url.startsWith("/__internal/")
-            );
+            ) {
+                return true;
+            }
+            return logOnlyNotable() && !isNotable(req, res);
         },
     }),
     noCacheForLocalhost, // Add no-cache headers for localhost before static files

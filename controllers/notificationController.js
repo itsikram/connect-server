@@ -358,8 +358,15 @@ async function updateDeviceTokens(profileId, change) {
     select: { deviceTokens: true },
   });
   if (!profile) return null;
-  const deviceTokens = change(jsonArray(profile.deviceTokens));
-  await prisma.profile.update({ where: { id: profileId }, data: { deviceTokens } });
+  const current = jsonArray(profile.deviceTokens);
+  const deviceTokens = change(current);
+  // Apps re-register their token on every launch. A Profile write drops every
+  // cached profile, feed and chat list on this server, so skip no-op writes.
+  const unchanged =
+    deviceTokens.length === current.length && deviceTokens.every((token, i) => token === current[i]);
+  if (!unchanged) {
+    await prisma.profile.update({ where: { id: profileId }, data: { deviceTokens } });
+  }
   return { deviceTokens };
 }
 
