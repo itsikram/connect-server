@@ -6,6 +6,7 @@ const { isMySQLReady } = require('../config/prisma');
 const updateLastActive = require('../utils/updateLastActive');
 const callingSocket = require('./callingSocket');
 const screenShareSocket = require('./screenShareSocket');
+const walkieSocket = require('./walkieSocket');
 const { sendBump } = require('../utils/sendBump');
 const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
@@ -76,6 +77,7 @@ module.exports = function socketHandler(io) {
                 notificationSocket(io, socket, profileId);
                 callingSocket(io, socket, profileId, onlineUsers);
                 screenShareSocket(io, socket, profileId);
+                walkieSocket(io, socket, profileId);
                 ludoSocket(io, socket, profileId);
                 chessSocket(io, socket, profileId);
             } catch (err) {

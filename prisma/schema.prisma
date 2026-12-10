@@ -899,6 +899,21 @@ model ServerSettings {
   @@map("serversettings")
 }
 
+/// Singleton (singletonKey = "default"). Quick apps on the web and Expo Menu
+/// page, edited from the admin panel (Quick Apps page). Read and written with
+/// raw SQL by utils/quickAppsStore.js, which also creates the table, so live
+/// servers need no db push. apps is [{ id, name, url, icon, brand, imageUrl,
+/// color, openIn, enabled }].
+model QuickAppSettings {
+  id           String   @id @db.VarChar(32)
+  singletonKey String   @unique @default("default") @db.VarChar(32)
+  apps         Json?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("quickappsettings")
+}
+
 /// Singleton (singletonKey = "default"). Google Drive storage for user uploads,
 /// edited from the admin panel (Google Drive page). The table is also created
 /// at runtime by utils/driveSettingsStore.js so live servers need no db push.
