@@ -48,6 +48,11 @@ exports.getSetting = async (req, res, next) => {
 
         const settings = await findSetting(profileId)
         if (settings) {
+            // Another profile's settings come without its private chat settings.
+            if (String(settings.profile) !== String(req.profile?._id)) {
+                const { connectChatSettings, chatBackground, ...visible } = settings
+                return res.status(200).json(visible)
+            }
             return res.status(200).json(settings)
         }
 

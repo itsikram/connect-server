@@ -22,14 +22,17 @@ const {
 } = require('../controllers/adminSubscriptionController');
 const { listPayouts, approvePayout, rejectPayout } = require("../controllers/adminPayoutController");
 
+const { passwordLimit, emailLimit, resetLimit } = require('../middlewares/rateLimit')
+const adminPasswordLimit = passwordLimit()
+
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 // Only a logged-in superAdmin can create admins (or anyone on an empty database)
 Router.post('/signup', canCreateAdmin, signUp)
-Router.post('/login',login)
-Router.post('/forgot-password', forgotPassword)
-Router.post('/reset-password/:token', resetPassword)
-Router.post('/delete',deleteAccount)
+Router.post('/login', adminPasswordLimit, login)
+Router.post('/forgot-password', emailLimit(), forgotPassword)
+Router.post('/reset-password/:token', resetLimit(), resetPassword)
+Router.post('/delete', adminPasswordLimit, deleteAccount)
 // Bulk actions (admin token required)
 // Same role as the single-profile edit/delete routes below
 Router.post('/profiles/bulk-update', isAdminRole, bulkUpdateProfiles)

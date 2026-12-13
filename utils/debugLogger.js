@@ -2,7 +2,11 @@ const fs = require("fs");
 const path = require("path");
 
 const LOG_FILE = path.resolve(__dirname, "../debug.log");
+// Off unless DEBUG_LOG=1: every entry is a synchronous write of a whole game
+// state to a file that is never rotated.
+const ENABLED = process.env.DEBUG_LOG === "1";
 const ensureLogFile = () => {
+  if (!ENABLED) return;
   try {
     if (!fs.existsSync(LOG_FILE)) {
       fs.writeFileSync(LOG_FILE, "", "utf8");
@@ -25,6 +29,7 @@ const safeStringify = (value) => {
 };
 
 const writeLog = (level, message, meta = {}) => {
+  if (!ENABLED) return;
   const timestamp = new Date().toISOString();
   const detail = meta && Object.keys(meta).length ? ` ${safeStringify(meta)}` : "";
   const line = `[${timestamp}] [${level.toUpperCase()}] ${message}${detail}`;

@@ -24,7 +24,7 @@ const optionalAuth = require("../middlewares/optionalAuth");
 const multer = require("multer");
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
 
-const upload = multer({ storage: multer.memoryStorage() }); // Create an endpoint for image upload
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } }); // Create an endpoint for image upload
 
 Router.get("/", isAuth, cacheResponse({ ttl: 30, tags: CONTENT_TAGS }), profileGet);
 Router.get("/public/:username", publicProfileGet); // no auth: SEO / logged-out profile view

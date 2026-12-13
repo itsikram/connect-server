@@ -1,4 +1,5 @@
 const Router = require('express').Router();
+const { emailLimit } = require('../middlewares/rateLimit');
 const {
   getPortfolio,
   updatePortfolio,
@@ -9,7 +10,7 @@ const isAdminAuth = require('../middlewares/isAdminAuth');
 
 // Public — used by the web portfolio
 Router.get('/', getPortfolio);
-Router.post('/contact', sendContactMessage);
+Router.post('/contact', emailLimit(), sendContactMessage);
 
 // Admin-only mutations
 Router.put('/', isAdminAuth, updatePortfolio);
