@@ -474,3 +474,70 @@ test('offline callee: caller sees "Calling..." and the callee gets a push', asyn
     assert.ok(pushes.some((p) => p.to === 'b10' && p.p.data?.type === 'incoming_call'));
     caller.emit('video-call-cancel', { to: 'b10', channelName: 'a10-b10' });
 });
+
+// Several devices on each side: only the device that placed the call and the
+// device whose answer the server accepted may join the call (all of a
+// profile's devices join Agora under one uid). The apps join only after the
+// "call-accepted" echo below (web src/rtc/answerGate.js, app lib/answerGate.ts).
+test('two callee devices answer at the same moment: exactly one is confirmed, the other told answered_elsewhere', async () => {
+    const callerPhone = await connect('a18');
+    const callerWeb = await connect('a18'); // idle: placed nothing
+    const calleeWeb = await connect('b18');
+    const calleePhone = await connect('b18');
+    const channelName = 'a18-b18-1';
+    const rung = Promise.all([once(calleeWeb, 'incoming-video-call'), once(calleePhone, 'incoming-video-call')]);
+    callerPhone.emit('video-call', { to: 'b18', channelName, isAudio: false });
+    await rung;
+
+    const outcome = (socket) => new Promise((resolve) => {
+        socket.once('call-accepted', (d) => resolve({ kind: 'confirmed', d }));
+        socket.once('video-call-cancelled', (d) => resolve({ kind: 'cancelled', d }));
+    });
+    const callerAccepted = [];
+    callerPhone.on('call-accepted', (d) => callerAccepted.push(d));
+    const idleAccepted = [];
+    callerWeb.on('call-accepted', (d) => idleAccepted.push(d));
+    const results = Promise.all([outcome(calleeWeb), outcome(calleePhone)]);
+    calleeWeb.emit('answer-call', { to: 'a18', channelName, isAudio: false });
+    calleePhone.emit('answer-call', { to: 'a18', channelName, isAudio: false });
+    const [web, phone] = await results;
+    const kinds = [web.kind, phone.kind].sort();
+    assert.deepEqual(kinds, ['cancelled', 'confirmed']);
+    const loser = web.kind === 'cancelled' ? web : phone;
+    assert.equal(loser.d.reason, 'answered_elsewhere');
+    assert.equal(loser.d.channelName, channelName);
+    await sleep(100);
+    // The caller hears the answer once; its idle device gets the same event
+    // with the channel, which the apps ignore (not the call they placed).
+    assert.equal(callerAccepted.length, 1);
+    assert.equal(idleAccepted.length, 1);
+    assert.equal(idleAccepted[0].channelName, channelName);
+
+    callerPhone.emit('video-call-end', { to: 'b18', channelName });
+    await once(web.kind === 'confirmed' ? calleeWeb : calleePhone, 'video-call-ended');
+});
+
+test('Accept on a device that kept ringing after another answered: answered_elsewhere, caller not told again', async () => {
+    const caller = await connect('a19');
+    const calleeWeb = await connect('b19');
+    const channelName = 'a19-b19-1';
+    const ring = once(calleeWeb, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'b19', channelName, isAudio: true });
+    await ring;
+    const echo = once(calleeWeb, 'call-accepted');
+    calleeWeb.emit('answer-call', { to: 'a19', channelName, isAudio: true });
+    await echo;
+
+    // The phone rang by push only (no socket then); it opens later and answers.
+    const latePhone = await connect('b19');
+    const closed = once(latePhone, 'audio-call-cancelled');
+    await Promise.all([
+        noEvent(caller, 'call-accepted'),
+        noEvent(latePhone, 'call-accepted'),
+        latePhone.emit('answer-call', { to: 'a19', channelName, isAudio: true }),
+    ]);
+    assert.equal((await closed).reason, 'answered_elsewhere');
+
+    caller.emit('audio-call-end', { to: 'b19', channelName });
+    await once(calleeWeb, 'audio-call-ended');
+});
