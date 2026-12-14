@@ -69,6 +69,7 @@ delete process.env.JWT_SECRET_KEY;
 process.env.DEEPGRAM_API_KEY = "test";
 console.log = () => {};
 console.warn = () => {};
+const { LiveStream } = require("./liveStream");
 const { initializeSpeechWebSocketServer } = require("./speechWsServer");
 const { looksFinished, looksUnfinished, pickSpoken } = require("./spokenText");
 const { VoiceActivity } = require("./voiceActivity");
@@ -319,6 +320,54 @@ test("a broken message from a stranger does not stop the server", () => {
     delete process.env.JWT_SECRET_KEY;
     require.cache[file] = usual;
   }
+});
+
+/** One connection on its own, which opens only when the test says so. */
+const slowStream = () => {
+  const connection = new EventEmitter();
+  connection.finalized = 0;
+  connection.send = () => {};
+  connection.finalize = () => (connection.finalized += 1);
+  connection.requestClose = () => {};
+  const stream = new LiveStream(
+    { listen: { live: () => connection } },
+    { language: "bn", sampleRate: 16000, onText() {}, onFail() {} },
+  );
+  const hear = (text, duration, final) =>
+    connection.emit("Results", {
+      is_final: final,
+      start: 0,
+      duration,
+      channel: { alternatives: [{ transcript: text, confidence: 0.98, words: [] }] },
+    });
+  return { stream, connection, hear };
+};
+
+test("a connection that opens late still gets the time to answer", async () => {
+  const { stream, connection, hear } = slowStream();
+  const settled = stream.settle(1, 200).then(() => stream.textBetween(0).text);
+  setTimeout(() => connection.emit("open"), 150);
+  // Later than the limit counted from the question, but soon after opening.
+  setTimeout(() => hear("থামো", 1, true), 280);
+  assert.equal(await settled, "থামো");
+  stream.close();
+});
+
+test("the recogniser is not hurried while it is still catching up", async () => {
+  const { stream, connection, hear } = slowStream();
+  connection.emit("open");
+  const settled = stream.settle(3, 2500);
+  for (const heard of [0.5, 1, 1.5]) {
+    await sleep(500);
+    hear("আমি দুই গ্লাস", heard, false);
+  }
+  assert.equal(connection.finalized, 0);
+  await sleep(1000); // Nothing new for a while: now it may be asked.
+  assert.equal(connection.finalized, 1);
+  hear("আমি দুই গ্লাস পানি খেয়েছি", 3, true);
+  await settled;
+  assert.equal(stream.textBetween(0).text, "আমি দুই গ্লাস পানি খেয়েছি");
+  stream.close();
 });
 
 test("sentence endings", () => {
