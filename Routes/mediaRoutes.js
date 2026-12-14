@@ -1,6 +1,7 @@
 const Router = require('express').Router()
 const { getDriveFileStream, getDriveFileMeta, getDriveStorageStatus, isDriveStorageEnabled } = require('../utils/googleDrive')
 const images = require('../utils/imageVariants')
+const { createAudioOnlyHandler } = require('../utils/audioOnly')
 
 // Streams files stored in Google Drive. Public like Cloudinary URLs were:
 // the Drive file id is unguessable and only files this app created are reachable.
@@ -74,9 +75,13 @@ const sendImage = (res, { mimeType, buffer }, cacheControl = FOREVER) => {
     return res.status(200).send(buffer) // also answers If-None-Match with 304
 }
 
+// `?audio=1`: the same file without its picture, for the Media player's audio mode
+const serveAudioOnly = createAudioOnlyHandler({ getStream: getDriveFileStream })
+
 const serveMedia = async (req, res) => {
     const { account, fileId } = req.params
     if (!/^[a-z0-9_-]{10,}$/i.test(fileId)) return res.status(404).end()
+    if (req.query.audio === '1') return serveAudioOnly(req, res)
     // ?w=640: a small WebP copy for pictures, ignored for everything else
     const width = images.pickWidth(req.query.w)
 
