@@ -7,6 +7,7 @@ const {
     shapeStory,
     audienceLists,
     audienceWhere,
+    publicWhere,
     deleteCommentsWhere,
     removeContent,
 } = require('../services/contentShape')
@@ -108,6 +109,12 @@ exports.getSingleStory = async(req,res,next) => {
                 include: storyInclude({ author: profileArgs(), comments: commentInclude(commentAuthor) }),
             })
 
+            // A story its author keeps private answers like a missing one.
+            if (story) {
+                const { hidden } = await audienceLists(req.profile)
+                if (hidden.includes(String(story.author))) story = null
+            }
+
             return res.status(200).json(shapeStory(story))
         }
 
@@ -130,7 +137,7 @@ exports.getAllStories = async(req,res,next) => {
         if (profile) {
             where = audienceWhere(toId(profile._id), await audienceLists(profile))
         } else {
-            where = { audience: 1 }
+            where = publicWhere(await audienceLists())
         }
 
         let newsFeedStories = await prisma.story.findMany({

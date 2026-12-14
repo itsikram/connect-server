@@ -5,6 +5,7 @@ const { withCloudinaryAccount } = require('../utils/cloudinary')
 const { isDriveStorageEnabled } = require('../utils/googleDrive')
 const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
 const { keepConnectSoundFields } = require('../utils/connectSounds')
+const { normalizeVisibility } = require('../utils/settingVisibility')
 
 const defaultSettings = () => ({
     isShareEmotion: false,
@@ -93,6 +94,14 @@ exports.updateSetting = async (req, res, next) => {
             settingObject.language = languageAliases[settingObject.language] || settingObject.language
             if (!['eng', 'bn'].includes(settingObject.language)) {
                 return res.status(400).json({ message: 'Invalid language. Use eng or bn' })
+            }
+        }
+
+        for (const key of ['postVisibility', 'connectRequestVisibility', 'timelinePostVisibility']) {
+            if (settingObject[key] === undefined) continue
+            settingObject[key] = normalizeVisibility(settingObject[key])
+            if (!settingObject[key]) {
+                return res.status(400).json({ message: 'Invalid choice. Use public, fof or om' })
             }
         }
 

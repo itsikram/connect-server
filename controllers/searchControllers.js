@@ -17,7 +17,7 @@ const {
 // Posts / watches `viewer` may see under the feed's audience rules (public
 // only when signed out); authors always see their own.
 const visibleWhere = async (viewer) => {
-  if (!viewer?._id) return publicWhere();
+  if (!viewer?._id) return publicWhere(await audienceLists());
   const viewerId = toId(viewer._id);
   return { OR: [{ author: viewerId }, audienceWhere(viewerId, await audienceLists(viewer))] };
 };
