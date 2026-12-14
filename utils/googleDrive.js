@@ -4,6 +4,7 @@ const { drive: createDrive, auth: driveAuth } = require('@googleapis/drive')
 
 const { getEffectiveDriveConfig } = require('./driveSettingsStore')
 const { requestOrigin } = require('./requestOrigin')
+const { forgetImage } = require('./imageVariants')
 
 // User uploads can be stored across several Google Drive accounts. Each
 // account is a personal Google account that granted this app the
@@ -242,6 +243,8 @@ const getDriveFileMeta = async (accountName, fileId) => {
 }
 
 const deleteFromDrive = async (accountName, fileId) => {
+    // Our own copies go first, whatever Drive answers
+    await forgetImage(accountName, fileId)
     const account = await getAccount(accountName)
     if (!account) return { result: 'unknown account' }
     try {
