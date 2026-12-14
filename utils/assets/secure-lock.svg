@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Laid over a blurred profile photo (utils/securePushAvatar.js). The lock
+       stays inside the circle phones crop notification photos to. -->
+  <defs>
+    <filter id="s" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="3" stdDeviation="7" flood-color="#021a22" flood-opacity=".6"/>
+    </filter>
+  </defs>
+  <rect width="256" height="256" fill="#062d3b" fill-opacity=".26"/>
+  <g filter="url(#s)" transform="translate(128 132) scale(.84) translate(-128 -134)">
+    <path d="M97 126V99a31 31 0 0 1 62 0v27" fill="none" stroke="#fff" stroke-width="15" stroke-linecap="round"/>
+    <path fill="#fff" fill-rule="evenodd" d="M92 118h72a15 15 0 0 1 15 15v48a15 15 0 0 1-15 15H92a15 15 0 0 1-15-15v-48a15 15 0 0 1 15-15Zm36 23a10.500 10.500 0 0 0-5.500 19.440V172a5.500 5.500 0 0 0 11 0v-11.560A10.500 10.500 0 0 0 128 141Z"/>
+  </g>
+</svg>

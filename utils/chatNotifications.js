@@ -4,9 +4,11 @@
 //   2) Web: bell-feed record + socket `newNotification` + Web Push (VAPID)
 const { prisma, jsonArray } = require('./db');
 const { sendChatMessageDataPush } = require('./pushNotifications');
-const { messagePreview } = require('./messagePreview');
+const { messagePreview, maskedName } = require('./messagePreview');
 const { wantsPushForType } = require('./notificationPrefs');
 const { getConnectSoundPrefs, getMessageAlertConfig } = require('./connectSounds');
+const { isSecureMessage } = require('./secureMessages');
+const { securePushAvatarUrl } = require('./securePushAvatar');
 
 // messageId -> timestamp; guards against a double fan-out for one message.
 const recentlyNotified = new Map();
@@ -38,6 +40,13 @@ async function notifyNewChatMessage(io, {
   // The sound the receiver picked for this sender (chat → User information → Sounds).
   const { notificationSound } = await getConnectSoundPrefs(receiverId, senderId);
   const webAlert = getMessageAlertConfig(notificationSound);
+  // Secure messages show the sender's photo blurred under a lock, and only the
+  // first letters of the name.
+  const isSecure = isSecureMessage(updatedMessage);
+  const secureName = isSecure ? maskedName(senderName) : '';
+  const securePic = isSecure
+    ? await securePushAvatarUrl(senderId, senderProfile?.profilePic || senderPP)
+    : '';
 
   // 1) Mobile push (independent of the web path so one failing never blocks the other)
   try {
@@ -47,6 +56,8 @@ async function notifyNewChatMessage(io, {
       updatedMessage,
       senderName,
       senderPP,
+      pushImage: securePic,
+      pushTitle: secureName,
       connectProfile: senderProfile,
       room,
       notificationSound,
@@ -83,6 +94,8 @@ async function notifyNewChatMessage(io, {
       pushTag: `chat-${String(senderId)}`,
       link: `/message/${senderId}`,
       icon: senderPP,
+      pushIcon: securePic,
+      pushTitle: secureName,
       type: 'message',
       browserIds: activeBrowserIds,
       pushSound: webAlert.webSrc,

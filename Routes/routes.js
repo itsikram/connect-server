@@ -39,6 +39,7 @@ const paymentsRoutes = require("./paymentsRoutes");
 const walletRoutes = require("./walletRoutes");
 const tipsRoutes = require("./tipsRoutes");
 const fbDownloadRoutes = require("./fbDownloadRoutes");
+const pushAvatarRoutes = require("./pushAvatarRoutes");
 
 let rootRoute = async (req, res) => {
   return res.sendFile(path.join(__dirname, "build", "index.html"));
@@ -88,6 +89,11 @@ const routes = [
   {
     path: "/api/notification",
     handler: notificationRoutes,
+  },
+  {
+    // Notification pictures drawn by the server (secure messages).
+    path: "/api/push-avatar",
+    handler: pushAvatarRoutes,
   },
   {
     path: "/api/message",
