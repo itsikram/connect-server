@@ -36,9 +36,11 @@ const KEYTERMS = {
 const ENDPOINTING_MS = Number(process.env.SPEECH_ENDPOINTING_MS || 250);
 const OPEN_TIMEOUT_MS = 6000;
 // Deepgram settles its words by itself in the pause after them. In a noisy room
-// it may miss the pause, so it is asked after this long. Not sooner: asking
-// while it is still catching up cuts a word in two.
+// it may miss the pause, so it is asked after this long without any progress.
+// Asking while it is still catching up cuts a word in two, and its first answer
+// takes longer than the next ones.
 const NUDGE_MS = 900;
+const FIRST_NUDGE_MS = 1800;
 // A settled result may end this much before the last sound and still cover it.
 const TIME_SLACK_S = 0.15;
 // A live result that already includes this much silence after the last sound
@@ -98,6 +100,7 @@ class LiveStream {
     clearTimeout(this.openTimer);
     this.open = true;
     this.queue.splice(0).forEach((chunk) => this.transmit(chunk));
+    this.waiters.forEach((check) => check());
   }
 
   send(chunk) {
@@ -185,7 +188,8 @@ class LiveStream {
   /**
    * Resolves once all words up to `time` arrived. Sound held back by a slow
    * phone or network comes in one burst, and Deepgram needs a while for it: give
-   * up only after `quietMs` without any progress.
+   * up only after `quietMs` without any progress. Getting connected is progress
+   * too, as Deepgram hears the sound only from then on.
    */
   settle(time, quietMs) {
     const settled = () =>
@@ -195,6 +199,10 @@ class LiveStream {
     if (settled()) return Promise.resolve();
     const askedAt = Date.now();
     return new Promise((resolve) => {
+      let nudge;
+      let timer;
+      let heard = this.heardUntil;
+      let connected = this.open;
       const done = () => {
         clearTimeout(nudge);
         clearTimeout(timer);
@@ -206,21 +214,30 @@ class LiveStream {
         if (this.open || this.closed) done();
         else timer = setTimeout(giveUp, quietMs);
       };
-      let heard = this.heardUntil;
+      const waitAgain = () => {
+        clearTimeout(nudge);
+        clearTimeout(timer);
+        timer = setTimeout(giveUp, quietMs);
+        if (!this.open) return;
+        const answered = this.heardUntil > this.startAt;
+        nudge = setTimeout(
+          () => this.open && this.connection.finalize?.(),
+          answered ? NUDGE_MS : FIRST_NUDGE_MS,
+        );
+      };
       const check = () => {
         if (settled()) {
           done();
-        } else if (this.heardUntil > heard && Date.now() - askedAt < MAX_SETTLE_MS) {
-          heard = this.heardUntil;
-          clearTimeout(timer);
-          timer = setTimeout(giveUp, quietMs);
+          return;
         }
+        const progress = this.heardUntil > heard || (this.open && !connected);
+        if (!progress || Date.now() - askedAt >= MAX_SETTLE_MS) return;
+        heard = this.heardUntil;
+        connected = this.open;
+        waitAgain();
       };
-      const nudge = setTimeout(() => {
-        if (this.open) this.connection.finalize?.();
-      }, NUDGE_MS);
-      let timer = setTimeout(giveUp, quietMs);
       this.waiters.add(check);
+      waitAgain();
     });
   }
 
