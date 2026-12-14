@@ -9,6 +9,21 @@ const {
   getProviderKey,
   isProviderEnabled,
 } = require("../utils/aiSettingsStore");
+const {
+  geminiOutputCap,
+  isCompleteJson,
+  isConnectionError,
+  isTransientStatus,
+  keepAliveAgents,
+  messageText,
+  outputTokens,
+  providerErrorMessage,
+  readErrorBody,
+  readSse,
+  relaxOpenAiBody,
+  toGeminiContents,
+  wait,
+} = require("../utils/aiProviderUtils");
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const GROK_URL = "https://api.x.ai/v1/chat/completions";
@@ -21,6 +36,11 @@ const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX) || 2048;
 // Keep this configurable, but never use the old 8-second cap for AI captions.
 const GEMINI_JSON_TIMEOUT_MS = Number(process.env.GEMINI_JSON_TIMEOUT_MS) || 30000;
 const GEMINI_STREAM_TIMEOUT_MS = Number(process.env.GEMINI_STREAM_TIMEOUT_MS) || 30000;
+const OPENAI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS) || 30000;
+// A stream that stops sending for this long is ended (the timeouts above only
+// cover the wait for the first byte).
+const STREAM_IDLE_MS = Number(process.env.AI_STREAM_IDLE_MS) || 25000;
+const MODEL_QUIRK_TTL_MS = 60 * 60 * 1000;
 // Used when the configured model has been retired by Google (HTTP 404).
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-flash-latest";
 const isRetiredGeminiModel = (status, data) =>
@@ -28,14 +48,6 @@ const isRetiredGeminiModel = (status, data) =>
   /no longer available|is not found|not supported for generatecontent/i.test(
     String(data?.error?.message || ""),
   );
-// Gemini 3 / "-latest" models may think even with thinkingBudget 0, and
-// thought tokens count against maxOutputTokens; add headroom so replies and
-// JSON plans are not truncated.
-const GEMINI_THINKING_ALLOWANCE = 512;
-// `outputCap` lets trusted callers (e.g. Recovery plans) raise the default clamp.
-const geminiOutputCap = (json, maxTokens, model = "", outputCap) =>
-  (outputCap ? outputCap : json ? Math.min(maxTokens, 700) : Math.min(maxTokens, 220)) +
-  (/gemini-3|-latest$/i.test(String(model)) ? GEMINI_THINKING_ALLOWANCE : 0);
 const isThinkingConfigError = (status, data) =>
   status === 400 && /thinking/i.test(String(data?.error?.message || ""));
 const isSchemaConfigError = (status, data) =>
@@ -44,6 +56,15 @@ const isSafetyConfigError = (status, data) =>
   status === 400 && /safety|harm_category|threshold/i.test(String(data?.error?.message || ""));
 const parseProviderKeys = (value = "") =>
   [...new Set(String(value || "").split(/[,\r\n]+/).map(key => key.trim()).filter(Boolean))];
+// A key that just hit its limit goes to the back of the queue for a minute, so
+// the next request does not lose a round trip on it.
+const coolingKeys = new Map();
+const coolKey = (key) => coolingKeys.set(key, Date.now() + 60 * 1000);
+const keysByAvailability = (keys) => {
+  const now = Date.now();
+  const cooling = (key) => (coolingKeys.get(key) || 0) > now;
+  return [...keys.filter((key) => !cooling(key)), ...keys.filter(cooling)];
+};
 const isRateLimitError = (status, data, error) => {
   const message = String(data?.error?.message || data?.message || error?.message || "").toLowerCase();
   return status === 429 ||
@@ -80,7 +101,7 @@ const logAiRequest = ({ callId, transport, provider, model, userId, messages, js
     model,
     userId,
     messageCount: Array.isArray(messages) ? messages.length : 0,
-    lastMessagePreview: String(lastMessage?.content || "").slice(0, 240),
+    lastMessagePreview: messageText(lastMessage?.content).slice(0, 240),
     json,
     temperature,
     maxTokens,
@@ -137,33 +158,28 @@ const openAiTextFromChoice = (choice) => {
 const usesCompletionTokens = (model = "") =>
   /^(gpt-5|o[1-4]|gpt-4\.1)/i.test(String(model));
 
-const toOpenAiMessages = (system, messages = [], providerLabel = "") => {
+const toOpenAiMessages = (system, messages = []) => {
   const out = [];
   if (system) out.push({ role: "system", content: system });
   for (const msg of messages) {
     const role = msg.role === "assistant" ? "assistant" : "user";
-    if (Array.isArray(msg.content)) {
-      const text = msg.content
-        .filter((part) => part?.type === "text")
-        .map((part) => String(part.text || ""))
-        .join("");
-      const images = msg.content
-        .filter((part) => part?.type === "image_url" && part.image_url?.url)
-        .map((part) => String(part.image_url.url).replace(/^data:image\/[^;]+;base64,/, ""));
-      if (providerLabel === "Ollama") {
-        if (!text.trim() && !images.length) continue;
-        out.push({ role, content: text, ...(images.length ? { images } : {}) });
-      } else {
-        if (!text.trim() && !images.length) continue;
-        out.push({
-          role,
-          content: msg.content.filter((part) => part?.type === "text" || part?.type === "image_url"),
-        });
-      }
+    if (!Array.isArray(msg.content)) {
+      const content = String(msg.content || "");
+      if (content.trim()) out.push({ role, content });
       continue;
     }
-    const content = String(msg.content || "");
-    if (content.trim()) out.push({ role, content });
+    const parts = msg.content.filter(
+      (part) =>
+        (part?.type === "text" && String(part.text || "").trim()) ||
+        (part?.type === "image_url" && part.image_url?.url),
+    );
+    if (!parts.length) continue;
+    // Text-only models refuse a list of parts, so send plain text when there
+    // is no image.
+    out.push({
+      role,
+      content: parts.some((part) => part.type === "image_url") ? parts : messageText(parts),
+    });
   }
   return out;
 };
@@ -173,12 +189,132 @@ const toGroqSystem = (system = "") =>
     .replace(/Always return ONLY strict JSON with this shape:[\s\S]*?Use an empty actions array for questions and normal responses\.\s*/i, "")
     .trim()}\nUse the registered functions for app actions. Never call a function named "json"; return a concise JSON response only when no function is needed.`;
 
-const toOpenAiRequestMessages = (system, messages, useTools, providerLabel = "") =>
-  toOpenAiMessages(
-    useTools ? toGroqSystem(system) : system,
-    useTools ? messages.slice(-4) : messages,
-    providerLabel,
-  );
+const OLLAMA_SYSTEM_CHARS = 5000;
+// Keeps both ends of a long system prompt: the rules come first and the
+// user's own context (contacts, date) comes last.
+const clipOllamaSystem = (system = "") => {
+  const text = String(system || "");
+  if (text.length <= OLLAMA_SYSTEM_CHARS) return text;
+  return `${text.slice(0, 3600)}\n...\n${text.slice(-(OLLAMA_SYSTEM_CHARS - 3605))}`;
+};
+const clipOllamaMessages = (messages = []) =>
+  messages.slice(-4).map((message) => ({
+    ...message,
+    content: Array.isArray(message.content)
+      ? message.content.map((part) =>
+          part?.type === "text"
+            ? { ...part, text: String(part.text || "").slice(-1200) }
+            : part,
+        )
+      : String(message.content || "").slice(-1200),
+  }));
+
+const buildOpenAiBody = ({
+  model,
+  system,
+  messages,
+  json,
+  temperature,
+  maxTokens,
+  useTools,
+  providerLabel,
+  stream = false,
+}) => {
+  const isOllama = providerLabel === "Ollama";
+  // Groq's GPT-OSS models reason before they answer; "low" keeps them fast and
+  // the extra tokens keep the reasoning from using up the reply.
+  const reasons = providerLabel === "Groq" && /gpt-oss/i.test(String(model));
+  const bounded = isOllama && stream;
+  const tokens = bounded
+    ? Math.min(maxTokens, OLLAMA_MAX_TOKENS)
+    : outputTokens(json || useTools, maxTokens) + (reasons ? 300 : 0);
+  const body = {
+    model,
+    messages: toOpenAiMessages(
+      useTools ? toGroqSystem(system) : bounded ? clipOllamaSystem(system) : system,
+      useTools ? messages.slice(-4) : bounded ? clipOllamaMessages(messages) : messages,
+    ),
+    temperature,
+    ...(stream ? { stream: true } : {}),
+    ...(reasons ? { reasoning_effort: "low" } : {}),
+  };
+  if (json && !useTools) body.response_format = { type: "json_object" };
+  if (useTools) {
+    body.tools = OPENAI_AGENT_TOOLS;
+    body.tool_choice = "auto";
+    body.parallel_tool_calls = true;
+  }
+  if (useTools || reasons || usesCompletionTokens(model)) {
+    body.max_completion_tokens = tokens;
+  } else {
+    body.max_tokens = tokens;
+  }
+  if (isOllama && stream) {
+    body.options = { num_ctx: OLLAMA_NUM_CTX, num_predict: tokens };
+  }
+  return body;
+};
+
+// Options a model is known to refuse, so only the first request pays for
+// finding out.
+const openAiQuirks = new Map();
+
+const postOpenAi = async ({ endpoint, apiKey, body, providerLabel, signal }) => {
+  const stream = Boolean(body.stream);
+  const quirkKey = `${endpoint}|${body.model}`;
+  const known = openAiQuirks.get(quirkKey);
+  if (known && known.until > Date.now()) {
+    known.messages.forEach((message) => relaxOpenAiBody(body, message));
+  }
+  let retried = false;
+  for (let relaxed = 0; ; ) {
+    let response;
+    try {
+      response = await axios.post(endpoint, body, {
+        ...keepAliveAgents,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        timeout: providerLabel === "Ollama" ? OLLAMA_TIMEOUT_MS : OPENAI_TIMEOUT_MS,
+        ...(stream ? { responseType: "stream" } : {}),
+        validateStatus: () => true,
+        signal,
+      });
+    } catch (error) {
+      if (retried || signal?.aborted || !isConnectionError(error)) throw error;
+      retried = true;
+      await wait(250);
+      continue;
+    }
+    if (response.status < 400) return response;
+
+    const data = stream ? await readErrorBody(response.data) : response.data;
+    const message =
+      providerErrorMessage(data) ||
+      data?.message ||
+      `${providerLabel} failed with HTTP ${response.status}`;
+    if (response.status === 400 && relaxed < 4 && relaxOpenAiBody(body, message)) {
+      relaxed += 1;
+      if (/temperature|max_tokens/i.test(message)) {
+        const messagesSoFar = openAiQuirks.get(quirkKey)?.messages || [];
+        openAiQuirks.set(quirkKey, {
+          until: Date.now() + MODEL_QUIRK_TTL_MS,
+          messages: [...new Set([...messagesSoFar, message])].slice(-4),
+        });
+      }
+      continue;
+    }
+    if (!retried && isTransientStatus(response.status, data)) {
+      retried = true;
+      await wait(350);
+      continue;
+    }
+    const error = new Error(String(message).slice(0, 400));
+    error.status = response.status;
+    throw error;
+  }
+};
 
 const extractOpenAiText = (data) =>
   String(
@@ -187,70 +323,20 @@ const extractOpenAiText = (data) =>
 
 const completeOpenAiWithKey = async ({
   apiKey,
-  model,
-  system,
-  messages,
-  json,
-  temperature,
-  maxTokens,
   endpoint = OPENAI_URL,
   providerLabel = "ChatGPT",
   useTools = false,
+  signal,
+  ...request
 }) => {
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${apiKey}`,
-  };
-
-  const body = {
-    model,
-    messages: toOpenAiRequestMessages(system, messages, useTools),
-    temperature,
-  };
-
-  if (json && !useTools) {
-    body.response_format = { type: "json_object" };
-  }
-  if (useTools) {
-    body.tools = OPENAI_AGENT_TOOLS;
-    body.tool_choice = "auto";
-    body.parallel_tool_calls = true;
-  }
-
-  if (useTools) {
-    // Groq's GPT-OSS models may spend completion tokens on hidden reasoning
-    // before emitting a tool call; a small 220-token cap can end the stream
-    // with neither content nor a callable action.
-    body.max_completion_tokens = Math.max(maxTokens, 512);
-  } else if (usesCompletionTokens(model)) {
-    body.max_completion_tokens = maxTokens;
-  } else {
-    body.max_tokens = maxTokens;
-  }
-
-  const timeout =
-    providerLabel === "Ollama"
-      ? OLLAMA_TIMEOUT_MS
-      : json
-        ? 12000
-        : 20000;
-  const response = await axios.post(endpoint, body, {
-    headers,
-    timeout,
-    validateStatus: () => true,
+  const { model } = request;
+  const response = await postOpenAi({
+    endpoint,
+    apiKey,
+    providerLabel,
+    signal,
+    body: buildOpenAiBody({ ...request, providerLabel, useTools }),
   });
-
-  if (response.status >= 400) {
-    const error = new Error(publicErrorMessage({ response }));
-    if (providerLabel === "Groq" && process.env.NODE_ENV !== "production") {
-      console.warn("[AI] Groq error", {
-        status: response.status,
-        error: response.data?.error || response.data?.message || null,
-      });
-    }
-    error.status = response.status;
-    throw error;
-  }
 
   const choice = response.data?.choices?.[0];
   const text =
@@ -270,20 +356,37 @@ const completeOpenAiWithKey = async ({
   return text;
 };
 
-const completeOpenAi = async (options) => {
-  const keys = parseProviderKeys(options.apiKey);
+// Groq counts its limits per model, so when one model is over its limit the
+// other one usually still answers.
+const GROQ_BACKUP_MODELS = {
+  "openai/gpt-oss-120b": "openai/gpt-oss-20b",
+  "openai/gpt-oss-20b": "openai/gpt-oss-120b",
+};
+
+// Runs a request with each key in turn while the provider reports that the
+// key is over its limit.
+const withOpenAiKeys = async (options, run) => {
+  const keys = keysByAvailability(parseProviderKeys(options.apiKey));
   let lastError;
   for (const apiKey of keys) {
     try {
-      return await completeOpenAiWithKey({ ...options, apiKey });
+      return await run({ ...options, apiKey });
     } catch (error) {
       lastError = error;
-      if (!isRateLimitError(error.status || error.response?.status, error.response?.data, error) ||
-          keys.indexOf(apiKey) === keys.length - 1) throw error;
+      if (!isRateLimitError(error.status || error.response?.status, error.response?.data, error)) {
+        throw error;
+      }
+      coolKey(apiKey);
     }
+  }
+  const backup = options.providerLabel === "Groq" && GROQ_BACKUP_MODELS[options.model];
+  if (backup && keys.length) {
+    return run({ ...options, model: backup, apiKey: keys[0] });
   }
   throw lastError || new Error("AI request failed");
 };
+
+const completeOpenAi = (options) => withOpenAiKeys(options, completeOpenAiWithKey);
 
 const extractGeminiText = (data, { trim = true } = {}) => {
   const text = (data?.candidates?.[0]?.content?.parts || [])
@@ -709,24 +812,66 @@ const openAiToolCallIntent = (toolCalls = []) => {
     : "";
 };
 
-const completeGemini = async ({
-  apiKey,
+const GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models";
+// Thinking makes the agent slow, so ask for none. Models differ in which
+// setting they accept; these are tried in order until one is.
+const THINKING_CONFIGS = [
+  { thinkingBudget: 0 },
+  { thinkingLevel: "minimal" },
+  { thinkingLevel: "low" },
+  null,
+];
+// What Google answered about a model recently: `retired` models use the
+// fallback at once, and `thinkingStep` is the setting above that works.
+const geminiModelNotes = new Map();
+const noteGeminiModel = (model, note) =>
+  geminiModelNotes.set(model, {
+    ...geminiModelNotes.get(model),
+    ...note,
+    until: Date.now() + MODEL_QUIRK_TTL_MS,
+  });
+const geminiNotes = (model) => {
+  const notes = geminiModelNotes.get(model);
+  return notes && notes.until > Date.now() ? notes : {};
+};
+
+const buildGeminiBody = ({
   model,
   system,
   messages,
   json,
   temperature,
   maxTokens,
-  useTools = false,
-  // Optional, for trusted backend callers: a larger output clamp, a JSON response
-  // schema, custom safety thresholds, and `withMeta` to receive
-  // { text, finishReason, blockReason, model } instead of an "empty reply" error.
+  useTools,
   outputCap,
   responseSchema,
   safetySettings,
-  withMeta = false,
-}) => {
-  const keys = parseGeminiKeys(apiKey);
+}) => ({
+  systemInstruction: system ? { parts: [{ text: system }] } : undefined,
+  contents: toGeminiContents(messages),
+  ...(useTools ? { tools: GEMINI_AGENT_TOOLS } : {}),
+  ...(Array.isArray(safetySettings) && safetySettings.length ? { safetySettings } : {}),
+  generationConfig: {
+    temperature,
+    topK: json ? 4 : 12,
+    topP: json ? 0.6 : 0.8,
+    maxOutputTokens: geminiOutputCap(json, maxTokens, model, outputCap),
+    candidateCount: 1,
+    ...(json ? { responseMimeType: "application/json" } : {}),
+    ...(json && responseSchema ? { responseSchema } : {}),
+    ...(/gemini-(2\.5|3)|-latest$/i.test(String(model))
+      ? { thinkingConfig: THINKING_CONFIGS[0] }
+      : {}),
+  },
+});
+
+/**
+ * Sends a Gemini request and returns the successful response. Handles what
+ * used to fail a whole reply: settings the model refuses, a retired model, a
+ * key over its quota, a briefly overloaded model and a dropped connection.
+ */
+const postGemini = async ({ apiKey, model, body, json, stream = false, signal }) => {
+  const keys = keysByAvailability(parseGeminiKeys(apiKey));
   if (!keys.length) {
     const error = new Error(
       "No Gemini API key is configured. Add it in Connect Admin → Settings → AI.",
@@ -735,110 +880,208 @@ const completeGemini = async ({
     throw error;
   }
 
-  const contents = [];
-  let foundFirstUser = false;
-  for (const msg of messages || []) {
-    const role = msg.role === "assistant" ? "model" : "user";
-    if (!foundFirstUser && role !== "user") continue;
-    foundFirstUser = true;
-    const text = String(msg.content || "");
-    if (!text.trim()) continue;
-    contents.push({ role, parts: [{ text }] });
-  }
-
-  const requestBody = {
-    systemInstruction: system ? { parts: [{ text: system }] } : undefined,
-    contents,
-    ...(useTools ? { tools: GEMINI_AGENT_TOOLS } : {}),
-    ...(Array.isArray(safetySettings) && safetySettings.length ? { safetySettings } : {}),
-    generationConfig: {
-      temperature,
-      topK: json ? 4 : 12,
-      topP: json ? 0.6 : 0.8,
-      // Auto-post JSON contains a caption, hashtags, and an image prompt.
-      // Keep enough room for the complete object; 160 tokens can truncate it
-      // mid-string, which then appears to the caller as invalid JSON.
-      maxOutputTokens: geminiOutputCap(json, maxTokens, model, outputCap),
-      candidateCount: 1,
-      ...(json ? { responseMimeType: "application/json" } : {}),
-      ...(json && responseSchema ? { responseSchema } : {}),
-      ...(/gemini-(2\.5|3)/i.test(String(model))
-        ? { thinkingConfig: { thinkingBudget: 0 } }
-        : {}),
-    },
+  const { generationConfig } = body;
+  const useThinkingStep = (step) => {
+    if (THINKING_CONFIGS[step]) generationConfig.thinkingConfig = THINKING_CONFIGS[step];
+    else delete generationConfig.thinkingConfig;
   };
-
+  let activeModel = geminiNotes(model).retired ? GEMINI_FALLBACK_MODEL : model;
+  if (generationConfig.thinkingConfig && geminiNotes(activeModel).thinkingStep) {
+    useThinkingStep(geminiNotes(activeModel).thinkingStep);
+  }
+  let keyIndex = 0;
+  let busyRetries = 0;
   let lastError = null;
-  let activeModel = model;
-  for (let i = 0; i < keys.length; i += 1) {
-    const response = await axios.post(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        activeModel,
-      )}:generateContent?key=${encodeURIComponent(keys[i])}`,
-      requestBody,
-      {
-        timeout: json ? GEMINI_JSON_TIMEOUT_MS : GEMINI_STREAM_TIMEOUT_MS,
-        validateStatus: () => true,
-      },
-    );
-    if (response.status < 400) {
-      const candidate = response.data?.candidates?.[0];
-      const parts = candidate?.content?.parts || [];
-      const text = functionCallIntent(parts) || extractGeminiText(response.data);
-      if (withMeta) {
-        return {
-          text,
-          finishReason: candidate?.finishReason || null,
-          blockReason: response.data?.promptFeedback?.blockReason || null,
-          model: activeModel,
-        };
-      }
-      if (!text) throw new Error("Gemini returned an empty reply");
-      return text;
+
+  while (keyIndex < keys.length) {
+    const method = stream ? "streamGenerateContent?alt=sse&" : "generateContent?";
+    let response;
+    try {
+      response = await axios.post(
+        `${GEMINI_API}/${encodeURIComponent(activeModel)}:${method}key=${encodeURIComponent(keys[keyIndex])}`,
+        body,
+        {
+          ...keepAliveAgents,
+          timeout: json ? GEMINI_JSON_TIMEOUT_MS : GEMINI_STREAM_TIMEOUT_MS,
+          ...(stream ? { responseType: "stream" } : {}),
+          validateStatus: () => true,
+          signal,
+        },
+      );
+    } catch (error) {
+      if (busyRetries || signal?.aborted || !isConnectionError(error)) throw error;
+      busyRetries += 1;
+      await wait(250);
+      continue;
     }
-    if (
-      isThinkingConfigError(response.status, response.data) &&
-      requestBody.generationConfig.thinkingConfig
-    ) {
-      delete requestBody.generationConfig.thinkingConfig;
-      i -= 1;
+    if (response.status < 400) return { response, model: activeModel };
+
+    const { status } = response;
+    const data = stream ? await readErrorBody(response.data) : response.data;
+    if (isThinkingConfigError(status, data) && generationConfig.thinkingConfig) {
+      const step = THINKING_CONFIGS.indexOf(generationConfig.thinkingConfig) + 1;
+      useThinkingStep(step);
+      noteGeminiModel(activeModel, { thinkingStep: step });
       continue;
     }
     // Some models reject a response schema or custom safety thresholds; retry
     // without them rather than failing the request.
-    if (
-      isSchemaConfigError(response.status, response.data) &&
-      requestBody.generationConfig.responseSchema
-    ) {
-      delete requestBody.generationConfig.responseSchema;
-      i -= 1;
+    if (isSchemaConfigError(status, data) && generationConfig.responseSchema) {
+      delete generationConfig.responseSchema;
       continue;
     }
-    if (isSafetyConfigError(response.status, response.data) && requestBody.safetySettings) {
-      delete requestBody.safetySettings;
-      i -= 1;
+    if (isSafetyConfigError(status, data) && body.safetySettings) {
+      delete body.safetySettings;
       continue;
     }
-    if (
-      isRetiredGeminiModel(response.status, response.data) &&
-      activeModel !== GEMINI_FALLBACK_MODEL
-    ) {
+    if (isRetiredGeminiModel(status, data) && activeModel !== GEMINI_FALLBACK_MODEL) {
       console.warn(`[ai] Gemini model ${activeModel} unavailable; using ${GEMINI_FALLBACK_MODEL}`);
+      noteGeminiModel(activeModel, { retired: true });
       activeModel = GEMINI_FALLBACK_MODEL;
-      i -= 1;
       continue;
     }
     lastError = new Error(
-      response.data?.error?.message ||
-        `Gemini failed with HTTP ${response.status}`,
+      providerErrorMessage(data) || `Gemini failed with HTTP ${status}`,
     );
-    lastError.status = response.status;
-    if (!isGeminiQuotaError(response.status, response.data)) {
-      throw lastError;
+    lastError.status = status;
+    if (isGeminiQuotaError(status, data)) {
+      coolKey(keys[keyIndex]);
+      keyIndex += 1;
+      continue;
     }
+    if (isTransientStatus(status, data) && busyRetries < 2) {
+      busyRetries += 1;
+      // Still busy after one retry: the fallback model usually has room.
+      if (busyRetries === 2) {
+        if (activeModel === GEMINI_FALLBACK_MODEL) throw lastError;
+        activeModel = GEMINI_FALLBACK_MODEL;
+      }
+      await wait(350);
+      continue;
+    }
+    throw lastError;
   }
   throw lastError || new Error("Gemini request failed");
 };
+
+const completeGemini = async ({
+  apiKey,
+  model,
+  json,
+  useTools = false,
+  // Optional, for trusted backend callers: a larger output clamp, a JSON response
+  // schema, custom safety thresholds, and `withMeta` to receive
+  // { text, finishReason, blockReason, model } instead of an "empty reply" error.
+  withMeta = false,
+  signal,
+  ...request
+}) => {
+  const { response, model: activeModel } = await postGemini({
+    apiKey,
+    model,
+    json,
+    signal,
+    body: buildGeminiBody({ ...request, model, json, useTools }),
+  });
+  const candidate = response.data?.candidates?.[0];
+  const text =
+    functionCallIntent(candidate?.content?.parts) || extractGeminiText(response.data);
+  if (withMeta) {
+    return {
+      text,
+      finishReason: candidate?.finishReason || null,
+      blockReason: response.data?.promptFeedback?.blockReason || null,
+      model: activeModel,
+    };
+  }
+  if (!text) throw new Error("Gemini returned an empty reply");
+  return text;
+};
+
+const PROVIDER_LABELS = { grok: "Grok", groq: "Groq", ollama: "Ollama", openai: "ChatGPT" };
+const PROVIDER_ENDPOINTS = {
+  grok: GROK_URL,
+  groq: GROQ_URL,
+  ollama: OLLAMA_URL,
+  openai: OPENAI_URL,
+};
+// Other providers to try when the chosen one cannot answer, fastest first.
+// Cursor (slow cloud agents) and Ollama (only on the developer's PC) are left
+// out: they are used only when the user picks them.
+const FALLBACK_PROVIDERS = ["groq", "gemini", "openai", "grok"];
+// A provider whose account or key is refused (no credit, bad key) is tried last
+// for a few minutes, so every reply does not wait for the same refusal.
+const PROVIDER_DOWN_MS = 5 * 60 * 1000;
+const providerDownUntil = new Map();
+const isProviderDown = (provider) => (providerDownUntil.get(provider) || 0) > Date.now();
+const isAccountError = (error) =>
+  [401, 402, 403].includes(Number(error?.status || error?.response?.status)) ||
+  /api key not valid|incorrect api key|credits? (are|is) depleted|billing/i.test(
+    String(error?.message || ""),
+  );
+
+const hasImages = (messages) =>
+  (messages || []).some(
+    (message) =>
+      Array.isArray(message?.content) &&
+      message.content.some((part) => part?.type === "image_url"),
+  );
+
+/** The chosen provider first, then every enabled and configured alternative. */
+const providerCandidates = async ({ provider, model, apiKey, messages }) => {
+  const chosen = { provider, model, apiKey };
+  // Someone using their own key asked for exactly that provider.
+  if (apiKey) return [chosen];
+  const status = await publicAiStatus();
+  chosen.apiKey = await getProviderKey(provider);
+  const others = [];
+  for (const name of FALLBACK_PROVIDERS) {
+    if (name === provider || status.enabled?.[name] === false) continue;
+    if (!status.configured?.[name] || !status.models?.[name]) continue;
+    // Groq's chat models cannot see pictures.
+    if (name === "groq" && hasImages(messages)) continue;
+    others.push({ provider: name, model: status.models[name], apiKey: await getProviderKey(name) });
+  }
+  const all = [chosen, ...others].filter((item) => item.apiKey && item.model);
+  return [
+    ...all.filter((item) => !isProviderDown(item.provider)),
+    ...all.filter((item) => isProviderDown(item.provider)),
+  ];
+};
+
+/**
+ * Runs the request with the first provider that answers. `run` gets one
+ * candidate; `canRetry` stops the search once part of a reply was sent.
+ */
+const runWithFallback = async (candidates, run, { signal, canRetry = () => true } = {}) => {
+  let firstError = null;
+  for (const candidate of candidates) {
+    try {
+      const text = await run(candidate);
+      providerDownUntil.delete(candidate.provider);
+      return { text, provider: candidate.provider, model: candidate.model };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      firstError = firstError || error;
+      if (candidates.length > 1 && isAccountError(error)) {
+        providerDownUntil.set(candidate.provider, Date.now() + PROVIDER_DOWN_MS);
+      }
+      if (!canRetry()) throw error;
+      if (candidate !== candidates[candidates.length - 1]) {
+        console.warn(
+          `[ai] ${candidate.provider} failed (${publicErrorMessage(error).slice(0, 120)}); trying another provider`,
+        );
+      }
+    }
+  }
+  throw firstError || new Error("AI request failed");
+};
+
+const openAiOptionsFor = ({ provider, useTools }) => ({
+  endpoint: PROVIDER_ENDPOINTS[provider] || OPENAI_URL,
+  providerLabel: PROVIDER_LABELS[provider] || "ChatGPT",
+  useTools: provider === "groq" && useTools,
+});
 
 exports.getAiProviders = async (req, res) => {
   const status = await publicAiStatus();
@@ -929,45 +1172,34 @@ exports.completeAiChat = async (req, res) => {
       });
     }
 
-    const bodyKey =
-      provider === "cursor" ? "" : String(req.body?.apiKey || "").trim();
-    const apiKey = bodyKey || (await getProviderKey(provider));
-    if (!apiKey) {
+    if (!model) {
+      return res.status(400).json({ message: "Model is required" });
+    }
+    const candidates = await providerCandidates({
+      provider,
+      model,
+      apiKey: String(req.body?.apiKey || "").trim(),
+      messages,
+    });
+    if (!candidates.length) {
       return res.status(400).json({
         message: `No API key configured for ${provider}. Add it in Connect Admin → Settings → AI.`,
       });
     }
-    if (!model) {
-      return res.status(400).json({ message: "Model is required" });
-    }
 
-    const text =
-      provider === "gemini"
-        ? await completeGemini({
-            apiKey,
-            model,
-            system,
-            messages,
-            json,
-            temperature,
-            maxTokens,
-            useTools,
-          })
-        : await completeOpenAi({
-            apiKey,
-            model,
-            system,
-            messages,
-            json,
-            temperature,
-            maxTokens,
-            endpoint: provider === "grok" ? GROK_URL : provider === "groq" ? GROQ_URL : provider === "ollama" ? OLLAMA_URL : OPENAI_URL,
-            providerLabel: provider === "grok" ? "Grok" : provider === "groq" ? "Groq" : provider === "ollama" ? "Ollama" : "ChatGPT",
-            useTools: provider === "groq" && useTools,
-          });
+    const request = { system, messages, json, temperature, maxTokens };
+    const result = await runWithFallback(candidates, (candidate) =>
+      candidate.provider === "gemini"
+        ? completeGemini({ ...request, ...candidate, useTools })
+        : completeOpenAi({
+            ...request,
+            ...candidate,
+            ...openAiOptionsFor({ provider: candidate.provider, useTools }),
+          }),
+    );
 
-    logAiCall({ callId, provider, model, userId, startedAt, text });
-    return res.status(200).json({ text, provider, model });
+    logAiCall({ callId, ...result, userId, startedAt });
+    return res.status(200).json(result);
   } catch (error) {
     logAiCall({ callId, provider, model, userId, startedAt, error });
     const status = error.status || error.response?.status || 502;
@@ -1000,385 +1232,132 @@ const closeSse = (res, payload) => {
   if (!res.writableEnded) res.end();
 };
 
-const readAxiosSse = async (stream, onEvent) => {
-  if (!stream) return;
-  let buffer = "";
-  const processPart = (part) => {
-    const dataLines = [];
-    for (const line of String(part).split(/\r?\n/)) {
-      if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-    }
-    const raw = dataLines.join("\n");
-    if (!raw || raw === "[DONE]") return;
-    try {
-      onEvent(JSON.parse(raw));
-    } catch {
-      onEvent({ text: raw });
-    }
-  };
-  for await (const chunk of stream) {
-    buffer += Buffer.from(chunk).toString("utf8");
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = parts.pop() || "";
-    parts.forEach(processPart);
-  }
-  if (buffer.trim()) processPart(buffer);
-};
-
-const streamOpenAiWithKey = async ({
-  apiKey,
-  model,
-  system,
-  messages,
-  json,
-  temperature,
-  maxTokens,
-  onDelta,
-  signal,
-  endpoint = OPENAI_URL,
-  providerLabel = "ChatGPT",
-  useTools = false,
-}) => {
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${apiKey}`,
-  };
-
-  const requestMessages = providerLabel === "Ollama" ? messages.slice(-4) : messages;
-  const requestSystem = providerLabel === "Ollama"
-    ? String(system).slice(0, 5000)
-    : system;
-  const boundedMessages = providerLabel === "Ollama"
-    ? requestMessages.map((message) => ({
-        ...message,
-        content: String(message.content || "").slice(-1200),
-      }))
-    : requestMessages;
-  const requestMaxTokens = providerLabel === "Ollama"
-    ? Math.min(maxTokens, OLLAMA_MAX_TOKENS)
-    : maxTokens;
-  const body = {
-    model,
-    messages: toOpenAiRequestMessages(requestSystem, boundedMessages, useTools, providerLabel),
-    temperature,
-    stream: true,
-  };
-  if (json && !useTools) body.response_format = { type: "json_object" };
-  if (useTools) {
-    body.tools = OPENAI_AGENT_TOOLS;
-    body.tool_choice = "auto";
-    body.parallel_tool_calls = true;
-  }
-  if (useTools) {
-    body.max_completion_tokens = Math.max(requestMaxTokens, 512);
-  } else if (usesCompletionTokens(model)) {
-    body.max_completion_tokens = requestMaxTokens;
-  } else {
-    body.max_tokens = requestMaxTokens;
-  }
-  if (providerLabel === "Ollama") {
-    body.options = {
-      num_ctx: OLLAMA_NUM_CTX,
-      num_predict: requestMaxTokens,
-    };
-    console.log("[AI] Ollama upstream", {
-      model,
-      systemChars: requestSystem.length,
-      messageCount: boundedMessages.length,
-      messageChars: boundedMessages.reduce(
-        (total, message) => total + String(message.content || "").length,
-        0,
-      ),
-      maxTokens: requestMaxTokens,
-      numCtx: OLLAMA_NUM_CTX,
-    });
-  }
-
-  const response = await axios.post(endpoint, body, {
-    headers,
-    timeout:
-      providerLabel === "Ollama"
-        ? OLLAMA_TIMEOUT_MS
-        : json
-          ? 12000
-          : 20000,
-    responseType: "stream",
-    validateStatus: () => true,
+const streamOpenAiWithKey = async (options) => {
+  const {
+    apiKey,
+    onDelta,
     signal,
+    endpoint = OPENAI_URL,
+    providerLabel = "ChatGPT",
+    useTools = false,
+    ...request
+  } = options;
+  const { model, json } = request;
+  const response = await postOpenAi({
+    endpoint,
+    apiKey,
+    providerLabel,
+    signal,
+    body: buildOpenAiBody({ ...request, providerLabel, useTools, stream: true }),
   });
-
-  if (response.status >= 400) {
-    const raw = await new Promise((resolve) => {
-      const chunks = [];
-      response.data?.on?.("data", (chunk) => chunks.push(Buffer.from(chunk)));
-      response.data?.on?.("end", () =>
-        resolve(Buffer.concat(chunks).toString("utf8")),
-      );
-      response.data?.on?.("error", () => resolve(""));
-      if (!response.data?.on) resolve("");
-    });
-    let parsed = null;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-    const error = new Error(publicErrorMessage({ response: { data: parsed, status: response.status } }));
-    error.status = response.status;
-    if (providerLabel === "Groq" && process.env.NODE_ENV !== "production") {
-      console.warn("[AI] Groq stream error", {
-        status: response.status,
-        error: parsed?.error || parsed?.message || null,
-      });
-    }
-    throw error;
-  }
 
   let text = "";
+  let lastChoice = null;
+  let streamError = "";
   const toolCalls = new Map();
-  let finalChoice = null;
-  await readAxiosSse(response.data, (payload) => {
-    finalChoice = payload?.choices?.[0] || finalChoice;
-    const delta = finalChoice?.delta;
-    const streamedToolCalls = delta?.tool_calls || (
-      useTools && delta?.function_call
-        ? [{ index: 0, function: delta.function_call }]
-        : []
-    );
-    if (useTools && streamedToolCalls.length) {
-      streamedToolCalls.forEach((call) => {
-        const index = call.index || 0;
-        const current = toolCalls.get(index) || {
-          id: call.id,
-          type: "function",
-          function: { name: "", arguments: "" },
-        };
-        current.function.name += call.function?.name || "";
-        current.function.arguments += call.function?.arguments || "";
-        toolCalls.set(index, current);
-      });
-      return;
-    }
-    if (!delta?.content) return;
-    const content = Array.isArray(delta.content)
-      ? delta.content.map((part) => part?.text || "").join("")
-      : String(delta.content);
-    text += content;
-    onDelta(text);
+  await readSse(
+    response.data,
+    (payload) => {
+      streamError = providerErrorMessage(payload) || streamError;
+      // A chunk without a choice (usage totals, errors) carries no text.
+      const choice = payload?.choices?.[0];
+      if (!choice) return;
+      lastChoice = choice;
+      const delta = choice.delta;
+      const streamedToolCalls =
+        delta?.tool_calls ||
+        (delta?.function_call ? [{ index: 0, function: delta.function_call }] : []);
+      if (useTools && streamedToolCalls.length) {
+        streamedToolCalls.forEach((call) => {
+          const index = call.index || 0;
+          const current = toolCalls.get(index) || {
+            id: call.id,
+            type: "function",
+            function: { name: "", arguments: "" },
+          };
+          current.function.name += call.function?.name || "";
+          current.function.arguments += call.function?.arguments || "";
+          toolCalls.set(index, current);
+        });
+        return;
+      }
+      const content = messageText(delta?.content);
+      if (!content) return;
+      text += content;
+      onDelta(text);
+    },
+    { idleMs: providerLabel === "Ollama" ? OLLAMA_TIMEOUT_MS : STREAM_IDLE_MS },
+  );
+
+  const calls = [...toolCalls.values()];
+  const reply =
+    (useTools && openAiToolCallIntent(calls)) || openAiTextFromChoice(lastChoice) || text;
+  logAiResponse({
+    provider: providerLabel,
+    model,
+    response: { choices: [lastChoice] },
+    text: reply,
+    toolCalls: calls,
   });
-  const toolIntent = useTools ? openAiToolCallIntent([...toolCalls.values()]) : "";
-  if (toolIntent) {
-    logAiResponse({
-      provider: providerLabel,
-      model,
-      response: { choices: [finalChoice] },
-      text: toolIntent,
-      toolCalls: [...toolCalls.values()],
-    });
-    return toolIntent;
+  // Half of a JSON plan is worse than an error: it would be read as an answer.
+  if (streamError && (!reply.trim() || (json && !isCompleteJson(reply)))) {
+    throw new Error(streamError.slice(0, 400));
   }
-  const finalText = openAiTextFromChoice(finalChoice);
-  if (finalText) {
-    logAiResponse({
-      provider: providerLabel,
-      model,
-      response: { choices: [finalChoice] },
-      text: finalText,
-      toolCalls: [...toolCalls.values()],
-    });
-    onDelta(finalText);
-    return finalText;
-  }
-  if (!text.trim()) {
-    logAiResponse({
-      provider: providerLabel,
-      model,
-      response: { choices: [finalChoice] },
-      text,
-      toolCalls: [...toolCalls.values()],
-    });
+  if (!reply.trim()) {
     if (useTools) {
       // Some Groq models occasionally close an SSE response after emitting
       // only metadata. Retry once without streaming so the normal response
       // parser can recover a text reply or complete tool call.
-      return completeOpenAi({
-        apiKey,
-        model,
-        system,
-        messages,
-        json,
-        temperature,
-        maxTokens,
-        endpoint,
-        providerLabel,
-        useTools: true,
-      });
+      return completeOpenAiWithKey({ ...request, apiKey, endpoint, providerLabel, useTools, signal });
     }
     throw new Error(`${providerLabel} returned an empty reply`);
   }
-  return text;
+  return reply;
 };
 
-const streamOpenAi = async (options) => {
-  const keys = parseProviderKeys(options.apiKey);
-  let lastError;
-  for (const apiKey of keys) {
-    try {
-      return await streamOpenAiWithKey({ ...options, apiKey });
-    } catch (error) {
-      lastError = error;
-      if (!isRateLimitError(error.status || error.response?.status, error.response?.data, error) ||
-          keys.indexOf(apiKey) === keys.length - 1) throw error;
-    }
-  }
-  throw lastError || new Error("AI request failed");
-};
+const streamOpenAi = (options) => withOpenAiKeys(options, streamOpenAiWithKey);
 
 const streamGeminiProvider = async ({
   apiKey,
   model,
-  system,
-  messages,
   json,
-  temperature,
-  maxTokens,
   onDelta,
   signal,
   useTools = false,
+  ...request
 }) => {
-  const keys = parseGeminiKeys(apiKey);
-  if (!keys.length) {
-    const error = new Error(
-      "No Gemini API key is configured. Add it in Connect Admin → Settings → AI.",
-    );
-    error.status = 400;
-    throw error;
-  }
+  const { response } = await postGemini({
+    apiKey,
+    model,
+    json,
+    signal,
+    stream: true,
+    body: buildGeminiBody({ ...request, model, json, useTools }),
+  });
 
-  const contents = [];
-  let foundFirstUser = false;
-  for (const msg of messages || []) {
-    const role = msg.role === "assistant" ? "model" : "user";
-    if (!foundFirstUser && role !== "user") continue;
-    foundFirstUser = true;
-    const parts = Array.isArray(msg.content)
-      ? msg.content.flatMap((part) => {
-          if (part?.type === "text" && String(part.text || "").trim()) {
-            return [{ text: String(part.text) }];
-          }
-          if (part?.type === "image_url" && part.image_url?.url) {
-            const match = String(part.image_url.url).match(
-              /^data:(image\/[^;]+);base64,(.+)$/s,
-            );
-            return match
-              ? [{ inlineData: { mimeType: match[1], data: match[2] } }]
-              : [];
-          }
-          return [];
-        })
-      : String(msg.content || "").trim()
-        ? [{ text: String(msg.content) }]
-        : [];
-    if (!parts.length) continue;
-    contents.push({ role, parts });
-  }
-
-  const requestBody = {
-    systemInstruction: system ? { parts: [{ text: system }] } : undefined,
-    contents,
-    ...(useTools ? { tools: GEMINI_AGENT_TOOLS } : {}),
-    generationConfig: {
-      temperature,
-      topK: json ? 4 : 12,
-      topP: json ? 0.6 : 0.8,
-      maxOutputTokens: geminiOutputCap(json, maxTokens, model),
-      candidateCount: 1,
-      ...(json ? { responseMimeType: "application/json" } : {}),
-      ...(/gemini-(2\.5|3)/i.test(String(model))
-        ? { thinkingConfig: { thinkingBudget: 0 } }
-        : {}),
-    },
-  };
-
-  let lastError = null;
-  let activeModel = model;
-  for (let i = 0; i < keys.length; i += 1) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      activeModel,
-    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(keys[i])}`;
-    const response = await axios.post(url, requestBody, {
-      timeout: json ? GEMINI_JSON_TIMEOUT_MS : GEMINI_STREAM_TIMEOUT_MS,
-      responseType: "stream",
-      validateStatus: () => true,
-      signal,
-    });
-    if (response.status >= 400) {
-      const raw = await new Promise((resolve) => {
-        const chunks = [];
-        response.data?.on?.("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        response.data?.on?.("end", () =>
-          resolve(Buffer.concat(chunks).toString("utf8")),
-        );
-        response.data?.on?.("error", () => resolve(""));
-        if (!response.data?.on) resolve("");
-      });
-      let parsed = null;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        parsed = null;
-      }
-      if (
-        isThinkingConfigError(response.status, parsed) &&
-        requestBody.generationConfig.thinkingConfig
-      ) {
-        delete requestBody.generationConfig.thinkingConfig;
-        i -= 1;
-        continue;
-      }
-      if (
-        isRetiredGeminiModel(response.status, parsed) &&
-        activeModel !== GEMINI_FALLBACK_MODEL
-      ) {
-        console.warn(`[ai] Gemini model ${activeModel} unavailable; using ${GEMINI_FALLBACK_MODEL}`);
-        activeModel = GEMINI_FALLBACK_MODEL;
-        i -= 1;
-        continue;
-      }
-      lastError = new Error(
-        parsed?.error?.message || `Gemini failed with HTTP ${response.status}`,
-      );
-      lastError.status = response.status;
-      if (!isGeminiQuotaError(response.status, parsed)) {
-        throw lastError;
-      }
-      continue;
-    }
-
-    let text = "";
-    const functionCalls = [];
-    await readAxiosSse(response.data, (payload) => {
-      if (payload?.error?.message) {
-        lastError = new Error(payload.error.message);
-        return;
-      }
-      const parts = payload?.candidates?.[0]?.content?.parts || [];
-      parts.forEach((part) => {
+  let text = "";
+  let streamError = "";
+  const functionCalls = [];
+  await readSse(
+    response.data,
+    (payload) => {
+      streamError = providerErrorMessage(payload) || streamError;
+      (payload?.candidates?.[0]?.content?.parts || []).forEach((part) => {
         if (part?.functionCall) functionCalls.push(part);
       });
       const chunk = extractGeminiText(payload, { trim: false });
       if (!chunk) return;
       text += chunk;
       onDelta(text);
-    });
-    const calledIntent = functionCallIntent(functionCalls);
-    if (calledIntent) return calledIntent;
-    if (!text.trim()) {
-      throw lastError || new Error("Gemini returned an empty reply");
-    }
-    return text;
+    },
+    { idleMs: STREAM_IDLE_MS },
+  );
+  const calledIntent = functionCallIntent(functionCalls);
+  if (calledIntent) return calledIntent;
+  if (!text.trim() || (streamError && json && !isCompleteJson(text))) {
+    throw new Error(streamError.slice(0, 400) || "Gemini returned an empty reply");
   }
-  throw lastError || new Error("Gemini request failed");
+  return text;
 };
 
 exports.streamAiChat = async (req, res) => {
@@ -1450,49 +1429,47 @@ exports.streamAiChat = async (req, res) => {
       return;
     }
 
-    const bodyKey = String(req.body?.apiKey || "").trim();
-    const apiKey = bodyKey || (await getProviderKey(provider));
-    if (!apiKey) {
+    if (!model) {
+      return res.status(400).json({ message: "Model is required" });
+    }
+    const candidates = await providerCandidates({
+      provider,
+      model,
+      apiKey: String(req.body?.apiKey || "").trim(),
+      messages,
+    });
+    if (!candidates.length) {
       return res.status(400).json({
         message: `No API key configured for ${provider}. Add it in Connect Admin → Settings → AI.`,
       });
     }
-    if (!model) {
-      return res.status(400).json({ message: "Model is required" });
-    }
 
     openSse(res);
-    text =
-      provider === "gemini"
-        ? await streamGeminiProvider({
-            apiKey,
-            model,
-            system,
-            messages,
-            json,
-            temperature,
-            maxTokens,
-            onDelta,
-            signal: abort.signal,
-            useTools,
-          })
-        : await streamOpenAi({
-            apiKey,
-            model,
-            system,
-            messages,
-            json,
-            temperature,
-            maxTokens,
-            onDelta,
-            signal: abort.signal,
-            endpoint: provider === "grok" ? GROK_URL : provider === "groq" ? GROQ_URL : provider === "ollama" ? OLLAMA_URL : OPENAI_URL,
-            providerLabel: provider === "grok" ? "Grok" : provider === "groq" ? "Groq" : provider === "ollama" ? "Ollama" : "ChatGPT",
-           useTools: provider === "groq" && useTools,
-          });
+    const request = {
+      system,
+      messages,
+      json,
+      temperature,
+      maxTokens,
+      onDelta,
+      signal: abort.signal,
+    };
+    const result = await runWithFallback(
+      candidates,
+      (candidate) =>
+        candidate.provider === "gemini"
+          ? streamGeminiProvider({ ...request, ...candidate, useTools })
+          : streamOpenAi({
+              ...request,
+              ...candidate,
+              ...openAiOptionsFor({ provider: candidate.provider, useTools }),
+            }),
+      // Once part of a reply is on screen, a second one must not follow it.
+      { signal: abort.signal, canRetry: () => !text },
+    );
 
-    logAiCall({ callId, provider, model, userId, startedAt, text });
-    closeSse(res, { text, done: true, provider, model });
+    logAiCall({ callId, ...result, userId, startedAt });
+    closeSse(res, { ...result, done: true });
   } catch (error) {
     logAiCall({
       callId,
