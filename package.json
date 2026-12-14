@@ -11,7 +11,7 @@
     "test:recovery": "node --test utils/recoveryCalculations.test.js utils/recoveryCrisis.test.js utils/recoveryCrypto.test.js services/recoveryAi.test.js controllers/recoveryController.test.js",
     "test:calls": "node --test sockets/callingSocket.test.js utils/connectSounds.test.js",
     "test:socket-auth": "node --test sockets/socketAuth.test.js",
-    "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js utils/requestOrigin.test.js",
+    "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js utils/requestOrigin.test.js middlewares/rateLimit.test.js middlewares/errorHandler.test.js",
     "test:secure-messages": "node --test utils/secureMessages.test.js",
     "test:message-status": "node --test utils/messageStatus.test.js",
     "test:messages": "node --test sockets/messageSocket.test.js utils/conversationPage.test.js",
@@ -59,7 +59,6 @@
     "dotenv": "^16.6.1",
     "ejs": "^3.1.8",
     "express": "^4.21.2",
-    "ffmpeg": "^0.0.4",
     "firebase-admin": "^13.5.0",
     "fluent-ffmpeg": "^2.1.3",
     "google-auth-library": "^10.3.0",
@@ -68,16 +67,14 @@
     "jsonwebtoken": "^9.0.0",
     "morgan": "^1.10.0",
     "multer": "^1.4.5-lts.1",
-    "njwt": "^2.0.0",
     "nodemailer": "^9.0.4",
     "prisma": "^6.19.3",
     "socket.io": "^4.6.1",
     "streamifier": "^0.1.1",
     "uuid": "^11.1.0",
     "web-push": "^3.6.7",
-    "ws": "8.17.1",
-    "youtube-dl-exec": "^3.1.11",
-    "ytdl-core": "^4.11.5"
+    "ws": "^8.23.2",
+    "youtube-dl-exec": "^3.1.11"
   },
   "engines": {
     "node": ">=18"

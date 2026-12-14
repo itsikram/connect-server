@@ -16,3 +16,7 @@ serviceAccountKeys.json
 
 # Google Cloud service-account key (use GOOGLE_APPLICATION_CREDENTIALS)
 config/vertex-service-account.json
+
+# Runtime output
+/debug.log
+/*-player-script.js

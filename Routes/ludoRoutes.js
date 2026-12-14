@@ -8,6 +8,7 @@ const {
   cleanupOldGames,
 } = require("../controllers/ludoController");
 const isAuth = require("../middlewares/isAuth");
+const isAdminRole = require("../middlewares/isAdminRole");
 
 // Save or update game state (requires authentication)
 Router.post("/save", isAuth, saveGameState);
@@ -24,7 +25,7 @@ Router.post("/leave", isAuth, leaveGame);
 // Delete a game (requires authentication - only host can delete)
 Router.delete("/delete", isAuth, deleteGame);
 
-// Cleanup old ended games (optional - can be restricted to admins)
-Router.post("/cleanup", cleanupOldGames);
+// Cleanup old ended games: admins only
+Router.post("/cleanup", isAdminRole, cleanupOldGames);
 
 module.exports = Router;
