@@ -12,11 +12,11 @@
     "test:calls": "node --test sockets/callingSocket.test.js utils/connectSounds.test.js",
     "test:socket-auth": "node --test sockets/socketAuth.test.js",
     "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js utils/requestOrigin.test.js middlewares/rateLimit.test.js middlewares/errorHandler.test.js",
-    "test:secure-messages": "node --test utils/secureMessages.test.js",
+    "test:secure-messages": "node --test utils/secureMessages.test.js utils/securePushAvatar.test.js utils/securePushName.test.js",
     "test:message-status": "node --test utils/messageStatus.test.js",
     "test:messages": "node --test sockets/messageSocket.test.js utils/conversationPage.test.js",
     "test:ludo": "node --test sockets/ludo/engine.test.js sockets/ludo/host.test.js sockets/ludo/cluster.test.js",
-    "test:ci": "npm run test:ai-feed && npm run test:recovery && npm run test:calls && npm run test:socket-auth && npm run test:access && npm run test:secure-messages && npm run test:message-status && npm run test:messages && npm run test:ludo && npm run test:expression-bridge && npm run test:face-login && npm run test:fb-download && npm run test:ai-agent && npm run test:speech",
+    "test:ci": "npm run test:ai-feed && npm run test:recovery && npm run test:calls && npm run test:socket-auth && npm run test:access && npm run test:secure-messages && npm run test:message-status && npm run test:messages && npm run test:ludo && npm run test:expression-bridge && npm run test:face-login && npm run test:fb-download && npm run test:ai-agent && npm run test:speech && npm run test:media && npm run test:audio-only && npm run test:privacy",
     "start:lb": "node load-balancer/start-cluster.js",
     "start:lb:2": "node load-balancer/start-cluster.js 2",
     "start:lb:4": "node load-balancer/start-cluster.js 4",
@@ -31,7 +31,10 @@
     "test:face-login": "node --test controllers/faceLogin.test.js",
     "test:fb-download": "node --test services/fbDownloadService.test.js",
     "test:ai-agent": "node --test controllers/aiCompleteController.test.js",
-    "test:speech": "node --test speech/speechWsServer.test.js"
+    "test:speech": "node --test speech/speechWsServer.test.js",
+    "test:media": "node --test Routes/mediaRoutes.test.js",
+    "test:audio-only": "node --test utils/audioOnly.test.js",
+    "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js"
   },
   "keywords": [],
   "author": "",
@@ -79,5 +82,8 @@
   "engines": {
     "node": ">=18"
   },
-  "type": "commonjs"
+  "type": "commonjs",
+  "optionalDependencies": {
+    "sharp": "^0.34.5"
+  }
 }

@@ -7,7 +7,7 @@ const optionalAuth = require('../middlewares/optionalAuth')
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
 
 Router.get('/',optionalAuth,cacheResponse({ ttl: 20, tags: CONTENT_TAGS }),getAllStories)
-Router.get('/single',getSingleStory)
+Router.get('/single',optionalAuth,getSingleStory)
 Router.post('/create',isAuth,postStory)
 Router.post('/delete',isAuth,deleteStory)
 Router.post('/addReact',isAuth,addStoryReact)

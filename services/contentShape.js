@@ -5,6 +5,8 @@
 // aiMetadata: {...}) that the web and Expo clients read.
 const { Prisma } = require('@prisma/client')
 const { prisma, populated, pluck, jsonArray, jsonObject, toId } = require('../utils/db')
+const cache = require('../utils/cache')
+const { normalizeVisibility, RESTRICTED_VALUES } = require('../utils/settingVisibility')
 
 // Never send these when a user row is populated onto a profile.
 const USER_OMIT = { password: true, resetPasswordToken: true, resetPasswordExpire: true }
@@ -190,7 +192,50 @@ const shapeStory = (story) => {
     return story
 }
 
-/** Connect / blocked id lists for a profile (req.profile may be a Mongoose doc or a Prisma row). */
+// Everyone whose "Who can see your posts" setting is not Public. Any write to
+// the settings table drops this entry, so a change applies right away.
+const restrictedAuthors = () => cache.wrap('restrictedAuthors', 60 * 1000, ['Setting'], async () => {
+    const rows = await prisma.setting.findMany({
+        where: { postVisibility: { in: RESTRICTED_VALUES }, profile: { not: null } },
+        select: { profile: true, postVisibility: true },
+    })
+    const authors = (choice) =>
+        rows.filter((row) => normalizeVisibility(row.postVisibility) === choice).map((row) => String(row.profile))
+    return { onlyMe: authors('om'), connectsOfConnects: authors('fof') }
+})
+
+/**
+ * Authors whose "Who can see your posts" setting keeps this viewer out
+ * (no viewer id = signed out). Nobody is ever hidden from themselves.
+ */
+const authorsHiddenFrom = async (viewerId, viewerConnects = []) => {
+    const { onlyMe, connectsOfConnects } = await restrictedAuthors()
+    if (!viewerId) return [...onlyMe, ...connectsOfConnects]
+
+    const me = String(viewerId)
+    const mine = new Set(viewerConnects.map(String))
+    const hidden = onlyMe.filter((id) => id !== me)
+    const strangers = connectsOfConnects.filter((id) => id !== me && !mine.has(id))
+    if (!strangers.length) return hidden
+
+    // A stranger's posts stay visible when one of their connects is also mine.
+    const shared = mine.size
+        ? pluck(
+              await prisma.profileConnect.findMany({
+                  where: { profile: { in: strangers }, connect: { in: [...mine] } },
+                  select: { profile: true },
+              }),
+              'profile'
+          ).map(String)
+        : []
+    const reachable = new Set(shared)
+    return [...hidden, ...strangers.filter((id) => !reachable.has(id))]
+}
+
+/**
+ * Connect / blocked / hidden-author id lists for a viewer (req.profile may be a
+ * Mongoose doc or a Prisma row); pass nothing for a signed-out visitor.
+ */
 const audienceLists = async (profile) => {
     const id = toId(profile)
     const listOf = (value) => (Array.isArray(value) ? value.map((item) => toId(item?.connect ?? item?.blocked ?? item)).filter(Boolean) : null)
@@ -198,21 +243,27 @@ const audienceLists = async (profile) => {
     let blocked = listOf(profile?.blockedUsers)
     if (!connects && id) connects = pluck(await prisma.profileConnect.findMany({ where: { profile: id }, select: { connect: true } }), 'connect')
     if (!blocked && id) blocked = pluck(await prisma.block.findMany({ where: { profile: id }, select: { blocked: true } }), 'blocked')
-    return { connects: connects || [], blocked: blocked || [] }
+    connects = connects || []
+    return { connects, blocked: blocked || [], hidden: await authorsHiddenFrom(id, connects) }
 }
 
-/** Prisma where for audience rules: 1 = public, 2 = connects, 3 = only me; blocked authors excluded. */
-const audienceWhere = (profileId, { connects = [], blocked = [] } = {}) => ({
+const notByAuthors = (ids) => (ids.length ? [{ OR: [{ author: null }, { author: { notIn: ids } }] }] : [])
+
+/**
+ * Prisma where for audience rules: 1 = public, 2 = connects, 3 = only me.
+ * Blocked authors, and authors whose privacy setting hides them, are excluded.
+ */
+const audienceWhere = (profileId, { connects = [], blocked = [], hidden = [] } = {}) => ({
     AND: [
         { OR: [{ audience: 1 }, { audience: 2, author: { in: connects } }, { audience: 3, author: String(profileId) }] },
-        ...(blocked.length ? [{ OR: [{ author: null }, { author: { notIn: blocked } }] }] : []),
+        ...notByAuthors([...blocked, ...hidden]),
     ],
 })
 
-const publicWhere = ({ blocked = [] } = {}) => ({
+const publicWhere = ({ blocked = [], hidden = [] } = {}) => ({
     AND: [
         { audience: 1 },
-        ...(blocked.length ? [{ OR: [{ author: null }, { author: { notIn: blocked } }] }] : []),
+        ...notByAuthors([...blocked, ...hidden]),
     ],
 })
 

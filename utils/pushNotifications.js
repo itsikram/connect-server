@@ -872,7 +872,7 @@ async function sendDataPushToProfile(profileId, data = {}) {
  * FCM for new chat messages (receiver app killed / no socket).
  * Native FCM: data-only on Android so JS background handler + Notifee display; iOS gets APNS alert in same send.
  * @param {string} receiverId - profile id of message recipient
- * @param {{ senderId: any, updatedMessage: any, senderName: string, senderPP: string, connectProfile: any, room: string }} payload
+ * @param {{ senderId: any, updatedMessage: any, senderName: string, senderPP: string, connectProfile: any, room: string, pushImage?: string, pushTitle?: string }} payload
  */
 async function sendChatMessageDataPush(receiverId, payload) {
   const { senderId, updatedMessage, senderName, senderPP, connectProfile, room } = payload || {};
@@ -887,9 +887,11 @@ async function sendChatMessageDataPush(receiverId, payload) {
   // Attachment-only messages (photo / video / voice) used to arrive with an
   // empty body, which Android shows as a blank notification.
   const messageBody = messagePreview(updatedMessage);
-  const title = String(senderName || 'New Message');
+  // `pushTitle` replaces the name (secure messages: only its first letters).
+  const title = String(payload.pushTitle || senderName || 'New Message');
   const body = String(messageBody || '');
-  const imageUrl = resolvePushImageUrl(connectProfile.profilePic || senderPP);
+  // `pushImage` replaces the photo (secure messages: blurred under a lock).
+  const imageUrl = payload.pushImage || resolvePushImageUrl(connectProfile.profilePic || senderPP);
   const data = sanitizeFcmDataKeys({
     type: 'chat',
     title,
@@ -899,7 +901,10 @@ async function sendChatMessageDataPush(receiverId, payload) {
     room: String(room),
     messageId: String(updatedMessage._id),
     message: String(messageBody || ''),
-    senderName: String(senderName || ''),
+    // The app titles the notification with senderName before title, and after a
+    // tap names the chat with senderName or else connectName.
+    senderName: payload.pushTitle ? '' : String(senderName || ''),
+    ...(payload.pushTitle ? { connectName: String(senderName || '') } : {}),
     senderPic: String(connectProfile.profilePic || senderPP || ''),
     image: imageUrl,
     notificationSound: soundId,

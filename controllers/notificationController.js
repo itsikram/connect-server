@@ -122,10 +122,11 @@ exports.saveNotification = async (io, data) => {
     // receiver's Notification settings.
     const pushAllowed = await wantsPushForType(receiverId, notificationType);
     if (pushAllowed) sendWebPushToProfile(receiverId, {
-      title: notificationTitle,
+      // The push may show another name and picture than the bell feed (secure messages).
+      title: data.pushTitle || notificationTitle,
       body: pushBody,
       text: pushBody,
-      icon: notificationIcon || "/apple-touch-icon.png",
+      icon: data.pushIcon || notificationIcon || "/apple-touch-icon.png",
       link: notificationLink,
       type: notificationType,
       tag: data.pushTag || `connect-${String(dedupeId)}`,

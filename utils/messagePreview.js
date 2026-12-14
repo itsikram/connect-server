@@ -36,4 +36,27 @@ function senderDisplayName(profile) {
   return joined || profile.fullName || profile.displayName || profile.username || 'Someone';
 }
 
-module.exports = { messagePreview, senderDisplayName };
+/**
+ * A name cut to its first three letters, for the push of a secure message:
+ * "Md Ikram" → "Md I•••". At least one letter stays hidden, and the dots do not
+ * tell how many there are.
+ */
+function maskedName(name) {
+  // Whole characters as people see them, so Bangla signs and emoji are not cut in two.
+  const letters = Array.from(
+    new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(String(name || '').trim().replace(/\s+/g, ' ')),
+    (part) => part.segment,
+  );
+  const total = letters.filter((letter) => letter !== ' ').length;
+  if (!total) return '';
+  let left = Math.min(3, total - 1);
+  let shown = '';
+  for (const letter of letters) {
+    if (!left) break;
+    shown += letter;
+    if (letter !== ' ') left -= 1;
+  }
+  return `${shown}•••`;
+}
+
+module.exports = { messagePreview, maskedName, senderDisplayName };

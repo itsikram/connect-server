@@ -28,7 +28,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 
 
 Router.get("/", isAuth, cacheResponse({ ttl: 30, tags: CONTENT_TAGS }), profileGet);
 Router.get("/public/:username", publicProfileGet); // no auth: SEO / logged-out profile view
-Router.get("/hasStory", prefileHasStory);
+Router.get("/hasStory", optionalAuth, prefileHasStory);
 Router.get("/getImages", optionalAuth, getProfileImages); // post audience decides what the viewer sees
 Router.get("/nearby", isAuth, getNearbyProfiles); // Get nearby profiles endpoint
 Router.get("/nearby-places", isAuth, getNearbyPlaces); // Get nearby places from OpenStreetMap endpoint
