@@ -1,5 +1,6 @@
 const { prisma } = require("../utils/db");
 const { graphIds } = require("../utils/profileGraph");
+const { audienceLists } = require("../services/contentShape");
 
 exports.getDigest = async (req, res, next) => {
   try {
@@ -39,10 +40,12 @@ exports.getDigest = async (req, res, next) => {
     const reactsReceived = myPosts.reduce((n, post) => n + post._count.reacts, 0);
     const commentsReceived = myPosts.reduce((n, post) => n + post._count.comments, 0);
 
-    const topConnectPost = connectsList.length
+    const { hidden } = await audienceLists({ _id: me, connects: connectsList });
+    const visibleConnects = connectsList.filter((id) => !hidden.includes(String(id)));
+    const topConnectPost = visibleConnects.length
       ? await prisma.post.findFirst({
           where: {
-            author: { in: connectsList },
+            author: { in: visibleConnects },
             audience: { in: [1, 2] },
             createdAt: { gte: weekAgo },
           },

@@ -72,7 +72,7 @@ const bioTooLong = (bio) => bio != null && String(bio).length > BIO_MAX_LENGTH;
 // Posts `viewer` may see under the feed's audience rules (public only when
 // signed out); authors always see their own, including Connects-only ones.
 const visiblePostsWhere = async (viewer) => {
-  if (!viewer?._id) return publicWhere();
+  if (!viewer?._id) return publicWhere(await audienceLists());
   const viewerId = toId(viewer._id);
   return { OR: [{ author: viewerId }, audienceWhere(viewerId, await audienceLists(viewer))] };
 };
@@ -132,6 +132,10 @@ exports.prefileHasStory = async function (req, res, next) {
         },
         select: { id: true },
       });
+      if (hasStory) {
+        const { hidden } = await audienceLists(req.profile);
+        if (hidden.includes(String(profileId))) hasStory = null;
+      }
       if (hasStory == null) {
         return res.status(200).json({ message: "Story Not Available", hasStory: "no" });
       } else {
@@ -396,15 +400,21 @@ exports.updateProfile = async (req, res, next) => {
       reqData.username = username;
     }
 
-    if (req.body.firstName && req.body.surname) {
-      reqData.fullName = req.body.firstName + " " + req.body.surname;
+    // A surname is optional: people with one name must be able to save it.
+    const firstName = typeof req.body.firstName === "string" ? req.body.firstName.trim() : "";
+    if (firstName) {
+      const userId = String(asId(req.profile.user) || req.profile.user);
+      let surname = req.body.surname;
+      if (typeof surname !== "string") {
+        const current = await prisma.user.findUnique({ where: { id: userId }, select: { surname: true } });
+        surname = current?.surname || "";
+      }
+      surname = surname.trim();
+      reqData.fullName = [firstName, surname].filter(Boolean).join(" ");
 
       await prisma.user.updateMany({
-        where: { id: String(asId(req.profile.user) || req.profile.user) },
-        data: {
-          firstName: req.body.firstName,
-          surname: req.body.surname,
-        },
+        where: { id: userId },
+        data: { firstName, surname },
       });
     }
 

@@ -19,6 +19,7 @@ const sendEmailNotification = require("../utils/sendEmailNotification.js");
 const { getUserPrefs, getProfileEmail } = require("../utils/notificationPrefs");
 const checkIsActive = require("../utils/checkIsActive.js");
 const { asId, idsMatch, listHasId } = require("../utils/ids");
+const { normalizeVisibility } = require("../utils/settingVisibility");
 
 const normalizeRelationTypes = (value) => {
   const values = Array.isArray(value) ? value : [value];
@@ -152,10 +153,11 @@ exports.postConnectReq = async (req, res, next) => {
 
     // Privacy setting "Who can send you connect requests?"
     const receiverPrefs = await getUserPrefs(connectProfile.id);
-    if (receiverPrefs.connectRequestVisibility === "om") {
+    const acceptsFrom = normalizeVisibility(receiverPrefs.connectRequestVisibility);
+    if (acceptsFrom === "om") {
       return res.status(403).json({ message: "This person isn't accepting connect requests" });
     }
-    if (receiverPrefs.connectRequestVisibility === "fof") {
+    if (acceptsFrom === "fof") {
       const [theirConnects, myConnects] = await Promise.all([
         graphIds.connects(connectProfile.id),
         graphIds.connects(myProfile._id),
