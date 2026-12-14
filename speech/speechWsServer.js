@@ -462,6 +462,14 @@ const initializeSpeechWebSocketServer = (httpServer) => {
   });
 
   speechWss.on("connection", (ws, req) => {
+    let session = null;
+    // First of all, also for strangers: one broken message from a socket that
+    // has no error handler stops the whole server.
+    ws.on("error", (error) => {
+      console.error(`[speech] session=${session?.label || "none"} socket error:`, error.message);
+      session?.cleanup();
+    });
+
     const auth = verifyTokenFromRequest(req);
     if (!auth.ok) {
       ws.send(
@@ -474,7 +482,7 @@ const initializeSpeechWebSocketServer = (httpServer) => {
       return;
     }
 
-    const session = createSpeechSession(ws, deepgram);
+    session = createSpeechSession(ws, deepgram);
 
     ws.on("message", (raw, isBinary) => {
       try {
@@ -503,10 +511,6 @@ const initializeSpeechWebSocketServer = (httpServer) => {
     });
 
     ws.on("close", () => session.cleanup());
-    ws.on("error", (error) => {
-      console.error(`[speech] session=${session.label} socket error:`, error.message);
-      session.cleanup();
-    });
   });
 
   httpServer.on("upgrade", (request, socket, head) => {

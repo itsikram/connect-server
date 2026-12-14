@@ -297,6 +297,30 @@ test("without any recogniser the client is told, so it can use its own", async (
   deepgramAvailable = true;
 });
 
+test("a broken message from a stranger does not stop the server", () => {
+  const file = require.resolve("./speechWsServer");
+  const usual = require.cache[file];
+  delete require.cache[file];
+  process.env.JWT_SECRET_KEY = "test-only";
+  try {
+    const server = require(file).initializeSpeechWebSocketServer(new EventEmitter());
+    const ws = new EventEmitter();
+    const sent = [];
+    let closedWith = null;
+    ws.readyState = 1;
+    ws.send = (message) => sent.push(JSON.parse(message));
+    ws.close = (code) => (closedWith = code);
+    server.emit("connection", ws, { url: "/ws/speech", headers: {}, socket: {} });
+    assert.equal(sent[0].message, "Missing auth token");
+    assert.equal(closedWith, 1008);
+    // Without a handler this throws, which ends the process.
+    assert.doesNotThrow(() => ws.emit("error", new Error("Invalid WebSocket frame")));
+  } finally {
+    delete process.env.JWT_SECRET_KEY;
+    require.cache[file] = usual;
+  }
+});
+
 test("sentence endings", () => {
   for (const text of [
     "রহিমকে কল করো", "আম্মুকে ভিডিও কল দাও", "সেটিংস খুলুন", "আমি দুই গ্লাস পানি খেয়েছি",
