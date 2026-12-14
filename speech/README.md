@@ -1,129 +1,71 @@
-# Deepgram Live Bangla Speech Streaming
+# Live speech to text (Bangla and English)
 
-This folder contains the WebSocket speech pipeline for real-time Bangla speech-to-text:
+WebSocket endpoint `/ws/speech`, used by the AI agent, voice typing and call captions on web and in the app.
 
-- `speechWsServer.js` – Node.js WebSocket server (`/ws/speech`) attached to the main HTTP server.
-- Browser audio is streamed as `MediaRecorder` chunks to Node.
-- Node keeps a single `ffmpeg` process alive per session to convert browser audio into 16 kHz mono PCM.
-- PCM is forwarded to a single Deepgram live transcription stream for low-latency partials and fast finalization.
+| File | What it does |
+| --- | --- |
+| `speechWsServer.js` | The endpoint and one recording from `start` to `stop` |
+| `liveStream.js` | One Deepgram live connection for one language; keeps words with their time |
+| `voiceActivity.js` | Finds speech and pauses by loudness |
+| `spokenText.js` | Which language was spoken, and whether a sentence sounds finished |
+| `geminiTranscriber.js` | Second opinion on a sentence Deepgram is unsure of |
 
-## Runtime dependencies
+## How a sentence is recognised
 
-### Node.js
+1. Audio arrives as 16 kHz PCM, or as AAC/WebM that one `ffmpeg` process converts.
+2. `language: "bn"` or `"en"` opens one Deepgram `nova-3` stream. `"auto"` / `"multi"` opens **both**, and `pickSpoken` keeps the one that fits the speech. Deepgram's own `multi` mode and language detection are not used: they take Bangla for Hindi. Opening only the app language is not enough either: an English stream hears nothing when the user speaks Bangla.
+3. The live words are sent as `partial`.
+4. A pause ends the sentence: 600 ms after "রহিমকে কল করো", 1500 ms after "রহিমকে", 850 ms when it could be either.
+5. The sentence is sent as `final` as soon as **both** languages have covered the speech. A sure answer in one language is not enough: English is already sure of "video call" while Bangla is still working on "আম্মুকে ভিডিও কল দাও". After a burst of late sound Deepgram is waited for as long as it makes progress (8 s at most).
+6. Only below 60% confidence is Gemini asked, and not while its key has no credit.
+7. Words without any sound behind them are dropped. Deepgram imagines its key terms in silence ("YouTube", 84% sure), and the agent would act on them.
 
-Already declared in `server/package.json`:
+`ffmpeg` must not get `-fflags nobuffer`: it throws away the first 0.8 s of every recording from the app.
 
-- `@deepgram/sdk`
-- `@ffmpeg-installer/ffmpeg`
-- `ws`
+Transcripts are never written to the log.
 
-Install server dependencies as usual:
-
-```bash
-cd server
-npm install
-```
-
-## Required environment variables
-
-```bash
-DEEPGRAM_API_KEY=your_key_here
-```
-
-## Optional environment variables
+## Settings
 
 ```bash
-# Global default model (defaults to nova-3)
-DEEPGRAM_MODEL=nova-3
+DEEPGRAM_API_KEY=...                  # needed for live text
+GEMINI_API_KEY=...                    # optional second opinion (or Connect Admin > Settings > AI)
 
-# Optional explicit Bangla override if DEEPGRAM_MODEL is set to something else
-DEEPGRAM_BANGLA_MODEL=nova-3
-
-# How long the server waits after stop/finalize before flushing the best transcript
-SPEECH_FINALIZE_GRACE_MS=1200
+DEEPGRAM_MODEL=nova-3                 # nova-2 does not know Bangla
+SPEECH_ENDPOINTING_MS=250             # pause after which Deepgram settles its words
+SPEECH_PAUSE_FINISHED_MS=600          # pause that ends a finished-sounding sentence
+SPEECH_VAD_END_SILENCE_MS=850         # ... a sentence that could go on
+SPEECH_PAUSE_UNFINISHED_MS=1500       # ... a sentence that clearly goes on
+SPEECH_VAD_MIN_SPEECH_MS=160          # sound needed before it counts as speech
+SPEECH_VAD_MIN_RMS=220                # loudness floor for speech (16-bit RMS)
+SPEECH_GEMINI_MODEL=gemini-flash-latest
+SPEECH_GEMINI_TIMEOUT_MS=6500
+SPEECH_GEMINI_REFINE=false            # never ask Gemini
 ```
 
-## Gemini accuracy pass (Bangla + English)
+## Protocol
 
-When a Gemini key is configured (Connect Admin → Settings → AI, or `GEMINI_API_KEY`),
-every spoken sentence is re-transcribed by Gemini, which is far more accurate than
-Deepgram for Bangla, English and mixed speech:
-
-- The server detects the pause after each sentence itself (energy-based VAD), so a
-  sentence reaches Gemini even when Deepgram returned no words for it.
-- Deepgram partials are only a live preview; the Gemini text is sent as `final`.
-- Without `DEEPGRAM_API_KEY` (or if Deepgram fails mid-session) the server runs in
-  Gemini-only mode: no live partials, but finals still arrive after each pause.
-- `language: "auto"` lets Gemini detect Bangla vs English per sentence.
-
-Optional tuning:
-
-```bash
-SPEECH_GEMINI_MODEL=gemini-flash-latest   # model tried first
-SPEECH_GEMINI_TIMEOUT_MS=6500             # past this the Deepgram draft is used
-SPEECH_VAD_END_SILENCE_MS=850             # pause that ends a sentence
-SPEECH_VAD_MIN_SPEECH_MS=160              # sound needed before it counts as speech
-SPEECH_VAD_MIN_RMS=420                    # loudness floor for speech (16-bit RMS)
-SPEECH_GEMINI_REFINE=false                # disable the Gemini pass
-```
-
-`ready` carries `refine` and `mode` (`deepgram` or `gemini`). A `final` with
-`empty: true` means no speech was heard (clients must not fall back to the live
-preview), and `done: true` marks the last final after a `stop`.
-
-Run the session simulation with `node --test speech/speechWsServer.test.js`.
-
-## Why `nova-3`
-
-Deepgram supports Bengali (`bn`) on `nova-3`.
-
-If `DEEPGRAM_MODEL` is set to `nova-2`, the server automatically overrides Bangla sessions to `DEEPGRAM_BANGLA_MODEL` because `nova-2` does not support Bengali.
-
-## Client protocol
-
-Client → Server:
+Client to server: `start`, then audio as binary messages or `{ "type": "audio", "data": "<base64>" }`, then `{ "type": "stop" }`.
 
 ```json
-{
-  "type": "start",
-  "language": "bn",
-  "mimeType": "audio/webm;codecs=opus",
-  "chunkDurationMs": 400
-}
+{ "type": "start", "language": "auto", "hint": "bn", "mimeType": "audio/l16", "encoding": "linear16", "sampleRate": 16000 }
 ```
 
-Then stream binary audio chunks from `MediaRecorder`.
+`hint` is the app language; it only decides near ties in auto mode.
 
-To stop:
-
-```json
-{ "type": "stop" }
-```
-
-Server → Client:
+Server to client:
 
 ```json
-{ "type": "ready", "message": "Speech stream started" }
-```
-
-```json
-{ "type": "partial", "text": "আমি এখন কথা বলছি" }
-```
-
-```json
+{ "type": "ready", "refine": true, "mode": "deepgram" }
+{ "type": "status", "message": "speech-start" }
+{ "type": "partial", "text": "আমি এখন কথা" }
+{ "type": "status", "message": "refining" }
 { "type": "final", "text": "আমি এখন কথা বলছি" }
-```
-
-```json
-{ "type": "status", "message": "..." }
-```
-
-```json
+{ "type": "final", "text": "", "empty": true, "done": true }
 { "type": "error", "message": "..." }
 ```
 
-## Notes
+- `empty: true`: nothing was said; do not use the live text instead.
+- `done: true`: the last final after a `stop`; the socket can be closed.
+- `mode: "gemini"`: Deepgram is not available, so there is no live text, only finals.
 
-- Partials are emitted during the session and should appear directly in the chat input.
-- Final is emitted once the user stops recording and Deepgram flushes the tail of the stream.
-- This design is much faster than repeatedly writing temp files and re-transcribing rolling windows.
+Tests: `npm run test:speech`.
