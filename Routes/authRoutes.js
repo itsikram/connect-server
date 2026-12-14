@@ -1,6 +1,7 @@
 const Router = require("express").Router();
 const {signUp,login,googleSignIn,changePass,deleteAccount,changeEmail,forgotPassword,resetPassword,faceRegister,faceRemove,faceLogin,faceWarmup,logout,deviceEnroll,deviceLogin,deviceRemove} = require('../controllers/authControllers')
 const isAuth = require('../middlewares/isAuth')
+const { passwordLimit, signupLimit, emailLimit, resetLimit } = require('../middlewares/rateLimit')
 
 const faceLoginAttempts = new Map();
 const faceLoginFingerprints = new Map();
@@ -70,8 +71,8 @@ const deviceLoginRateLimit = (req, res, next) => {
     next();
 };
 
-Router.post('/signup',signUp)
-Router.post('/login',login)
+Router.post('/signup', signupLimit(), signUp)
+Router.post('/login', passwordLimit(), login)
 Router.post('/logout', logout)
 Router.post('/face/register', isAuth, faceRegister)
 Router.post('/face/remove', isAuth, faceRemove)
@@ -81,8 +82,8 @@ Router.post('/device/enroll', isAuth, deviceEnroll)
 Router.post('/device/login', deviceLoginRateLimit, deviceLogin)
 Router.post('/device/remove', isAuth, deviceRemove)
 Router.post('/google-signin',googleSignIn)
-Router.post('/forgot-password', forgotPassword)
-Router.post('/reset-password/:token', resetPassword)
+Router.post('/forgot-password', emailLimit(), forgotPassword)
+Router.post('/reset-password/:token', resetLimit(), resetPassword)
 Router.post('/delete', isAuth, deleteAccount)
 Router.post('/changePass',isAuth,changePass)
 Router.post('/changeEmail',isAuth,changeEmail)

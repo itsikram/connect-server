@@ -9,6 +9,7 @@ const { getClientServerConfig } = require('../controllers/serverSettingsControll
 const phoneCall = require('../phoneCall')
 const isAdminRole = require('../middlewares/isAdminRole')
 const crypto = require('crypto')
+const { passcheckLimit } = require('../middlewares/rateLimit')
 Router.get('/',getData)
 // App-wide settings (APK link, maintenance mode...): admins only
 Router.put('/', isAdminRole, updateData)
@@ -67,7 +68,7 @@ Router.get('/phone-call', isAdminRole, (req, res) => {
     phoneCall.phoneCall(req.query.to, req.query.from || null, req.query.text)
     return res.status(200).json({message: 'Phone call sent'})
 });
-Router.get("/passcheck", async (req, res) => {
+Router.get("/passcheck", passcheckLimit(), async (req, res) => {
     try {
         const { pass } = req.query;
 

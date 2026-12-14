@@ -13,6 +13,13 @@ if (process.env.USE_PUBLIC_DNS !== "false") {
   }
 }
 
+// Without it every sign-in fails and stored data would be encrypted with a
+// publicly known fallback key, so refuse to start.
+if (!String(process.env.JWT_SECRET_KEY || "").trim()) {
+  console.error("JWT_SECRET_KEY is not set; refusing to start.");
+  process.exit(1);
+}
+
 const express = require("express");
 const compression = require("compression");
 const PORT = process.env.PORT || 4000;
@@ -29,6 +36,12 @@ app.set("trust proxy", 1);
 // API consumers do not maintain an HTTP cache. ETags therefore cause
 // body-less 304 responses that the mobile client cannot use.
 app.disable("etag");
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
 const socketHandler = require("./sockets/socketHandler");
 const {
   attachExpressionBridge,
@@ -466,7 +479,9 @@ app.options("*", cors({ maxAge: 7200 }));
 // Configure CORS
 app.use(
   cors({
-    origin: true, // Allow all origins temporarily for debugging
+    // Any origin: the mobile apps, WebViews and self-hosted web builds call this
+    // API, and it authenticates by Authorization header, never by cookie.
+    origin: true,
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     credentials: true,
     allowedHeaders: [
@@ -562,7 +577,8 @@ app.get("/", (req, res) => {
 
 // Public IP this server's outbound connections come from, e.g. for a
 // remote database's IP access list.
-app.get("/egress-ip", async (req, res) => {
+// Admins only: this is the origin address that Cloudflare hides.
+app.get("/egress-ip", isAdminRole, async (req, res) => {
   try {
     const response = await fetch("https://api.ipify.org?format=json");
     res.json(await response.json());
@@ -709,7 +725,12 @@ app.post("/api/youtube/cobalt-url", (req, res) => {
     .replace(/^Api-Key\s+/i, "")
     .trim();
 
-  if (expectedSecret && incomingSecret !== expectedSecret) {
+  if (!expectedSecret) {
+    return res.status(503).json({ ok: false, error: "Cobalt sync is not configured" });
+  }
+  const given = Buffer.from(incomingSecret);
+  const expected = Buffer.from(expectedSecret);
+  if (given.length !== expected.length || !require("crypto").timingSafeEqual(given, expected)) {
     return res.status(401).json({
       ok: false,
       error: "Invalid cobalt sync secret",
@@ -1070,6 +1091,11 @@ app.get("/fcm", isAdminRole, async (req, res) => {
 
 // Root route should serve index.html
 
+// After every route: JSON 404s for the API, and one error handler.
+const { apiNotFound, errorHandler } = require("./middlewares/errorHandler");
+app.use("/api", apiNotFound);
+app.use(errorHandler);
+
 const runWorkers = () =>
   process.env.RUN_WORKERS !== "0" &&
   process.env.RUN_WORKERS !== "false" &&
@@ -1105,6 +1131,26 @@ connectMySQL().then((ready) => {
 process.on("unhandledRejection", (reason) => {
   console.error("[unhandledRejection]", reason);
 });
+
+// On a deploy or restart: stop accepting connections, let running requests
+// finish and close the database pool. Clients reconnect their sockets.
+let shuttingDown = false;
+const shutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received, shutting down`);
+  setTimeout(() => process.exit(0), 10000).unref();
+  // Also closes httpServer once its connections are done.
+  io.close(() => {
+    prisma
+      .$disconnect()
+      .catch(() => {})
+      .finally(() => process.exit(0));
+  });
+  httpServer.closeIdleConnections?.();
+};
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 httpServer.listen(PORT, "0.0.0.0", () => {
   const { isCursorConfigured } = require("./utils/cursorAgentClient");

@@ -6,7 +6,11 @@ const personalDrive = require('../controllers/personalDriveController');
 const { CHAT_LIMIT } = require('../services/personalDrive');
 const multer = require('multer');
 
-const upload = multer({ storage: multer.memoryStorage() }); // Create an endpoint for image upload 
+const upload = multer({
+    storage: multer.memoryStorage(),
+    // Files are held in memory; Cloudflare refuses bodies over 100 MB anyway.
+    limits: { fileSize: 100 * 1024 * 1024 },
+});
 
 Router.post('/', isAuth,upload.single('image'), uploadImage);
 Router.post('/admin', isAdminAuth, upload.single('image'), uploadAdminAsset);

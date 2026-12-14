@@ -1,7 +1,9 @@
 // One-off data import for copying a database onto another server
 // (used by scripts/push-data-to-live.js). Disabled unless DATA_IMPORT_SECRET
 // is set to at least 24 characters; every request must send the same value in
-// the X-Data-Import-Secret header. Remove the variable once the import is done.
+// the X-Data-Import-Secret header. In production DATA_IMPORT_ENABLED=1 is needed
+// too, so a secret left behind after a migration cannot empty the live tables.
+// Remove both variables once the import is done.
 //
 //   GET    /api/data-import/status    MySQL version + row count of every table
 //   POST   /api/data-import/schema    create / update tables (prisma db push)
@@ -25,8 +27,11 @@ const secretMatches = (given) => {
   return crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
 };
 
+const importEnabled = () =>
+  process.env.NODE_ENV === "development" || process.env.DATA_IMPORT_ENABLED === "1";
+
 router.use((req, res, next) => {
-  if (String(process.env.DATA_IMPORT_SECRET || "").length < 24) {
+  if (!importEnabled() || String(process.env.DATA_IMPORT_SECRET || "").length < 24) {
     return res.status(404).json({ message: "Not found" });
   }
   if (!secretMatches(req.get("x-data-import-secret"))) {

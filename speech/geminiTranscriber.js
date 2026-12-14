@@ -1,10 +1,9 @@
 /**
- * Second-pass speech recognition with Gemini.
+ * Second opinion on a spoken sentence from Gemini.
  *
- * Deepgram gives fast live partials, but its Bangla (and mixed Bangla/English)
- * accuracy is weak. When an utterance ends, the buffered 16-bit PCM for that
- * utterance is sent to Gemini, which transcribes Bangla, English and Banglish
- * far more accurately. Any failure falls back to the Deepgram text.
+ * Deepgram's live text is used as it is when Deepgram is sure of it. When it
+ * heard nothing, or is not sure, the sentence's 16-bit PCM is sent to Gemini.
+ * Any failure falls back to the Deepgram text.
  */
 const axios = require("axios");
 const { getProviderKey } = require("../utils/aiSettingsStore");
@@ -30,6 +29,19 @@ const KEY_CACHE_MS = 60 * 1000;
 // Retry soon when no key was found (e.g. the database was still connecting).
 const EMPTY_KEY_CACHE_MS = 5 * 1000;
 let cachedKeys = { at: 0, keys: [] };
+// Without credit, with a bad key or over the limit every request fails; stop
+// asking for a while so nobody waits for an answer that cannot come.
+const ACCOUNT_PAUSE_MS = 10 * 60 * 1000;
+const LIMIT_PAUSE_MS = 30 * 1000;
+let pausedUntil = 0;
+const isPaused = () => Date.now() < pausedUntil;
+const pauseFor = (status, message) => {
+  const account =
+    [401, 402, 403].includes(status) || /credit|billing|api key/i.test(message);
+  if (!account && status !== 429) return;
+  pausedUntil = Date.now() + (account ? ACCOUNT_PAUSE_MS : LIMIT_PAUSE_MS);
+};
+
 // Models that rejected thinkingConfig; skip it for them instead of paying an
 // extra failed round trip on every utterance.
 const noThinkingConfigModels = new Set();
@@ -57,13 +69,10 @@ const loadGeminiKeys = async () => {
   return keys;
 };
 
-const isGeminiRefineAvailable = async () =>
-  REFINE_ENABLED && (await loadGeminiKeys()).length > 0;
-
 /** Cached, synchronous availability check (refreshes in the background). */
 const isGeminiRefineReady = () => {
   loadGeminiKeys().catch(() => {});
-  return REFINE_ENABLED && cachedKeys.keys.length > 0;
+  return REFINE_ENABLED && cachedKeys.keys.length > 0 && !isPaused();
 };
 // Warm the key cache at boot so the first session already knows.
 loadGeminiKeys().catch(() => {});
@@ -161,7 +170,7 @@ const transcribeWithGemini = async (
 ) => {
   if (!REFINE_ENABLED || !pcm || !pcm.length) return null;
   if (pcm.length < sampleRate * 2 * MIN_SECONDS) return null;
-  if (!hasAudibleSpeech(pcm)) return null;
+  if (isPaused() || !hasAudibleSpeech(pcm)) return null;
 
   const keys = await loadGeminiKeys();
   if (!keys.length) return null;
@@ -204,6 +213,7 @@ const transcribeWithGemini = async (
   };
 
   const startedAt = Date.now();
+  let failure = null;
   for (const key of keys) {
     try {
       let model = forcedModel || MODEL_CHAIN[activeModelIndex];
@@ -221,18 +231,17 @@ const transcribeWithGemini = async (
       if (response.status >= 400) {
         const message = response.data?.error?.message || `HTTP ${response.status}`;
         console.warn(`[speech] Gemini transcription failed: ${message}`);
-        // Quota/rate limits: try the next key. Anything else: give up.
-        if ([429, 500, 502, 503, 504].includes(response.status)) continue;
-        return null;
+        // A key without credit or over its limit: try the next one.
+        failure = { status: response.status, message };
+        if ([401, 402, 403, 429, 500, 502, 503, 504].includes(response.status)) continue;
+        break;
       }
       const text = cleanTranscript(
         (response.data?.candidates?.[0]?.content?.parts || [])
           .map((part) => part?.text || "")
           .join(""),
       );
-      console.log(
-        `[speech] Gemini transcript (${Date.now() - startedAt}ms) "${text}"`,
-      );
+      console.log(`[speech] Gemini transcript in ${Date.now() - startedAt}ms`);
       if (!text || text.toUpperCase().includes(NO_SPEECH)) return "";
       return text;
     } catch (error) {
@@ -240,14 +249,12 @@ const transcribeWithGemini = async (
       return null;
     }
   }
+  if (failure) pauseFor(failure.status, failure.message);
   return null;
 };
 
 module.exports = {
   transcribeWithGemini,
-  hasAudibleSpeech,
-  isGeminiRefineAvailable,
   isGeminiRefineReady,
   shouldRefine,
-  pcmToWav,
 };

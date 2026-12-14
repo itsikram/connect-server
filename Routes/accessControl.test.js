@@ -110,3 +110,27 @@ test("the client-claimed coin reward endpoint stays switched off", () => {
     false,
   );
 });
+
+test("private settings and Ludo cleanup need a login", () => {
+  assert.equal(findRoute(require("./settingRoutes"), "GET", "/").handlers[0], isAuth, "GET /api/setting");
+  assert.ok(hasAny(findRoute(require("./ludoRoutes"), "POST", "/cleanup"), [isAdminRole]), "POST /api/ludo/cleanup");
+});
+
+test("data import stays off without DATA_IMPORT_ENABLED, even with a valid secret", async () => {
+  const express = require("express");
+  const saved = { ...process.env };
+  process.env.NODE_ENV = "production";
+  process.env.DATA_IMPORT_SECRET = "s".repeat(32);
+  delete process.env.DATA_IMPORT_ENABLED;
+  const server = express().use(require("./dataImportRoutes")).listen(0);
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/status`;
+    const res = await fetch(url, { headers: { "x-data-import-secret": "s".repeat(32) } });
+    assert.equal(res.status, 404);
+    process.env.DATA_IMPORT_ENABLED = "1";
+    assert.equal((await fetch(url, { headers: { "x-data-import-secret": "wrong" } })).status, 401);
+  } finally {
+    server.close();
+    process.env = saved;
+  }
+});

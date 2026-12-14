@@ -1,6 +1,8 @@
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
+const { StringDecoder } = require("string_decoder");
+const { messageText } = require("./aiProviderUtils");
 
 const CURSOR_API_BASE = "https://api.cursor.com/v1";
 const POLL_MS = 80;
@@ -11,9 +13,15 @@ const SESSION_TTL_MS = 90 * 60 * 1000;
 const MAX_SESSION_TURNS = 48;
 const MAX_PROMPT_CHARS = 4000;
 const MAX_SYSTEM_CHARS = 1600;
-const MAX_FOLLOWUP_CHARS = 2200;
+// The app agent's instructions list every action it may return; cutting them
+// short makes it invent action names.
+const MAX_JSON_SYSTEM_CHARS = 16000;
+const MAX_JSON_PROMPT_CHARS = 20000;
+const MAX_FOLLOWUP_CHARS = 4000;
 const MAX_HISTORY_MESSAGES = 4;
 const MAX_HISTORY_MESSAGE_CHARS = 200;
+// The message being answered (the last one) must arrive whole.
+const MAX_LAST_MESSAGE_CHARS = 2400;
 const MODELS_TTL_MS = 10 * 60 * 1000;
 const FAST_CHAT_MODEL_IDS = [
   "composer-2.5",
@@ -212,11 +220,11 @@ const buildAgentPrompt = (system, messages = [], json = false, followUp = false)
   const lines = [
     CHAT_GUARDRAILS,
     json
-      ? "JSON only: {reply,actions,ask}. Use the conversation for names, pronouns, and what the user wants. No markdown."
+      ? "Reply with one JSON object only, in the shape given below. Use the conversation for names, pronouns, and what the user wants. No markdown."
       : "Use the conversation. Answer directly.",
   ];
   if (!followUp && system) {
-    lines.push(clipText(system, MAX_SYSTEM_CHARS));
+    lines.push(clipText(system, json ? MAX_JSON_SYSTEM_CHARS : MAX_SYSTEM_CHARS));
   } else if (followUp) {
     lines.push(
       json
@@ -228,12 +236,22 @@ const buildAgentPrompt = (system, messages = [], json = false, followUp = false)
     lines.push("Conversation:");
     for (const msg of recent) {
       const role = msg.role === "assistant" ? "assistant" : "user";
-      const content = clipText(msg.content, MAX_HISTORY_MESSAGE_CHARS);
+      const content = clipText(
+        messageText(msg.content),
+        msg === recent[recent.length - 1]
+          ? MAX_LAST_MESSAGE_CHARS
+          : MAX_HISTORY_MESSAGE_CHARS,
+      );
       if (!content) continue;
       lines.push(`${role}: ${content}`);
     }
   }
-  return lines.join("\n").slice(0, followUp ? MAX_FOLLOWUP_CHARS : MAX_PROMPT_CHARS);
+  const limit = followUp
+    ? MAX_FOLLOWUP_CHARS
+    : json
+      ? MAX_JSON_PROMPT_CHARS
+      : MAX_PROMPT_CHARS;
+  return lines.join("\n").slice(0, limit);
 };
 
 const extractRunText = (run = {}) => {
@@ -385,6 +403,8 @@ const waitForRunViaStream = async ({
   }
 
   return new Promise((resolve, reject) => {
+    // Joins letters whose bytes are split across two network chunks.
+    const decoder = new StringDecoder("utf8");
     let buffer = "";
     let assistant = "";
     let settled = false;
@@ -458,7 +478,7 @@ const waitForRunViaStream = async ({
     };
 
     stream.on("data", (chunk) => {
-      buffer += Buffer.from(chunk).toString("utf8");
+      buffer += decoder.write(Buffer.from(chunk));
       const parts = buffer.split(/\r?\n\r?\n/);
       buffer = parts.pop() || "";
       parts.forEach(handleBlock);
