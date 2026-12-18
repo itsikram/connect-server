@@ -1,5 +1,6 @@
 const { prisma, isValidId, toId, sameId } = require('../utils/db')
 const { rankPosts } = require('../utils/feedRanking')
+const { invalidateFeed } = require('../services/feed/feedService')
 const { enqueueCategorization } = require('../services/contentCategorizationQueue')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
 const {
@@ -122,6 +123,8 @@ exports.createPost = async (req, res, next) => {
         })
         if (mentions.length) await replaceMentions(savedData.id, mentions)
         enqueueCategorization(savedData.id, 'post')
+        // Their next look at the feed ranks again, so the new post is in it.
+        invalidateFeed(profileId)
 
         const getPost = await findFullPost(savedData.id, { parent: false })
         res.status(200).json({
@@ -194,6 +197,7 @@ exports.sharePost = async (req, res, next) => {
             },
         })
         if (mentions.length) await replaceMentions(savedPost.id, mentions)
+        invalidateFeed(profileId)
 
         if (savedPost) {
             await prisma.postShare.create({ data: { post: thePost.id, profile: profileId } })
@@ -316,6 +320,7 @@ exports.updatePost = async (req, res, next) => {
         await prisma.post.update({ where: { id: existing.id }, data: updateData })
         if (mentions) await replaceMentions(existing.id, mentions)
         enqueueCategorization(existing.id, 'post')
+        invalidateFeed(req.profile._id)
 
         const populatedPost = await findFullPost(existing.id)
 

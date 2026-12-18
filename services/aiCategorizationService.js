@@ -1,6 +1,10 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const { loadAiSettings, getProviderKey, isProviderEnabled } = require('../utils/aiSettingsStore');
+const { classify, TOPIC_KEYS } = require('./feed/topics');
+
+// The feed matches posts to people by these topic words; free words still work.
+const TOPIC_HINT = `Prefer these words for categories when they fit: ${TOPIC_KEYS.join(', ')}.`;
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite';
 const MAX_RETRIES = Math.max(0, Number(process.env.AI_MAX_RETRIES || 3));
@@ -61,29 +65,11 @@ const parseJson = (value) => {
     try { return JSON.parse(text); } catch (_) { return null; }
 };
 
+// Used when no AI provider answers: the feed's own topic words (English,
+// Bangla and Bangla in English letters) plus the post's hashtags.
 const fallbackCategories = (text) => {
-    const categoryKeywords = {
-        technology: ['technology', 'tech', 'software', 'app', 'computer', 'ai', 'coding', 'programming'],
-        fitness: ['fitness', 'workout', 'gym', 'exercise', 'health', 'training'],
-        comedy: ['comedy', 'funny', 'joke', 'humor'],
-        music: ['music', 'song', 'sing', 'guitar', 'concert'],
-        education: ['education', 'learn', 'tutorial', 'course', 'study', 'lesson'],
-        travel: ['travel', 'trip', 'vacation', 'tour', 'hotel'],
-        food: ['food', 'recipe', 'cooking', 'restaurant', 'meal'],
-        sports: ['sport', 'football', 'cricket', 'basketball', 'soccer', 'match'],
-        news: ['news', 'breaking', 'politics', 'election'],
-        lifestyle: ['lifestyle', 'fashion', 'beauty', 'home', 'daily'],
-        gaming: ['gaming', 'game', 'playstation', 'xbox', 'nintendo'],
-    };
-    const lower = text.toLowerCase();
-    const hashtagCategories = [...text.matchAll(/#([a-z0-9_-]+)/gi)]
-        .map((match) => match[1].toLowerCase())
-        .filter(Boolean);
-    const matchedCategories = Object.entries(categoryKeywords)
-        .filter(([, keywords]) => keywords.some((keyword) => lower.includes(keyword)))
-        .map(([category]) => category)
-        .slice(0, 5);
-    const categories = [...new Set([...hashtagCategories, ...matchedCategories])].slice(0, 5);
+    const hashtags = [...String(text).matchAll(/#([\p{L}\p{N}_-]+)/gu)].map((match) => match[1].toLowerCase());
+    const categories = [...new Set([...classify({ text }), ...hashtags])].slice(0, 5);
     return categories.length ? categories : ['general'];
 };
 
@@ -100,7 +86,7 @@ const complete = async (provider, key, model, text, mediaPart) => {
         const response = await requestWithRetry(() => axios.post(`${base}/chat/completions`, {
             model: model || 'gpt-4o-mini',
             messages: [
-                { role: 'system', content: 'Return only JSON: {"categories":["lowercase tags"],"sentiment":"positive|neutral|negative","contentSafetyFlags":["nsfw|spam|violence"]}. Use at most 5 categories and [] when none.' },
+                { role: 'system', content: `Return only JSON: {"categories":["lowercase tags"],"sentiment":"positive|neutral|negative","contentSafetyFlags":["nsfw|spam|violence"]}. Use at most 5 categories and [] when none. ${TOPIC_HINT}` },
                 { role: 'user', content: text },
             ],
             temperature: 0,
@@ -118,7 +104,7 @@ const complete = async (provider, key, model, text, mediaPart) => {
     if (provider === 'gemini') {
         const response = await requestWithRetry(() => axios.post(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model || GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(key)}`, {
             contents: [{ role: 'user', parts: [
-                { text: `Classify this content and attached media accurately. Return a JSON object with exactly these keys: categories (an array of lowercase strings, maximum 5), sentiment (positive, neutral, or negative), and contentSafetyFlags (an array). Content:\n${text || '(no text; use the media)'}` },
+                { text: `Classify this content and attached media accurately. Return a JSON object with exactly these keys: categories (an array of lowercase strings, maximum 5), sentiment (positive, neutral, or negative), and contentSafetyFlags (an array). ${TOPIC_HINT} Content:\n${text || '(no text; use the media)'}` },
                 ...(mediaPart ? [mediaPart] : []),
             ] }],
             generationConfig: { temperature: 0, maxOutputTokens: 2048, responseMimeType: 'application/json' },
