@@ -65,6 +65,12 @@ const shouldWritePresence = (profileId) => {
   return true;
 };
 
+// Apps that keep several accounts signed in also make requests for the accounts
+// that are not in front (push registration, unread counts, token renewal).
+// Those don't mean the person is using that account, so they must not show up
+// as its "last active".
+const isAccountSync = (req) => String(req.query?.accountSync || "") === "1";
+
 let isAuth = async (req, res, next) => {
   try {
     let token = req.headers.authorization;
@@ -106,7 +112,7 @@ let isAuth = async (req, res, next) => {
     }
 
     // Fire-and-forget: these status writes don't need to block the request.
-    if (shouldWritePresence(profileData.id)) {
+    if (!isAccountSync(req) && shouldWritePresence(profileData.id)) {
       prisma.profile
         .update({ where: { id: profileData.id }, data: updateData })
         .catch(() => {});

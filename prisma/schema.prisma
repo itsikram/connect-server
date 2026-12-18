@@ -855,6 +855,28 @@ model UserInterestProfile {
   @@map("userinterestprofiles")
 }
 
+// What a person told the home feed (services/feed/feedbackStore.js): posts to
+// see more or fewer of, people snoozed, topics picked, and the feed order.
+// The table is created on first use, so live databases need no migration.
+model FeedFeedback {
+  id        String    @id @default(cuid()) @db.VarChar(32)
+  profile   String    @db.VarChar(32)
+  /// "post" | "author" | "topic" | "setting"
+  kind      String    @db.VarChar(16)
+  /// Post id, profile id, topic key or setting name
+  target    String    @db.VarChar(64)
+  /// post: 1 show more, -1 hidden. author: -1 snoozed. topic: 1 picked.
+  /// setting "order": 1 newest first.
+  value     Int       @default(0)
+  expiresAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@unique([profile, kind, target])
+  @@index([kind, target])
+  @@map("feedfeedback")
+}
+
 // ───────────────────────────── Site / admin config ─────────────────────────────
 
 model Connect {

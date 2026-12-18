@@ -1,5 +1,6 @@
 const Router = require("express").Router();
 const {signUp,login,googleSignIn,changePass,deleteAccount,changeEmail,forgotPassword,resetPassword,faceRegister,faceRemove,faceLogin,faceWarmup,logout,deviceEnroll,deviceLogin,deviceRemove} = require('../controllers/authControllers')
+const { getSession, renewSession } = require('../controllers/sessionController')
 const isAuth = require('../middlewares/isAuth')
 const { passwordLimit, signupLimit, emailLimit, resetLimit } = require('../middlewares/rateLimit')
 
@@ -74,6 +75,9 @@ const deviceLoginRateLimit = (req, res, next) => {
 Router.post('/signup', signupLimit(), signUp)
 Router.post('/login', passwordLimit(), login)
 Router.post('/logout', logout)
+// Accounts kept signed in on a device (account switcher)
+Router.get('/session', isAuth, getSession)
+Router.post('/session/renew', isAuth, renewSession)
 Router.post('/face/register', isAuth, faceRegister)
 Router.post('/face/remove', isAuth, faceRemove)
 Router.post('/face/login', faceLoginRateLimit, faceLogin)

@@ -29,6 +29,10 @@ const skipWhileFocused = (profileId, notification = {}) =>
   notification.data?.type !== 'incoming_call' &&
   isProfileFocused(profileId);
 
+// A phone can be signed in to several accounts and then gets the pushes of all
+// of them. `accountId` says whose this one is: the profile that receives it.
+const forAccount = (accountId, data) => ({ ...(data || {}), accountId: String(accountId) });
+
 function ensureFirebaseAdminInitialized() {
   if (admin.apps && admin.apps.length > 0) return;
 
@@ -594,19 +598,22 @@ async function sendPushToProfile(profileId, notification = {}) {
   }
   const tokens = jsonArray(profile?.deviceTokens);
 
-  let nextNotification = notification;
+  let nextNotification = {
+    ...notification,
+    data: forAccount(profile?.id || profileId, notification?.data),
+  };
   if (notification?.data?.type !== 'incoming_call' && !notification.image && tokens.length > 0) {
     const image = await lookupSenderImage(notification.data);
-    if (image) nextNotification = { ...notification, image };
+    if (image) nextNotification = { ...nextNotification, image };
   }
   if (notification?.data?.type === 'incoming_call') {
     const alert = await alertPending;
     nextNotification = {
-      ...notification,
+      ...nextNotification,
       channelId: alert.channelId,
       sound: alert.iosSound,
       data: {
-        ...(notification.data || {}),
+        ...nextNotification.data,
         ringtoneId: String(alert.id),
         channelId: alert.channelId,
         soundName: alert.soundName,
@@ -863,9 +870,9 @@ async function sendDataPushToTokens(tokens = [], data = {}) {
  */
 async function sendDataPushToProfile(profileId, data = {}) {
   if (!profileId) return { successCount: 0, failureCount: 0 };
-  const profile = await findProfileByIdOrUser(profileId, { deviceTokens: true });
+  const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
   const tokens = jsonArray(profile?.deviceTokens);
-  return sendDataPushToTokens(tokens, data);
+  return sendDataPushToTokens(tokens, forAccount(profile?.id || profileId, data));
 }
 
 /**
@@ -923,7 +930,13 @@ async function sendChatMessageDataPush(receiverId, payload) {
   }
 
   // Web Push is sent once from saveNotification — do not send here or iOS gets duplicates
-  return sendChatMessagePushToTokens(tokens, { title, body, data, imageUrl, soundId });
+  return sendChatMessagePushToTokens(tokens, {
+    title,
+    body,
+    data: forAccount(profile?.id || receiverId, data),
+    imageUrl,
+    soundId,
+  });
 }
 
 module.exports.sendDataPushToTokens = sendDataPushToTokens;
