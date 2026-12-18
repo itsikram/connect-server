@@ -1,11 +1,10 @@
 const { prisma } = require('../utils/db')
 
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
+const { signSession } = require('../utils/sessionToken');
 
 const { OAuth2Client } = require('google-auth-library');
 const crypto = require('crypto');
-const SECRET_KEY = process.env.JWT_SECRET_KEY;
 const deleteUserData = require('../utils/deleteUserData')
 const sendEmailNotification = require('../utils/sendEmailNotification');
 const { getFaceServiceConfig } = require('../utils/faceServiceSync');
@@ -336,9 +335,7 @@ exports.signUp = async (req, res, next) => {
 
 
                 if (updatedUser) {
-                    let accessToken = jwt.sign({ user_id: updatedUser._id }, SECRET_KEY, {
-                        expiresIn: '5d'
-                    })
+                    let accessToken = signSession(updatedUser, { expiresIn: '5d' })
 
                     return res.status(201).json({
                         firstName: updatedUser.firstName,
@@ -406,9 +403,7 @@ exports.changePass = async (req, res, next) => {
             // app enrolls this device again when the user asks.
             await revokeAllDevices(userId);
             let profile = await prisma.profile.findUnique({ where: { id: myProfile._id } })
-            let accessToken = jwt.sign({ user_id: userId.toString() }, SECRET_KEY, {
-                expiresIn: '30d'
-            })
+            let accessToken = signSession(updatedUser)
 
             let resData = {
                 firstName: updatedUser.firstName,
@@ -471,9 +466,7 @@ exports.changeEmail = async (req, res, next) => {
             return res.status(404).json({ message: 'User not found' });
         }
 
-        const accessToken = jwt.sign({ user_id: updatedUser._id }, SECRET_KEY, {
-            expiresIn: '30d'
-        });
+        const accessToken = signSession(updatedUser);
 
         return res.status(200).json({
             firstName: updatedUser.firstName,
@@ -515,9 +508,7 @@ exports.login = async (req, res, next) => {
 
 
 
-        let accessToken = jwt.sign({ user_id: user._id }, SECRET_KEY, {
-            expiresIn: '30d'
-        })
+        let accessToken = signSession(user)
 
         return res.status(202).json({
             firstName: user.firstName,
@@ -705,9 +696,7 @@ exports.faceLogin = async (req, res, next) => {
             });
         }
 
-        const accessToken = jwt.sign({ user_id: user._id }, SECRET_KEY, {
-            expiresIn: '30d',
-        });
+        const accessToken = signSession(user);
 
         return res.status(202).json({
             firstName: user.firstName,
@@ -771,9 +760,7 @@ exports.deviceLogin = async (req, res, next) => {
             });
         }
 
-        const accessToken = jwt.sign({ user_id: user._id }, SECRET_KEY, {
-            expiresIn: '30d',
-        });
+        const accessToken = signSession(user);
 
         return res.status(202).json({
             firstName: user.firstName,
@@ -862,9 +849,7 @@ exports.googleSignIn = async (req, res, next) => {
             }
 
             // Generate JWT token
-            let accessToken = jwt.sign({ user_id: user._id }, SECRET_KEY, {
-                expiresIn: '30d'
-            });
+            let accessToken = signSession(user);
 
             return res.status(202).json({
                 firstName: user.firstName,
@@ -903,9 +888,7 @@ exports.googleSignIn = async (req, res, next) => {
                 let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id } });
 
                 if (updatedUser) {
-                    let accessToken = jwt.sign({ user_id: updatedUser._id }, SECRET_KEY, {
-                        expiresIn: '30d'
-                    });
+                    let accessToken = signSession(updatedUser);
 
                     return res.status(201).json({
                         firstName: updatedUser.firstName,

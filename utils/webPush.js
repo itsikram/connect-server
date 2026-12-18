@@ -84,6 +84,8 @@ async function sendWebPushToProfile(profileId, payload = {}) {
     actions: Array.isArray(payload.actions) ? payload.actions : [],
     data: {
       ...(payload.data || {}),
+      // Whose notification this is: a browser can be signed in to several accounts.
+      accountId: String(profileId),
       url: link,
       link,
       type: payload.type || 'general',
