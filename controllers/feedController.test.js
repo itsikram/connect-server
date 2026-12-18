@@ -160,3 +160,44 @@ test('a seen post moves down on the next visit', async () => {
     const after = await feedIds({ refresh: '1' });
     assert.ok(after.indexOf(P_STRANGER) > after.indexOf(P_OTHER), after.join(','));
 });
+
+test('a fault in the ranking still gives people the plain feed', async () => {
+    start();
+    const feedService = require('../services/feed/feedService');
+    const recommendations = require('../services/recommendationService');
+    const real = { getFeedPage: feedService.getFeedPage, getRecommendations: recommendations.getRecommendations, error: console.error };
+    const logged = [];
+    let asked;
+    feedService.getFeedPage = async () => { throw new Error('ranking broke'); };
+    recommendations.getRecommendations = async (args) => {
+        asked = args;
+        return { items: [{ id: P_FRIEND }, { id: P_STRANGER }], hasMore: true, coldStart: true, fallbackUsed: false };
+    };
+    console.error = (...args) => logged.push(args);
+    try {
+        const res = await call(controller.getRankedPosts, { query: { page: '2', limit: '2' } });
+        assert.equal(res.code, 200);
+        assert.deepEqual(res.body.posts.map((item) => item.id), [P_FRIEND, P_STRANGER]);
+        assert.equal(res.body.hasMore, true);
+        assert.equal(res.body.fallback, true);
+        // No topics prompt and no visit id: the apps page it the plain way.
+        assert.equal(res.body.coldStart, false);
+        assert.equal(res.body.visit, undefined);
+        assert.equal(asked.kind, 'post');
+        assert.equal(asked.page, 2);
+        assert.equal(asked.limit, 2);
+
+        // The fault is logged once, not once per request.
+        await call(controller.getRankedPosts, {});
+        assert.equal(logged.length, 1);
+        assert.match(String(logged[0][0]), /personal ranking failed/);
+    } finally {
+        Object.assign(feedService, { getFeedPage: real.getFeedPage });
+        Object.assign(recommendations, { getRecommendations: real.getRecommendations });
+        console.error = real.error;
+    }
+
+    // With the ranking working again, the personal feed is back.
+    const res = await call(controller.getRankedPosts, {});
+    assert.equal(typeof res.body.visit, 'string');
+});

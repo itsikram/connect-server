@@ -1,7 +1,7 @@
 const { prisma, isValidId } = require('../utils/db');
-const { getRecommendations } = require('../services/recommendationService');
+const recommendations = require('../services/recommendationService');
 const { audienceLists, audienceWhere, publicWhere } = require('../services/contentShape');
-const { getFeedPage, invalidateFeed } = require('../services/feed/feedService');
+const feedService = require('../services/feed/feedService');
 const feedback = require('../services/feed/feedbackStore');
 const { loadTaste } = require('../services/feed/viewerContext');
 const { topicList, topicLabel } = require('../services/feed/topics');
@@ -13,18 +13,47 @@ const visitOf = (query) => {
     return /^[A-Za-z0-9_-]{6,24}$/.test(visit) ? visit : undefined;
 };
 
+// The feed as it was before personal ranking. Served when the ranking fails,
+// so a fault there never leaves people with an empty home screen.
+const plainFeedPage = async (req, lists) => {
+    const result = await recommendations.getRecommendations({
+        profileId: req.profile._id,
+        kind: 'post',
+        page: pageOf(req.query),
+        limit: limitOf(req.query),
+        filter: audienceWhere(req.profile._id, lists),
+        fallbackFilter: publicWhere(lists),
+        context: { profileId: req.profile._id, connects: lists.connects },
+    });
+    return { posts: result.items, hasMore: result.hasMore, coldStart: false, fallback: true };
+};
+
+// At most one log line a minute, however many requests fail.
+let rankingFailureLoggedAt = 0;
+const logRankingFailure = (error) => {
+    if (Date.now() - rankingFailureLoggedAt < 60000) return;
+    rankingFailureLoggedAt = Date.now();
+    console.error('[feed] personal ranking failed, serving the plain feed:', error);
+};
+
 /** GET /feed/posts: one page of the home feed (services/feed/feedService.js). */
 exports.getRankedPosts = async (req, res, next) => {
     try {
         const lists = await audienceLists(req.profile);
-        const result = await getFeedPage({
-            profile: req.profile,
-            lists,
-            page: pageOf(req.query),
-            limit: limitOf(req.query),
-            visit: visitOf(req.query),
-            refresh: req.query.refresh === '1',
-        });
+        let result;
+        try {
+            result = await feedService.getFeedPage({
+                profile: req.profile,
+                lists,
+                page: pageOf(req.query),
+                limit: limitOf(req.query),
+                visit: visitOf(req.query),
+                refresh: req.query.refresh === '1',
+            });
+        } catch (error) {
+            logRankingFailure(error);
+            result = await plainFeedPage(req, lists);
+        }
         return res.json(result);
     } catch (error) { return next(error); }
 };
@@ -35,7 +64,7 @@ exports.getRankedWatches = async (req, res, next) => {
         const limit = limitOf(req.query);
         // Fresh lists from the database, as the old Profile.findById re-read did.
         const lists = await audienceLists({ _id: req.profile._id });
-        const result = await getRecommendations({
+        const result = await recommendations.getRecommendations({
             profileId: req.profile._id,
             kind: 'watch',
             page,
@@ -86,13 +115,13 @@ exports.postFeedback = async (req, res, next) => {
         if (action === 'undo') {
             if (!isValidId(req.body?.postId)) return res.status(400).json({ message: 'Post is required' });
             await feedback.setPostFeedback(me, req.body.postId, 0);
-            invalidateFeed(me);
+            feedService.invalidateFeed(me);
             return res.json({ ok: true, action });
         }
         if (action === 'unsnooze') {
             if (!isValidId(req.body?.authorId)) return res.status(400).json({ message: 'Person is required' });
             await feedback.unsnoozeAuthor(me, req.body.authorId);
-            invalidateFeed(me);
+            feedService.invalidateFeed(me);
             return res.json({ ok: true, action });
         }
 
@@ -105,12 +134,12 @@ exports.postFeedback = async (req, res, next) => {
             const author = authorId && (await prisma.profile.findUnique({ where: { id: authorId }, select: { id: true, fullName: true } }));
             if (!author) return res.status(404).json({ message: 'Person not found' });
             const until = await feedback.snoozeAuthor(me, authorId);
-            invalidateFeed(me);
+            feedService.invalidateFeed(me);
             return res.json({ ok: true, action, authorId, name: author.fullName || '', until });
         }
 
         await feedback.setPostFeedback(me, post.id, POST_ACTIONS[action]);
-        invalidateFeed(me);
+        feedService.invalidateFeed(me);
         return res.json({ ok: true, action, postId: post.id });
     } catch (error) { return next(error); }
 };
@@ -168,7 +197,7 @@ exports.updatePreferences = async (req, res, next) => {
         if (order !== undefined) await feedback.setOrder(me, order);
         if (topics !== undefined) await feedback.setTopics(me, topics.slice(0, 50));
         if (showHidden === true) await feedback.clearHidden(me);
-        invalidateFeed(me);
+        feedService.invalidateFeed(me);
         return res.json(await describePreferences(req.profile));
     } catch (error) { return next(error); }
 };
