@@ -130,11 +130,33 @@ exports.addMessageReact = async (req, res, next) => {
 
 }
 
+// Everything two profiles shared, newest first. Attachments and links are read
+// separately so a chat full of photos cannot push its links out of the answer.
+// Secure messages are left out: their content must only be seen by opening them.
+const SHARED_MEDIA_LIMIT = 200;
+const sharedMedia = async (a, b) => {
+    const find = (match) => prisma.message.findMany({
+        where: { AND: [conversationWhere(a, b), { messageType: { notIn: ['secure', 'call'] } }, match] },
+        select: { id: true, _id: true, senderId: true, message: true, attachment: true, messageType: true, timestamp: true },
+        orderBy: { timestamp: 'desc' },
+        take: SHARED_MEDIA_LIMIT,
+    });
+    const [attachments, links] = await Promise.all([
+        find({ OR: [{ attachment: { startsWith: 'http' } }, { attachment: { startsWith: 'drive-chat:' } }] }),
+        find({ OR: [{ message: { contains: 'http://' } }, { message: { contains: 'https://' } }, { message: { contains: 'www.' } }] }),
+    ]);
+    const byId = new Map([...attachments, ...links].map((row) => [row.id, row]));
+    return [...byId.values()].sort((x, y) => y.timestamp - x.timestamp);
+};
+
 exports.getMedia = async(req,res,next) => {
 
     try {
         const fileUrlRegex = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
         if (!isValidObjectId(req.query.profileId)) return res.status(200).json([]);
+        // ?all=1 (web Shared Media panel): photos, files, private Drive files and
+        // messages with links. Without it the answer stays as older apps expect.
+        if (req.query.all === '1') return res.json(await sharedMedia(viewerId(req), req.query.profileId));
         const candidates = await prisma.message.findMany({
             where: { ...conversationWhere(viewerId(req), req.query.profileId), attachment: { startsWith: 'http' } },
             select: { id: true, _id: true, attachment: true, timestamp: true },
