@@ -482,6 +482,92 @@ test('an expression is never sent to someone who is not a connect', async () => 
     assert.equal(leaked, false);
 });
 
+// ── live expression: shown on opening the chat, cleared when it ends ─────
+const chatRoom = [A, B].sort().join('_');
+// Every emotion_change this socket gets, in order.
+const moodsOf = (socket) => {
+    const seen = [];
+    socket.on('emotion_change', (data) => seen.push(data));
+    return seen;
+};
+const labels = (moods) => moods.map((mood) => mood.emotionText);
+
+test('a friend who opens the chat later sees the current expression at once', async () => {
+    db.connects = [{ profile: A, connect: B }];
+    const sender = await connect(A);
+    sender.emit('joinRoom', chatRoom);
+    await emotion(sender, expression('Smiling', '😄'));
+
+    const late = await connect(B);
+    const seen = moodsOf(late);
+    late.emit('joinRoom', chatRoom);
+    await sleep(120);
+    assert.deepEqual(labels(seen), ['Smiling']);
+    assert.equal(seen[0].profileId, A);
+
+    // Only for the two of them, and never back to the sender.
+    const own = moodsOf(sender);
+    sender.emit('joinRoom', chatRoom);
+    const stranger = await connect(C);
+    const strangerSaw = moodsOf(stranger);
+    stranger.emit('joinRoom', chatRoom);
+    stranger.emit('joinRoom', [A, C].sort().join('_'));
+    await sleep(120);
+    assert.deepEqual(own, []);
+    assert.deepEqual(strangerSaw, []);
+
+    // The camera goes off while the chat stays open.
+    sender.emit('emotion_stop', { connectId: B });
+    await sleep(80);
+    assert.deepEqual(labels(seen), ['Smiling', '']);
+    assert.equal(seen[1].emotion, '');
+    assert.equal(seen[1].emoji, '');
+    assert.equal(seen[1].ended, true);
+    const later = moodsOf(late);
+    late.emit('joinRoom', chatRoom);
+    await sleep(80);
+    assert.deepEqual(later, [], 'nothing is live any more');
+});
+
+test('leaving the chat takes the expression away, re-joining at once does not', async () => {
+    db.connects = [{ profile: A, connect: B }];
+    const sender = await connect(A);
+    const friend = await connect(B);
+    const seen = moodsOf(friend);
+    sender.emit('joinRoom', chatRoom);
+    await emotion(sender, expression('Sad', '😢'));
+
+    sender.emit('leaveRoom', chatRoom);
+    sender.emit('joinRoom', chatRoom);
+    await sleep(2300);
+    assert.deepEqual(labels(seen), ['Sad']);
+
+    sender.emit('leaveRoom', chatRoom);
+    // A last change that was still on its way does not bring it back for good.
+    await emotion(sender, expression('Angry', '😠'));
+    await sleep(2300);
+    assert.deepEqual(labels(seen), ['Sad', 'Angry', '']);
+});
+
+test('only the device that shares can end the sharing', async () => {
+    db.connects = [{ profile: A, connect: B }];
+    const phone = await connect(A);
+    const laptop = await connect(A);
+    const friend = await connect(B);
+    const seen = moodsOf(friend);
+    phone.emit('joinRoom', chatRoom);
+    laptop.emit('joinRoom', chatRoom);
+    await emotion(phone, expression('Laughing', '😂'));
+    laptop.emit('emotion_stop', { connectId: B });
+    laptop.emit('emotion_stop');
+    laptop.emit('emotion_stop', null);
+    await sleep(80);
+    assert.deepEqual(labels(seen), ['Laughing']);
+    phone.emit('presence:away');
+    await sleep(2300);
+    assert.deepEqual(labels(seen), ['Laughing', '']);
+});
+
 // ── live voice (background start by push) ──────────────────────────────
 const room = [A, B].sort().join('_');
 const pushesOfType = (type) => dataPushes.filter((push) => push.data.type === type);

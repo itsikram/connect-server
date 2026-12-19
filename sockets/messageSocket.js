@@ -26,6 +26,7 @@ const {
 const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
 const { findConversationPage, latestMessageIdsByPeer } = require("../utils/conversationPage");
 const { createConnectCache, createThrottledWriter } = require("../utils/emotionRelay");
+const { createLiveMoods } = require("../utils/liveMoods");
 
 // Message rows with `parent` populated (Mongoose .populate("parent")).
 const findMessageWithParent = async (where) =>
@@ -91,7 +92,25 @@ const emotionProfileWriter = createThrottledWriter({
     console.error("Failed to persist emotion profile:", senderId, error?.message || error),
 });
 
+// The expressions being shared right now (see utils/liveMoods.js). An empty
+// emotion tells the friend that sharing ended; the apps already clear on it.
+let liveMoodsIo = null;
+const liveMoods = createLiveMoods({
+  onEnd: (from, to) => {
+    liveMoodsIo?.to(to).emit("emotion_change", {
+      profileId: from,
+      emotion: "",
+      emotionText: "",
+      emoji: "",
+      expression: "none",
+      ended: true,
+      timestamp: new Date(),
+    });
+  },
+});
+
 module.exports = function messageSocket(io, socket, profileId) {
+  liveMoodsIo = io;
   const me = String(profileId || "");
   // Chat rooms are the sorted pair of the two profile ids ("a_b"). A socket
   // may only join or read a room it is part of; anything else let any user
@@ -151,12 +170,39 @@ module.exports = function messageSocket(io, socket, profileId) {
   socket.on("joinRoom", (roomId) => {
     if (!isOwnChatRoom(roomId)) return;
     socket.join(roomId);
+    const peer = peerOfRoom(roomId);
+    if (!peer) return;
+    liveMoods.joined(me, peer, socket.id);
+    showLiveMoodOf(peer);
   });
 
   socket.on("leaveRoom", (roomId) => {
     if (typeof roomId !== "string" || roomId === me) return;
     socket.leave(roomId);
+    const peer = peerOfRoom(roomId);
+    if (peer) liveMoods.left(me, peer, socket.id);
   });
+
+  // The friend whose chat was just opened may be sharing their expression:
+  // show it now, not when their face changes next.
+  async function showLiveMoodOf(peer) {
+    if (!liveMoods.get(peer, me)) return;
+    try {
+      const connectSet = await emotionConnectCache.get(peer, { mustInclude: [me] });
+      const mood = liveMoods.get(peer, me);
+      if (mood && connectSet.has(me)) socket.emit("emotion_change", mood);
+    } catch (error) {
+      console.error("Live expression on open failed:", peer, error?.message || error);
+    }
+  }
+
+  // Camera off (a call, the setting, a hidden tab) while the chat stays open.
+  socket.on("emotion_stop", (payload) => {
+    const connectId = payload?.connectId;
+    if (me && isValidObjectId(connectId)) liveMoods.stop(me, String(connectId), socket.id);
+  });
+  socket.on("presence:away", () => liveMoods.away(socket.id));
+  socket.on("disconnect", () => liveMoods.disconnected(socket.id));
 
   socket.on("fetchMessages", async () => {
     let profileContacts = [];
@@ -854,6 +900,16 @@ module.exports = function messageSocket(io, socket, profileId) {
           socketIds,
         };
       });
+
+      // Remembered for a friend who opens this chat a moment later. Only for
+      // an open chat with one friend: a broadcast has no chat to leave.
+      if (requested.length) {
+        targets.forEach((toId) => {
+          liveMoods.set(me, toId, socket.id, data);
+          // The last one of a chat that was just closed must not stay.
+          if (!socket.rooms.has(roomWith(toId))) liveMoods.left(me, toId, socket.id);
+        });
+      }
 
       targets.forEach((toId) => {
         try {
