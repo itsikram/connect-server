@@ -36,7 +36,7 @@
     "test:speech": "node --test speech/speechWsServer.test.js",
     "test:media": "node --test Routes/mediaRoutes.test.js",
     "test:audio-only": "node --test utils/audioOnly.test.js",
-    "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js"
+    "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js"
   },
   "keywords": [],
   "author": "",

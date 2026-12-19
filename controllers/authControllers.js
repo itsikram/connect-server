@@ -6,6 +6,7 @@ const { signSession } = require('../utils/sessionToken');
 const { OAuth2Client } = require('google-auth-library');
 const crypto = require('crypto');
 const deleteUserData = require('../utils/deleteUserData')
+const { connectNewProfile } = require('../utils/officialConnect')
 const sendEmailNotification = require('../utils/sendEmailNotification');
 const { getFaceServiceConfig } = require('../utils/faceServiceSync');
 const { getFaceApiUrl, isBridgeEnabled } = require('../sockets/expressionBridge');
@@ -330,6 +331,7 @@ exports.signUp = async (req, res, next) => {
             })
 
             if (profile) {
+                await connectNewProfile(profile.id)
 
                 let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id } })
 
@@ -884,6 +886,8 @@ exports.googleSignIn = async (req, res, next) => {
             } });
 
             if (profile) {
+                await connectNewProfile(profile.id);
+
                 // Update user with profile reference
                 let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id } });
 

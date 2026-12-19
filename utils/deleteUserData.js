@@ -2,6 +2,7 @@ const { Prisma, prisma, pluck } = require('./db')
 const { deleteCloudinaryResources } = require('./cloudinaryCleanup')
 const { deleteSecureContent } = require('./secureMessages')
 const feedFeedback = require('../services/feed/feedbackStore')
+const officialConnect = require('./officialConnect')
 
 /**
  * Removes a profile, its user and every row that belongs to them, including
@@ -37,6 +38,7 @@ const deleteUserData = async (profileId) => {
     // The feed's table is created on first use; leave it out if that never
     // happened and it cannot be created now.
     const hasFeedTable = await feedFeedback.ensureTable().then(() => true, () => false)
+    const hasOfficialTable = await officialConnect.ensureTable().then(() => true, () => false)
 
     const own = { profile: profileId }
     const byUser = { user: profileId }
@@ -79,6 +81,7 @@ const deleteUserData = async (profileId) => {
         prisma.faceEncoding.deleteMany({ where: own }),
         prisma.userInterestProfile.deleteMany({ where: own }),
         ...(hasFeedTable ? [feedFeedback.deletesForProfile(profileId, postIds)] : []),
+        ...(hasOfficialTable ? [prisma.officialConnect.deleteMany({ where: { id: profileId } })] : []),
         prisma.aIChat.deleteMany({ where: byUser }),
         prisma.calendarEvent.deleteMany({ where: byUser }),
         prisma.flashcard.deleteMany({ where: byUser }),

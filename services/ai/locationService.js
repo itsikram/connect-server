@@ -177,26 +177,13 @@ async function getConnectsLocations(
     });
   }
 
-  // Check if user has connects
-  if (!userProfile.connects || userProfile.connects.length === 0) {
-    return {
-      success: true,
-      message: translate("noConnectsFound", lang),
-      connects: [],
-      summary: {
-        total: 0,
-        nearby: 0,
-        withLocation: 0,
-      },
-    };
-  }
-
-  // Fetch connects with their location data
-  const connectIds = userProfile.connects.map(toId).filter(Boolean);
+  // Fetch connects with their location data (the official account, everyone's
+  // connect, is not a person to find on a map)
+  const connectIds = (userProfile.connects || []).map(toId).filter(Boolean);
   const ownId = toId(userProfile);
-  const connectsData = populated(
+  const connectsData = !connectIds.length ? [] : populated(
     await prisma.profile.findMany({
-      where: { id: { in: connectIds } },
+      where: { id: { in: connectIds }, isOfficial: false },
       select: {
         id: true,
         fullName: true,
@@ -212,6 +199,18 @@ async function getConnectsLocations(
     }),
     "user",
   );
+  if (!connectsData.length) {
+    return {
+      success: true,
+      message: translate("noConnectsFound", lang),
+      connects: [],
+      summary: {
+        total: 0,
+        nearby: 0,
+        withLocation: 0,
+      },
+    };
+  }
   const hidden = await locationHiddenIds(connectIds);
   connectsData.forEach((connect) => {
     if (hidden.has(String(connect.id))) connect.lastLocation = null;
@@ -327,10 +326,10 @@ async function getConnectsLocations(
 
   // Generate summary
   const summary = {
-    total: userProfile.connects.length,
+    total: connectsData.length,
     nearby: connectsNearby,
     withLocation: connectsWithLocation,
-    withoutLocation: userProfile.connects.length - connectsWithLocation,
+    withoutLocation: connectsData.length - connectsWithLocation,
     radius: radiusKm,
   };
 

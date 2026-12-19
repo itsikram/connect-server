@@ -7,10 +7,20 @@ const OFFICIAL_EMAIL =
 const OFFICIAL_USERNAME = process.env.CONNECT_OFFICIAL_USERNAME || "connect";
 
 let cachedOfficial = null;
+let pending = null;
 
+/** The official profile, made on first use. Callers at the same time share one lookup. */
 const ensureOfficialAccount = async () => {
   if (cachedOfficial?._id) return cachedOfficial;
+  if (!pending) {
+    pending = findOrCreateOfficial().finally(() => {
+      pending = null;
+    });
+  }
+  return pending;
+};
 
+const findOrCreateOfficial = async () => {
   let profile = await prisma.profile.findFirst({ where: { isOfficial: true } });
   if (profile) {
     cachedOfficial = profile;

@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { prisma } = require('../../utils/db');
 const cache = require('../../utils/cache');
 const { CONTENT_TAGS } = require('../../utils/cacheResponse');
+const { officialIds } = require('../../utils/officialConnect');
 const { profileArgs, commentInclude, postInclude, shapePost, audienceWhere, publicWhere } = require('../contentShape');
 const { rankFeed, recentFeed } = require('./ranker');
 const { explain } = require('./explain');
@@ -54,12 +55,6 @@ const loadCounts = async (ids) => {
     return { reacts: tally(reacts), comments: tally(comments), shares: tally(shares) };
 };
 
-const OFFICIAL_TTL_MS = 10 * 60 * 1000;
-const officialIds = () =>
-    cache.wrap('feed:official', OFFICIAL_TTL_MS, [], async () =>
-        new Set((await prisma.profile.findMany({ where: { isOfficial: true }, select: { id: true } })).map((row) => String(row.id))),
-    );
-
 /** A pool row and what is known about it -> the plain post ranker.rankFeed reads. */
 const toCandidate = (row, facts, counts, official) => {
     const id = String(row.id);
@@ -99,16 +94,19 @@ const mayRefresh = (profileId) => {
 const buildVisit = async ({ profile, lists, prefs }) => {
     const me = String(profile._id);
     const where = audienceWhere(me, lists);
-    const circle = [...new Set([me, ...lists.connects.map(String)])].slice(0, CIRCLE_MAX);
+    // Everyone is connected with the official account, so it says nothing about
+    // who this person knows: it has its own place in the ranking.
+    const official = await officialIds();
+    const connects = lists.connects.map(String).filter((id) => !official.has(id));
+    const circle = [...new Set([me, ...connects])].slice(0, CIRCLE_MAX);
     const from = (authors) => readPool({ AND: [where, { author: { in: authors } }] }, CIRCLE_POSTS);
 
     // The newest posts they may see, plus the newest from their own circle so
     // a busy public feed cannot push connects out.
-    const [taste, fromAll, fromCircle, official] = await Promise.all([
+    const [taste, fromAll, fromCircle] = await Promise.all([
         loadTaste(profile, prefs),
         readPool(where, PUBLIC_POSTS),
         from(circle),
-        officialIds(),
     ]);
     const known = new Set(circle);
     const followed = [...taste.following].filter((id) => !known.has(id)).slice(0, CIRCLE_MAX);
@@ -124,7 +122,7 @@ const buildVisit = async ({ profile, lists, prefs }) => {
     const [facts, counts, signals] = await Promise.all([
         factsFor(rows),
         loadCounts(light.map((post) => post.id)),
-        loadSignals({ profileId: me, posts: light, connects: lists.connects, taste }),
+        loadSignals({ profileId: me, posts: light, connects, taste }),
     ]);
     const posts = rows.map((row) => toCandidate(row, facts.get(String(row.id)), counts, official));
 
@@ -132,7 +130,7 @@ const buildVisit = async ({ profile, lists, prefs }) => {
     const viewer = {
         ...taste,
         ...signals,
-        connects: new Set(lists.connects.map(String)),
+        connects: new Set(connects),
         hidden,
         snoozed: new Set(prefs.snoozed.keys()),
     };

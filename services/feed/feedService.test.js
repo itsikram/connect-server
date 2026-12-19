@@ -41,6 +41,22 @@ test('a connect comes first, then the official account, then a stranger; each sa
     assert.equal(third.feedContext.why.length, 1);
 });
 
+test('being connected with the official account, as everyone is, leaves the feed as it was', async () => {
+    const data = {
+        profiles: people,
+        posts: [post('s1', 'stranger', 2), post('f1', 'friend', 3), post('o1', 'official', 4), post('o2', 'official', 1)],
+        // The stranger and I share only the official account.
+        connects: [['me', 'friend'], ['me', 'official'], ['stranger', 'official']].map(([profile, connect]) => ({ profile, connect })),
+    };
+    useDb(data);
+    const before = await feed();
+    useDb(data);
+    const after = await feed({ lists: lists(['friend', 'official']) });
+    assert.deepEqual(ids(after), ids(before));
+    const why = (page) => page.posts.map((item) => item.feedContext.why.map((line) => line.text));
+    assert.deepEqual(why(after), why(before));
+});
+
 test('reactions and comments on a post count, read by post id', async () => {
     useDb({
         profiles: people,

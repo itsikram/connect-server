@@ -4,7 +4,7 @@
  */
 
 const { prisma } = require("../utils/db");
-const { findProfileWithGraph } = require("../utils/profileGraph");
+const { findProfileWithGraph, LISTED_CONNECTS } = require("../utils/profileGraph");
 
 /** Profile with its graph arrays (connects as ids), as Profile.findById returned. */
 const loadProfile = (profileId) => findProfileWithGraph({ id: String(profileId) });
@@ -211,6 +211,8 @@ exports.getChatConnectsList = async (req, res, next) => {
       select: {
         id: true,
         connects: {
+          // People only: not the official account, and not its list of everyone.
+          where: { ...LISTED_CONNECTS, connectDoc: { isOfficial: false } },
           orderBy: { createdAt: "asc" },
           select: {
             connectDoc: {

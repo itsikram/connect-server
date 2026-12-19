@@ -1,5 +1,6 @@
 const { prisma } = require("../utils/db");
 const { graphIds } = require("../utils/profileGraph");
+const { withoutOfficial } = require("../utils/officialConnect");
 const { audienceLists } = require("../services/contentShape");
 
 exports.getDigest = async (req, res, next) => {
@@ -14,7 +15,7 @@ exports.getDigest = async (req, res, next) => {
 
     const me = String(profileId);
     // Everything except the connects' top post is independent: one round trip.
-    const [connectsList, pendingConnectReqs, myPosts, notesThisWeek, upcomingEvents] = await Promise.all([
+    const [allConnects, pendingConnectReqs, myPosts, notesThisWeek, upcomingEvents] = await Promise.all([
       graphIds.connects(me),
       prisma.connectRequest.count({ where: { profile: me } }),
       prisma.post.findMany({
@@ -40,6 +41,8 @@ exports.getDigest = async (req, res, next) => {
     const reactsReceived = myPosts.reduce((n, post) => n + post._count.reacts, 0);
     const commentsReceived = myPosts.reduce((n, post) => n + post._count.comments, 0);
 
+    // People only: the official account's daily posts would always be on top.
+    const connectsList = await withoutOfficial(allConnects);
     const { hidden } = await audienceLists({ _id: me, connects: connectsList });
     const visibleConnects = connectsList.filter((id) => !hidden.includes(String(id)));
     const topConnectPost = visibleConnects.length

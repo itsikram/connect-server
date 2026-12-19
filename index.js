@@ -56,6 +56,7 @@ const admin = require("firebase-admin");
 const fs = require("fs");
 const { startUnseenMessageReminderWorker } = require("./utils/unseenMessageReminderWorker");
 const { startDailyPromptWorker } = require("./utils/dailyPromptWorker");
+const { startOfficialConnectWorker } = require("./utils/officialConnect");
 const { startFitnessReminderWorker } = require("./utils/fitnessReminderWorker");
 const { startTaskReminderWorker } = require("./utils/taskReminderWorker");
 const { startAiAutoPostWorker } = require("./utils/aiAutoPostWorker");
@@ -1112,6 +1113,8 @@ connectMySQL().then((ready) => {
   if (runWorkers()) {
     startUnseenMessageReminderWorker();
     startDailyPromptWorker();
+    // Every profile has the official account as a connect.
+    startOfficialConnectWorker();
     startFitnessReminderWorker();
     startTaskReminderWorker();
     startAiAutoPostWorker();

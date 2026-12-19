@@ -5,6 +5,7 @@ const feedService = require('../services/feed/feedService');
 const feedback = require('../services/feed/feedbackStore');
 const { loadTaste } = require('../services/feed/viewerContext');
 const { topicList, topicLabel } = require('../services/feed/topics');
+const { withoutOfficial } = require('../utils/officialConnect');
 
 const pageOf = (query) => Math.max(Number(query.page) || 1, 1);
 const limitOf = (query) => Math.min(Math.max(Number(query.limit) || 10, 1), 40);
@@ -23,7 +24,7 @@ const plainFeedPage = async (req, lists) => {
         limit: limitOf(req.query),
         filter: audienceWhere(req.profile._id, lists),
         fallbackFilter: publicWhere(lists),
-        context: { profileId: req.profile._id, connects: lists.connects },
+        context: { profileId: req.profile._id, connects: await withoutOfficial(lists.connects) },
     });
     return { posts: result.items, hasMore: result.hasMore, coldStart: false, fallback: true };
 };
@@ -71,7 +72,7 @@ exports.getRankedWatches = async (req, res, next) => {
             limit,
             filter: audienceWhere(req.profile._id, lists),
             fallbackFilter: publicWhere(lists),
-            context: { profileId: req.profile._id, connects: lists.connects },
+            context: { profileId: req.profile._id, connects: await withoutOfficial(lists.connects) },
         });
         return res.json({
             watches: result.items,

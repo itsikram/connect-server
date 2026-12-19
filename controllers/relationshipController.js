@@ -3,6 +3,7 @@ const {
   findProfileWithGraph,
   graphIds,
   shapeProfile,
+  LISTED_CONNECTS,
   GRAPH_INCLUDE,
   PRIVATE_OMIT,
   CONNECT_PUBLIC_SELECT,
@@ -20,6 +21,8 @@ const { getUserPrefs, getProfileEmail } = require("../utils/notificationPrefs");
 const checkIsActive = require("../utils/checkIsActive.js");
 const { asId, idsMatch, listHasId } = require("../utils/ids");
 const { normalizeVisibility } = require("../utils/settingVisibility");
+const { withoutOfficial, connectWithOfficial } = require("../utils/officialConnect");
+const { ensureOfficialAccount } = require("../utils/connectOfficialAccount");
 
 const normalizeRelationTypes = (value) => {
   const values = Array.isArray(value) ? value : [value];
@@ -95,13 +98,30 @@ exports.postConnectReq = async (req, res, next) => {
     }
     profile = asId(profile);
     const relationTypes = normalizeRelationTypes(req.body.relationTypes || req.body.relationType);
+    let io = req.app.get("io");
+
+    // The official account takes no requests: whoever left it is back at once.
+    const me = String(req.profile._id);
+    if (profile && !idsMatch(profile, me) && idsMatch(profile, (await ensureOfficialAccount()).id)) {
+      const [connected] = await connectWithOfficial([me]);
+      if (!connected) {
+        return res.status(403).json({ message: "Unblock this account to connect with it" });
+      }
+      emitRelationshipUpdate(io, me, me, profile, "connects");
+      return res.json({
+        success: true,
+        alreadyConnect: true,
+        message: "Connected",
+        myProfile: { _id: me, connects: await graphIds.connects(me) },
+      });
+    }
+
     if (!relationTypes.length) {
       return res.status(400).json({ message: "At least one relationship type is required" });
     }
     if (!profile || !isValidId(profile)) {
       return res.status(400).json({ message: "Invalid or missing profile id" });
     }
-    let io = req.app.get("io");
 
     let myProfile = await loadGraphProfile(req.profile._id);
     if (!myProfile) {
@@ -162,7 +182,8 @@ exports.postConnectReq = async (req, res, next) => {
         graphIds.connects(connectProfile.id),
         graphIds.connects(myProfile._id),
       ]);
-      const mine = new Set(myConnects.map(String));
+      // Everyone has the official account in common; that opens no doors.
+      const mine = new Set((await withoutOfficial(myConnects)).map(String));
       if (!theirConnects.some((id) => mine.has(String(id)))) {
         return res.status(403).json({
           message: "Only connects of their connects can send this person a request",
@@ -458,12 +479,13 @@ exports.getProfileConnect = async (req, res, next) => {
     }
 
     const connectRows = await prisma.profileConnect.findMany({
-      where: { profile: String(profileId) },
+      where: { profile: String(profileId), ...LISTED_CONNECTS },
       orderBy: { createdAt: "asc" },
       select: {
         connectDoc: {
           select: {
             id: true,
+            isOfficial: true,
             profilePic: true,
             fullName: true,
             displayName: true,
@@ -526,6 +548,8 @@ exports.getProfileSuggetions = async (req, res, next) => {
       await prisma.profile.findMany({
         where: {
           id: { notIn: excluded },
+          // connected with everyone by default; who left it needs no reminder
+          isOfficial: false,
           // and nobody who blocked me
           blockedUsers: { none: { blocked: myId } },
         },

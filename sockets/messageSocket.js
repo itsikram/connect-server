@@ -77,8 +77,9 @@ const findReplyParent = async (parent, a, b) =>
 const emotionConnectCache = createConnectCache({
   load: async (senderId) => {
     if (!isValidObjectId(senderId)) return [];
+    // The official account is everyone's connect; expressions are for people.
     const rows = await prisma.profileConnect.findMany({
-      where: { profile: String(senderId) },
+      where: { profile: String(senderId), connectDoc: { isOfficial: false } },
       select: { connect: true },
     });
     return rows.map((row) => row.connect);

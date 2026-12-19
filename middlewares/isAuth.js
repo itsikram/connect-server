@@ -2,6 +2,7 @@ const jwt = require("jsonwebtoken");
 const { prisma, populated, pluck } = require("../utils/db");
 const cache = require("../utils/cache");
 const { jwtVerifyKey } = require("../utils/jwtKey");
+const { LISTED_CONNECTS } = require("../utils/profileGraph");
 
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
 
@@ -15,7 +16,7 @@ const readAuthProfile = async (userId) => {
     where: { user: String(userId) },
     include: {
       userDoc: true,
-      connects: { select: { connect: true } },
+      connects: { where: LISTED_CONNECTS, select: { connect: true } },
       blockedUsers: { select: { blocked: true } },
     },
   });
