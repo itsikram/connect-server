@@ -6,6 +6,7 @@
 const { Prisma } = require('@prisma/client')
 const { prisma, populated, pluck, jsonArray, jsonObject, toId } = require('../utils/db')
 const cache = require('../utils/cache')
+const { LISTED_CONNECTS } = require('../utils/profileGraph')
 const { normalizeVisibility, RESTRICTED_VALUES } = require('../utils/settingVisibility')
 
 // Never send these when a user row is populated onto a profile.
@@ -218,11 +219,12 @@ const authorsHiddenFrom = async (viewerId, viewerConnects = []) => {
     const strangers = connectsOfConnects.filter((id) => id !== me && !mine.has(id))
     if (!strangers.length) return hidden
 
-    // A stranger's posts stay visible when one of their connects is also mine.
+    // A stranger's posts stay visible when one of their connects is also mine
+    // (not counting the official account, which everyone is connected with).
     const shared = mine.size
         ? pluck(
               await prisma.profileConnect.findMany({
-                  where: { profile: { in: strangers }, connect: { in: [...mine] } },
+                  where: { profile: { in: strangers }, connect: { in: [...mine] }, connectDoc: { isOfficial: false } },
                   select: { profile: true },
               }),
               'profile'
@@ -241,7 +243,7 @@ const audienceLists = async (profile) => {
     const listOf = (value) => (Array.isArray(value) ? value.map((item) => toId(item?.connect ?? item?.blocked ?? item)).filter(Boolean) : null)
     let connects = listOf(profile?.connects)
     let blocked = listOf(profile?.blockedUsers)
-    if (!connects && id) connects = pluck(await prisma.profileConnect.findMany({ where: { profile: id }, select: { connect: true } }), 'connect')
+    if (!connects && id) connects = pluck(await prisma.profileConnect.findMany({ where: { profile: id, ...LISTED_CONNECTS }, select: { connect: true } }), 'connect')
     if (!blocked && id) blocked = pluck(await prisma.block.findMany({ where: { profile: id }, select: { blocked: true } }), 'blocked')
     connects = connects || []
     return { connects, blocked: blocked || [], hidden: await authorsHiddenFrom(id, connects) }

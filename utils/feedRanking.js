@@ -5,9 +5,11 @@ const scorePost = (post, { connectIds = new Set(), currentUserId } = {}) => {
   const reacts = Math.min(Array.isArray(post?.reacts) ? post.reacts.length : 0, 50) * 1.2;
   const comments = Math.min(Array.isArray(post?.comments) ? post.comments.length : 0, 40) * 2;
   const authorId = String(post?.author?._id || post?.author || "");
-  const connectBoost = connectIds.has(authorId) ? 12 : 0;
+  // Everyone is connected with the official account: it only gets its own boost.
+  const isOfficial = Boolean(post?.author?.isOfficial);
+  const connectBoost = !isOfficial && connectIds.has(authorId) ? 12 : 0;
   const selfBoost = String(currentUserId) === authorId ? 4 : 0;
-  const officialBoost = post?.author?.isOfficial ? 6 : 0;
+  const officialBoost = isOfficial ? 6 : 0;
   return recency + reacts + comments + connectBoost + selfBoost + officialBoost;
 };
 

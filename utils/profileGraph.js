@@ -26,9 +26,13 @@ const CONNECT_PUBLIC_SELECT = {
   user: true,
 };
 
+// The official account is connected with everyone (utils/officialConnect.js).
+// Its own connect list reads as empty: it would name every user.
+const LISTED_CONNECTS = { profileDoc: { isOfficial: false } };
+
 /** Include block that loads the five graph arrays as id rows. */
 const GRAPH_INCLUDE = {
-  connects: { select: { connect: true }, orderBy: { createdAt: "asc" } },
+  connects: { where: LISTED_CONNECTS, select: { connect: true }, orderBy: { createdAt: "asc" } },
   connectReqs: { select: { requester: true }, orderBy: { createdAt: "asc" } },
   following: { select: { following: true }, orderBy: { createdAt: "asc" } },
   followers: { select: { follower: true }, orderBy: { createdAt: "asc" } },
@@ -70,6 +74,7 @@ async function findProfileWithGraph(where, { userSelect = USER_PUBLIC_SELECT, po
   const include = { ...GRAPH_INCLUDE, userDoc: { select: userSelect } };
   if (populateConnects) {
     include.connects = {
+      where: LISTED_CONNECTS,
       select: {
         connect: true,
         connectDoc: { select: { ...CONNECT_PUBLIC_SELECT, userDoc: { select: USER_PUBLIC_SELECT } } },
@@ -84,7 +89,7 @@ async function findProfileWithGraph(where, { userSelect = USER_PUBLIC_SELECT, po
 /** Id arrays of one graph edge for a profile. */
 const graphIds = {
   connects: async (id) =>
-    pluck(await prisma.profileConnect.findMany({ where: { profile: String(id) }, select: { connect: true }, orderBy: { createdAt: "asc" } }), "connect"),
+    pluck(await prisma.profileConnect.findMany({ where: { profile: String(id), ...LISTED_CONNECTS }, select: { connect: true }, orderBy: { createdAt: "asc" } }), "connect"),
   connectReqs: async (id) =>
     pluck(await prisma.connectRequest.findMany({ where: { profile: String(id) }, select: { requester: true }, orderBy: { createdAt: "asc" } }), "requester"),
   following: async (id) =>
@@ -100,6 +105,7 @@ module.exports = {
   USER_PUBLIC_SELECT,
   USER_OWN_SELECT,
   CONNECT_PUBLIC_SELECT,
+  LISTED_CONNECTS,
   GRAPH_INCLUDE,
   shapeProfile,
   profileWhere,

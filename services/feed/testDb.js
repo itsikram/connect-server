@@ -19,11 +19,17 @@ const OPERATORS = {
     lt: (value, other) => plain(value) < plain(other),
 };
 
-const matches = (row, where) =>
+// `relations`: field -> (row) => the row it points at, for filters like
+// { connectDoc: { isOfficial: false } }.
+const matches = (row, where, relations = {}) =>
     !where ||
     Object.entries(where).every(([key, wanted]) => {
-        if (key === 'AND') return [].concat(wanted).every((part) => matches(row, part));
-        if (key === 'OR') return wanted.some((part) => matches(row, part));
+        if (key === 'AND') return [].concat(wanted).every((part) => matches(row, part, relations));
+        if (key === 'OR') return wanted.some((part) => matches(row, part, relations));
+        if (relations[key]) {
+            const target = relations[key](row);
+            return Boolean(target) && matches(target, wanted);
+        }
         if (wanted === null || typeof wanted !== 'object' || wanted instanceof Date) return same(row[key], wanted);
         return Object.entries(wanted).every(([name, arg]) => {
             if (!OPERATORS[name]) throw new Error(`testDb: "${name}" is not supported (${key})`);
@@ -36,11 +42,11 @@ const withId = (row) => (row && typeof row === 'object' && 'id' in row ? { ...ro
 let made = 0;
 const newId = () => `f${String((made += 1)).padStart(23, '0')}`;
 
-const table = (rows, { unique = [], decorate = (row) => row, model = '' } = {}) => {
+const table = (rows, { unique = [], decorate = (row) => row, model = '', relations } = {}) => {
     const touched = () => model && cache.invalidateModels([model]);
     const keyOf = (row) => unique.map((field) => row[field]).join('|');
     const read = ({ where, orderBy, take, skip, include } = {}) => {
-        let found = rows.filter((row) => matches(row, where));
+        let found = rows.filter((row) => matches(row, where, relations));
         if (orderBy) {
             const [[field, direction]] = Object.entries(orderBy);
             found = found.slice().sort((a, b) => (plain(a[field]) - plain(b[field])) * (direction === 'desc' ? -1 : 1));
@@ -58,7 +64,7 @@ const table = (rows, { unique = [], decorate = (row) => row, model = '' } = {}) 
         groupBy: async ({ by, where }) => {
             const [field] = by;
             const counts = new Map();
-            rows.filter((row) => matches(row, where)).forEach((row) => counts.set(row[field], (counts.get(row[field]) || 0) + 1));
+            rows.filter((row) => matches(row, where, relations)).forEach((row) => counts.set(row[field], (counts.get(row[field]) || 0) + 1));
             return [...counts].map(([value, count]) => ({ [field]: value, _count: { _all: count } }));
         },
         createMany: async ({ data, skipDuplicates }) => {
@@ -95,7 +101,8 @@ const table = (rows, { unique = [], decorate = (row) => row, model = '' } = {}) 
 /**
  * Puts `data` in place of the database and empties every cache.
  * data: { profiles, posts, reacts, comments, shares, views, reports,
- *         connects, follows, relationships, messages, feedback, settings }
+ *         connects, requests, blocks, officialConnects, follows,
+ *         relationships, messages, feedback, settings }
  * Returns the tables, so a test can change rows and look at what was written.
  */
 const useDb = (data = {}) => {
@@ -113,6 +120,10 @@ const useDb = (data = {}) => {
         viewers: [],
         comments: [],
     });
+    const profileOf = (field) => (row) => {
+        const found = profiles.find((profile) => profile.id === row[field]);
+        return found && { isOfficial: false, ...found };
+    };
     const tables = {
         profile: table(profiles),
         post: table(rowsOf('posts'), { decorate: fullPost }),
@@ -121,8 +132,13 @@ const useDb = (data = {}) => {
         postShare: table(shares),
         postViewer: table(rowsOf('views'), { unique: ['post', 'profile'] }),
         report: table(rowsOf('reports')),
-        profileConnect: table(rowsOf('connects')),
-        block: table([]),
+        profileConnect: table(rowsOf('connects'), {
+            unique: ['profile', 'connect'],
+            relations: { profileDoc: profileOf('profile'), connectDoc: profileOf('connect') },
+        }),
+        connectRequest: table(rowsOf('requests')),
+        officialConnect: table(rowsOf('officialConnects'), { unique: ['id'] }),
+        block: table(rowsOf('blocks')),
         follow: table(rowsOf('follows')),
         relationship: table(rowsOf('relationships')),
         message: table(rowsOf('messages')),

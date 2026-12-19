@@ -13,11 +13,12 @@ const chessSocket = require('./chessSocket');
 const presence = require('./presence');
 const { createSocketAuth } = require('./socketAuth');
 
-// Profile.connects (join table) -> connect profile ids.
+// Profile.connects (join table) -> profile ids of the people who get this
+// person's live location. Not the official account, everyone's connect.
 async function connectIdsOf(profileId) {
     if (!isValidId(profileId)) return [];
     const rows = await prisma.profileConnect.findMany({
-        where: { profile: String(profileId) },
+        where: { profile: String(profileId), connectDoc: { isOfficial: false } },
         select: { connect: true },
     });
     return rows.map((row) => row.connect);

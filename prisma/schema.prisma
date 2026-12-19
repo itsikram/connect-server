@@ -855,6 +855,16 @@ model UserInterestProfile {
   @@map("userinterestprofiles")
 }
 
+/// Profiles that were given the official account as a connect (one row each,
+/// `id` = profile id), so leaving it is respected: utils/officialConnect.js.
+/// The table is created on first use, so live databases need no migration.
+model OfficialConnect {
+  id        String   @id @db.VarChar(32)
+  createdAt DateTime @default(now())
+
+  @@map("officialconnects")
+}
+
 // What a person told the home feed (services/feed/feedbackStore.js): posts to
 // see more or fewer of, people snoozed, topics picked, and the feed order.
 // The table is created on first use, so live databases need no migration.
