@@ -568,35 +568,25 @@ test('only the device that shares can end the sharing', async () => {
     assert.deepEqual(labels(seen), ['Laughing', '']);
 });
 
-// ── live voice (background start by push) ──────────────────────────────
-const room = [A, B].sort().join('_');
-const pushesOfType = (type) => dataPushes.filter((push) => push.data.type === type);
-
-test('live voice start and stop also reach the friend by data push', async () => {
+// ── live voice (removed) ───────────────────────────────────────────────
+// Old apps and open web pages can still send these events. Nothing reaches
+// the friend and no push is sent; the sender is told it ended, so an old app
+// closes its live voice instead of waiting with the microphone open.
+test('live voice is gone: its events reach nobody and send no push', async () => {
+    const room = [A, B].sort().join('_');
     dataPushes.length = 0;
-    const started = once(bob, 'live-voice-start');
+    const heard = [];
+    const onStart = (data) => heard.push(['start', data]);
+    const onStop = (data) => heard.push(['stop', data]);
+    bob.on('live-voice-start', onStart);
+    bob.on('live-voice-stop', onStop);
+    const closed = once(alice, 'live-voice-stop');
     alice.emit('live-voice-start', { to: B, channelName: room });
-    const relayed = await started;
-    assert.equal(relayed.from, A);
-    await sleep(QUERY_DELAY_MS * 3);
-    const [startPush] = pushesOfType('live_voice_start');
-    assert.equal(startPush.profileId, B);
-    assert.equal(startPush.data.from, A);
-    assert.equal(startPush.data.channelName, room);
-
-    // A stop with only the room still finds the friend to push to.
-    alice.emit('live-voice-stop', { channelName: room });
-    await sleep(QUERY_DELAY_MS * 3);
-    const [stopPush] = pushesOfType('live_voice_stop');
-    assert.equal(stopPush.profileId, B);
-    assert.equal(stopPush.data.channelName, room);
-});
-
-test("live voice in someone else's room is never pushed", async () => {
-    dataPushes.length = 0;
-    const other = [B, 'e'.repeat(24)].sort().join('_');
-    alice.emit('live-voice-start', { to: B, channelName: other });
-    alice.emit('live-voice-stop', { channelName: other });
+    assert.deepEqual(await closed, { from: B, channelName: room });
+    alice.emit('live-voice-stop', { to: B, channelName: room });
     await sleep(QUERY_DELAY_MS * 4);
+    bob.off('live-voice-start', onStart);
+    bob.off('live-voice-stop', onStop);
+    assert.deepEqual(heard, []);
     assert.deepEqual(dataPushes, []);
 });
