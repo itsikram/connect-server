@@ -1,4 +1,5 @@
 const { prisma } = require('../utils/db')
+const { ensureOfficialAccount } = require('../utils/connectOfficialAccount')
 
 const REPORT_REASONS = [
     'Spam',
@@ -100,7 +101,7 @@ exports.reportProfile = async (req, res, next) => {
             return res.status(404).json({ message: 'Profile not found' })
         }
 
-        if (String(profile._id) === String(reporterId)) {
+        if (String(profile.id) === String(reporterId)) {
             return res.status(400).json({ message: 'You cannot report your own profile' })
         }
 
@@ -130,6 +131,76 @@ exports.reportProfile = async (req, res, next) => {
             message: 'Thanks. Your report was submitted.',
             report,
         })
+    } catch (error) {
+        next(error)
+    }
+}
+
+// What can be reported besides posts and profiles. A report about one of these
+// is kept as a report about the person who made it, with what it was in
+// `details`, so the admin's "Reported profiles" list shows it as it is.
+const CONTENT_KINDS = {
+    comment: 'Comment',
+    story: 'Story',
+    watch: 'Video',
+    message: 'Chat message',
+    ai: 'AI answer',
+}
+
+exports.reportContent = async (req, res, next) => {
+    try {
+        const reporterId = String(req.profile._id)
+        const { kind, contentId } = req.body
+        const reason = normalizeReason(req.body.reason)
+        const label = Object.hasOwn(CONTENT_KINDS, String(kind)) ? CONTENT_KINDS[kind] : null
+
+        if (!label) {
+            return res.status(400).json({ message: 'This cannot be reported' })
+        }
+        const reasonError = validateReason(reason)
+        if (reasonError) {
+            return res.status(400).json({ message: reasonError })
+        }
+
+        // Nobody wrote an AI answer: those reports belong to Connect itself.
+        const targetProfile = String(
+            (kind === 'ai' ? (await ensureOfficialAccount())?.id : req.body.profileId) || '',
+        )
+        if (!targetProfile) {
+            return res.status(400).json({ message: 'Profile is required' })
+        }
+        if (targetProfile === reporterId) {
+            return res.status(400).json({ message: `You cannot report your own ${label.toLowerCase()}` })
+        }
+        if (kind !== 'ai' && !(await prisma.profile.findUnique({ where: { id: targetProfile }, select: { id: true } }))) {
+            return res.status(404).json({ message: 'Profile not found' })
+        }
+
+        const id = String(contentId || '').replace(/[^\w-]/g, '').slice(0, 64)
+        const heading = `${label}${id ? ` ${id}` : ''}`
+        const existing = id && await prisma.report.findFirst({
+            where: {
+                type: 'profile',
+                targetProfile,
+                reportedBy: reporterId,
+                status: 'open',
+                details: { startsWith: `${heading}:` },
+            },
+        })
+        if (existing) {
+            return res.status(409).json({ message: `You already reported this ${label.toLowerCase()}` })
+        }
+
+        const report = await prisma.report.create({
+            data: {
+                type: 'profile',
+                targetProfile,
+                reportedBy: reporterId,
+                reason,
+                details: `${heading}: ${normalizeDetails(req.body.details)}`.trim(),
+            },
+        })
+        return res.status(201).json({ message: 'Thanks. Your report was submitted.', report })
     } catch (error) {
         next(error)
     }

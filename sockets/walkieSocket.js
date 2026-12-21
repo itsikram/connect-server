@@ -73,8 +73,19 @@ function iceServers() {
 
 async function areConnects(me, peer) {
     try {
-        const count = await prisma.profileConnect.count({ where: { profile: String(me), connect: String(peer) } });
-        return count > 0;
+        const [connects, blocks] = await Promise.all([
+            prisma.profileConnect.count({ where: { profile: String(me), connect: String(peer) } }),
+            // Blocking someone keeps the connection, but must close the line.
+            prisma.block.count({
+                where: {
+                    OR: [
+                        { profile: String(me), blocked: String(peer) },
+                        { profile: String(peer), blocked: String(me) },
+                    ],
+                },
+            }),
+        ]);
+        return connects > 0 && blocks === 0;
     } catch (_) {
         return false;
     }

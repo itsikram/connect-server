@@ -12,6 +12,8 @@ const { io: connectClient } = require('socket.io-client');
 
 const pushes = [];
 const savedMessages = [];
+// Pairs where one blocked the other, as `${profile}>${blocked}`.
+const blocked = new Set();
 
 const stub = (relPath, exports) => {
     const resolved = require.resolve(path.join(__dirname, relPath));
@@ -23,6 +25,10 @@ stub('../utils/db', {
     populated: (row) => row,
     prisma: {
         profile: { findUnique: async ({ where }) => fakeProfile(where.id) },
+        block: {
+            count: async ({ where }) =>
+                where.OR.filter((row) => blocked.has(`${row.profile}>${row.blocked}`)).length,
+        },
         message: {
             create: async ({ data }) => {
                 const id = `m${savedMessages.length + 1}`;
@@ -540,4 +546,33 @@ test('Accept on a device that kept ringing after another answered: answered_else
 
     caller.emit('audio-call-end', { to: 'b19', channelName });
     await once(calleeWeb, 'audio-call-ended');
+});
+
+test('a blocked person cannot ring, in either direction', async () => {
+    const blocker = await connect('blocker');
+    const caller = await connect('blockedcaller');
+    let rang = 0;
+    blocker.on('incoming-audio-call', () => { rang += 1; });
+    caller.on('incoming-video-call', () => { rang += 1; });
+    blocked.add('blocker>blockedcaller');
+    const pushesBefore = pushes.length;
+
+    const first = once(caller, 'audio-call-rejected');
+    caller.emit('audio-call', { to: 'blocker', channelName: 'block-1' });
+    assert.equal((await first).reason, 'declined');
+
+    const second = once(blocker, 'video-call-rejected');
+    blocker.emit('video-call', { to: 'blockedcaller', channelName: 'block-2' });
+    assert.equal((await second).channelName, 'block-2');
+
+    // Longer than the ring timeout: no missed call may follow either.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.equal(rang, 0);
+    assert.equal(pushes.length, pushesBefore);
+
+    blocked.clear();
+    const rings = once(blocker, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'blocker', channelName: 'block-3' });
+    assert.equal((await rings).from, 'blockedcaller');
+    caller.emit('audio-call-cancel', { to: 'blocker', channelName: 'block-3' });
 });
