@@ -5,6 +5,7 @@ const { notifyNewChatMessage } = require('../utils/chatNotifications')
 const { deliverIfReceiverOnline, markDeliveredWithSeen, markAllSeen } = require('../utils/messageStatus')
 const { senderDisplayName } = require('../utils/messagePreview')
 const { findConversationPage, latestMessageIdsByPeer } = require('../utils/conversationPage')
+const { requestContacts } = require('../utils/requestContacts')
 const presence = require('../sockets/presence')
 const {
     isSecureRequest,
@@ -186,6 +187,9 @@ exports.getChatList = async(req,res,next) => {
         const profileId = viewerId(req);
 
         const profileIdStr = String(profileId);
+        // `requests=1`: people with a pending connect request are in the list
+        // too. Older app versions do not ask, and get connects only.
+        const withRequests = String(req.query.requests || '') === '1';
         // Latest message id per peer (one indexed scan per direction) and the
         // profile's connects don't depend on each other: load them together.
         const [sentIds, receivedIds, myProfileRow] = await Promise.all([
@@ -251,7 +255,15 @@ exports.getChatList = async(req,res,next) => {
             return res.status(400).json({ message: 'Profile Not Found' });
         }
 
-        if (myProfile?.connects == null || myProfile.connects.length === 0) {
+        const requested = withRequests
+            ? await requestContacts(profileIdStr, {
+                connected: new Set(myProfile.connects.map((connect) => String(connect._id))),
+                lastMessages: lastMessagesByPeer,
+            })
+            : [];
+        if (timedOut || res.headersSent) return;
+
+        if (!withRequests && (myProfile?.connects == null || myProfile.connects.length === 0)) {
             clearTimeout(timeout);
             return res.status(200).json({ message: 'No Connects Found' });
         }
@@ -273,17 +285,11 @@ exports.getChatList = async(req,res,next) => {
             };
         });
 
-        // Sort by last message timestamp
-        profileContacts.sort((a, b) => {
-            const aTimestamp = a.messages?.[0]?.timestamp 
-                ? new Date(a.messages[0].timestamp).getTime() 
-                : 0;
-            const bTimestamp = b.messages?.[0]?.timestamp 
-                ? new Date(b.messages[0].timestamp).getTime() 
-                : 0;
-            
-            return bTimestamp - aTimestamp;
-        });
+        // Sort by last message or, without one, by when they asked to connect
+        const timeOf = (contact) =>
+            new Date(contact.messages?.[0]?.timestamp || contact.request?.at || 0).getTime();
+        profileContacts.push(...requested);
+        profileContacts.sort((a, b) => timeOf(b) - timeOf(a));
 
         clearTimeout(timeout);
         return res.status(200).json(profileContacts);
