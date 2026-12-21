@@ -1045,86 +1045,12 @@ module.exports = function messageSocket(io, socket, profileId) {
     }
   });
 
-  // Live voice relays (two-way Agora, auto-connect on the peer). The channel
-  // is always the 1:1 chat room of me and `to` (web and Expo both use it), so
-  // nobody can start or stop a session in someone else's room.
-  socket.on("live-voice-start", async (data) => {
+  // Live voice was removed. An app or page that has not updated yet can still
+  // start it: tell that device it has ended, so it does not sit alone in a
+  // voice channel with its microphone open. Nothing goes to the friend.
+  socket.on("live-voice-start", (data) => {
     const { to, channelName } = data || {};
-    try {
-      if (!to || !channelName) return;
-      if (!isValidObjectId(to) || String(channelName) !== roomWith(to)) return;
-      let callerName = "Connect";
-      try {
-        const myProfileData = isValidObjectId(profileId)
-          ? await prisma.profile.findUnique({
-              where: { id: String(profileId) },
-              select: { fullName: true },
-            })
-          : null;
-        callerName = myProfileData?.fullName || "Connect";
-      } catch (_e) {}
-      const payload = {
-        from: String(profileId),
-        channelName: String(channelName),
-        callerName,
-      };
-      io.to(String(to)).emit("live-voice-start", payload);
-      // Also notify the 1:1 chat room so a peer that is in the conversation
-      // still auto-joins if they are not currently addressed by profile id.
-      io.to(String(channelName)).emit("live-voice-start", payload);
-      // Data-only push too, like speak_message: a phone with the app in the
-      // background, locked or closed has no live socket, and its native FCM
-      // service starts receiving live voice (the app ignores it on screen).
-      sendDataPushToProfile(String(to), {
-        type: "live_voice_start",
-        from: payload.from,
-        channelName: payload.channelName,
-        callerName: payload.callerName,
-        // Shown as-is by app builds older than LiveVoicePush (instead of a
-        // blank "new notification"); the shared id lets the stop replace it.
-        title: payload.callerName,
-        body: "Started live voice",
-        messageId: `live-voice-${payload.channelName}`,
-        priority: "high",
-      }).catch((e) => console.error("FCM live_voice_start send failed:", e?.message || e));
-    } catch (e) {
-      console.error("live-voice-start relay failed:", e?.message || e);
-    }
-  });
-
-  socket.on("live-voice-stop", (data) => {
-    const { to, channelName } = data || {};
-    try {
-      if (!to && !channelName) return;
-      if (channelName && !isOwnChatRoom(String(channelName))) return;
-      if (to && (!isValidObjectId(to) || (channelName && String(channelName) !== roomWith(to)))) return;
-      const payload = {
-        from: profileId,
-        channelName: channelName || null,
-      };
-      if (to) {
-        io.to(String(to)).emit("live-voice-stop", payload);
-      }
-      // Also notify anyone in the 1:1 chat room so the peer still
-      // disconnects if they are not currently addressed by profile id.
-      if (channelName) {
-        io.to(String(channelName)).emit("live-voice-stop", payload);
-      }
-      // Clears a pending background start / "tap to listen" notification.
-      const peer = to || peerOfRoom(String(channelName || ""));
-      if (peer) {
-        sendDataPushToProfile(String(peer), {
-          type: "live_voice_stop",
-          from: String(profileId),
-          channelName: channelName ? String(channelName) : "",
-          title: "Live voice",
-          body: "Live voice ended",
-          messageId: `live-voice-${channelName || roomWith(peer)}`,
-          priority: "high",
-        }).catch((e) => console.error("FCM live_voice_stop send failed:", e?.message || e));
-      }
-    } catch (e) {
-      console.error("live-voice-stop relay failed:", e?.message || e);
-    }
+    if (!isValidObjectId(to) || typeof channelName !== "string") return;
+    socket.emit("live-voice-stop", { from: String(to), channelName });
   });
 };

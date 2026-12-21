@@ -18,9 +18,15 @@ const stub = (relPath, exports) => {
 const CONNECTS = new Set(['a:b', 'b:a', 'a:c', 'c:a']);
 const BLOCKED = new Set();
 const pushes = [];
+let dbDelayMs = 0; // how long the connects check takes
 stub('../utils/db', {
     prisma: {
-        profileConnect: { count: async ({ where }) => (CONNECTS.has(`${where.profile}:${where.connect}`) ? 1 : 0) },
+        profileConnect: {
+            count: async ({ where }) => {
+                if (dbDelayMs) await new Promise((resolve) => setTimeout(resolve, dbDelayMs));
+                return CONNECTS.has(`${where.profile}:${where.connect}`) ? 1 : 0;
+            },
+        },
         block: { count: async ({ where }) => where.OR.filter((row) => BLOCKED.has(`${row.profile}:${row.blocked}`)).length },
         profile: { findUnique: async ({ where }) => ({ id: where.id, fullName: `User ${where.id}`, profilePic: 'p.png' }) },
     },
@@ -196,6 +202,55 @@ test('decline tells the inviter', async () => {
     const declined = once(a, 'walkie:declined');
     b.emit('walkie:decline', { to: 'a' });
     assert.equal((await declined).from, 'b');
+    close(a, b);
+});
+
+test('a leave sent while the join is still being checked leaves nobody behind', async () => {
+    const a = await connect('a');
+    const b = await connect('b');
+    dbDelayMs = 80;
+    try {
+        a.emit('walkie:join', { peerId: 'b' });
+        a.emit('walkie:leave', {});
+        await Promise.all([never(a, 'walkie:joined', 250), never(b, 'walkie:invite', 250)]);
+        assert.equal(walkieSocket.channels.has(walkieSocket.channelIdOf('a', 'b')), false);
+
+        // A join with someone else sent meanwhile wins over the first one.
+        const c = await connect('c');
+        const joined = once(a, 'walkie:joined');
+        a.emit('walkie:join', { peerId: 'b' });
+        a.emit('walkie:join', { peerId: 'c' });
+        assert.equal((await joined).peerId, 'c');
+        await never(a, 'walkie:joined', 200);
+        assert.equal(walkieSocket.channels.has(walkieSocket.channelIdOf('a', 'b')), false);
+        close(c);
+    } finally {
+        dbDelayMs = 0;
+        close(a, b);
+    }
+});
+
+test('a device that joins again makes the others start a new link to it', async () => {
+    const a = await connect('a');
+    const b = await connect('b');
+    const aJoined = once(a, 'walkie:joined');
+    a.emit('walkie:join', { peerId: 'b' });
+    await aJoined;
+    const bJoined = once(b, 'walkie:joined');
+    b.emit('walkie:join', { peerId: 'a' });
+    await bJoined;
+    await once(a, 'walkie:peer-joined').catch(() => {});
+
+    // b's page reloaded on the same socket: it joins again.
+    const order = [];
+    a.on('walkie:peer-left', (p) => order.push(['left', p.socketId]));
+    a.on('walkie:peer-joined', (p) => order.push(['joined', p.socketId]));
+    const again = once(b, 'walkie:joined');
+    b.emit('walkie:join', { peerId: 'a' });
+    assert.deepEqual((await again).members.map((m) => m.socketId), [a.id]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(order, [['left', b.id], ['joined', b.id]]);
+    assert.equal(walkieSocket.channels.get(walkieSocket.channelIdOf('a', 'b')).members.size, 2);
     close(a, b);
 });
 

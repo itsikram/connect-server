@@ -192,6 +192,10 @@ function leave(io, socket) {
 module.exports = function walkieSocket(io, socket, profileId) {
     const me = String(profileId);
     const fail = (code, message) => socket.emit('walkie:error', { code, message });
+    const nextAttempt = () => {
+        socket.data.walkieAttempt = (socket.data.walkieAttempt || 0) + 1;
+        return socket.data.walkieAttempt;
+    };
     const myChannel = () => {
         const id = socket.data?.walkieChannel;
         const channel = id ? channels.get(id) : null;
@@ -216,11 +220,15 @@ module.exports = function walkieSocket(io, socket, profileId) {
             return;
         }
         const peer = String(peerId);
+        // The check below waits on the database. A leave (or a join with someone
+        // else) sent meanwhile must win: without this the device stayed in the
+        // channel as a ghost after a quick open and close.
+        const attempt = nextAttempt();
         if (!(await areConnects(me, peer))) {
-            fail('not_connected', 'You can only use walkie-talkie with your connects.');
+            if (socket.data.walkieAttempt === attempt) fail('not_connected', 'You can only use walkie-talkie with your connects.');
             return;
         }
-        if (!socket.connected) return;
+        if (!socket.connected || socket.data.walkieAttempt !== attempt) return;
         const id = channelIdOf(me, peer);
         if (socket.data.walkieChannel && socket.data.walkieChannel !== id) leave(io, socket);
         let channel = channels.get(id);
@@ -242,13 +250,19 @@ module.exports = function walkieSocket(io, socket, profileId) {
             iceServers: iceServers(),
             peerOnline: roomHasSockets(io, peer),
         });
-        if (!rejoin) emitToMembers(io, channel, 'walkie:peer-joined', { channel: id, socketId: socket.id, profileId: me }, socket.id);
+        // A device that joins again (its page reloaded) starts new voice links,
+        // so the others must drop their old link to it and make a new one too.
+        if (rejoin) emitToMembers(io, channel, 'walkie:peer-left', { channel: id, socketId: socket.id, profileId: me }, socket.id);
+        emitToMembers(io, channel, 'walkie:peer-joined', { channel: id, socketId: socket.id, profileId: me }, socket.id);
         // My other devices can drop their "join?" popup now.
         if (!wasPresent) socket.to(me).emit('walkie:invite-cancel', { channel: id, from: peer });
         if (!peerPresent(channel, peer)) invite(io, channel, me);
     });
 
-    socket.on('walkie:leave', () => leave(io, socket));
+    socket.on('walkie:leave', () => {
+        nextAttempt(); // calls off a join that is still being checked
+        leave(io, socket);
+    });
 
     socket.on('walkie:signal', ({ to, data } = {}) => {
         const channel = myChannel();
