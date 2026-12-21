@@ -461,13 +461,32 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
 
         // Both profiles are looked up once, here, so answering the call can
         // relay "call-accepted" instantly instead of waiting on the database.
-        const [myProfileData, calleeProfileData] = await Promise.all([
+        const [myProfileData, calleeProfileData, blocks] = await Promise.all([
             findCallProfile(me).catch(() => null),
             findCallProfile(calleeId).catch(() => null),
+            // A failed lookup must never stop a call.
+            prisma.block.count({
+                where: {
+                    OR: [
+                        { profile: me, blocked: calleeId },
+                        { profile: calleeId, blocked: me },
+                    ],
+                },
+            }).catch(() => 0),
         ]);
         call.callerInfo = { fullName: myProfileData?.fullName, profilePic: myProfileData?.profilePic };
         call.calleeInfo = { fullName: calleeProfileData?.fullName, profilePic: calleeProfileData?.profilePic };
         if (!isStillRinging()) return;
+        // One of them blocked the other: nobody is rung, and the caller sees
+        // an ordinary declined call.
+        if (blocks > 0) {
+            removeCall(call.channelName);
+            finishedCalls.set(call.channelName, Date.now());
+            socket.emit(`${type}-call-rejected`, {
+                to: calleeId, connectId: calleeId, channelName: call.channelName, reason: 'declined',
+            });
+            return;
+        }
         const callerName = myProfileData?.fullName || 'Someone';
         const callerProfilePic = myProfileData?.profilePic || '';
 

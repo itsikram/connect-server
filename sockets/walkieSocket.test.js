@@ -16,6 +16,7 @@ const stub = (relPath, exports) => {
 };
 // a <-> b and a <-> c are connects; b and c are not.
 const CONNECTS = new Set(['a:b', 'b:a', 'a:c', 'c:a']);
+const BLOCKED = new Set();
 const pushes = [];
 let dbDelayMs = 0; // how long the connects check takes
 stub('../utils/db', {
@@ -26,6 +27,7 @@ stub('../utils/db', {
                 return CONNECTS.has(`${where.profile}:${where.connect}`) ? 1 : 0;
             },
         },
+        block: { count: async ({ where }) => where.OR.filter((row) => BLOCKED.has(`${row.profile}:${row.blocked}`)).length },
         profile: { findUnique: async ({ where }) => ({ id: where.id, fullName: `User ${where.id}`, profilePic: 'p.png' }) },
     },
 });
@@ -140,6 +142,18 @@ test('non-connects and self are refused', async () => {
     b.emit('walkie:join', { peerId: 'b' });
     assert.equal((await once(b, 'walkie:error')).code, 'invalid');
     close(b);
+});
+
+test('a connect who was blocked is refused, in either direction', async () => {
+    const a = await connect('a');
+    const c = await connect('c');
+    BLOCKED.add('a:c');
+    a.emit('walkie:join', { peerId: 'c' });
+    assert.equal((await once(a, 'walkie:error')).code, 'not_connected');
+    c.emit('walkie:join', { peerId: 'a' });
+    assert.equal((await once(c, 'walkie:error')).code, 'not_connected');
+    BLOCKED.clear();
+    close(a, c);
 });
 
 test('signals to sockets outside the channel are dropped', async () => {
