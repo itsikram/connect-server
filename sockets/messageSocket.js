@@ -190,7 +190,9 @@ module.exports = function messageSocket(io, socket, profileId) {
     try {
       const connectSet = await emotionConnectCache.get(peer, { mustInclude: [me] });
       const mood = liveMoods.get(peer, me);
-      if (mood && connectSet.has(me)) socket.emit("emotion_change", mood);
+      // `current`: shown because the chat opened, not a change of their face.
+      // Without it the apps would play it as one (web/src/utils/moodRainbow.js).
+      if (mood && connectSet.has(me)) socket.emit("emotion_change", { ...mood, current: true });
     } catch (error) {
       console.error("Live expression on open failed:", peer, error?.message || error);
     }
