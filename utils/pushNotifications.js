@@ -942,3 +942,84 @@ async function sendChatMessageDataPush(receiverId, payload) {
 module.exports.sendDataPushToTokens = sendDataPushToTokens;
 module.exports.sendDataPushToProfile = sendDataPushToProfile;
 module.exports.sendChatMessageDataPush = sendChatMessageDataPush;
+
+/**
+ * Walkie-talkie: "X wants to talk". Android gets it data-only and at high
+ * priority, so the app's own service receives it while the app is closed: it
+ * joins by itself when `autoJoin` is "1" (the receiver joined with this person
+ * before and left Auto join on), otherwise it shows a notification with Join.
+ * App versions from before that feature draw a data push that has a title as
+ * an ordinary notification. iPhones get a normal alert.
+ * @param {string} profileId who is invited
+ * @param {{ fromId: string, fromName?: string, fromPic?: string, autoJoin?: boolean }} invite
+ */
+async function sendWalkieInvitePush(profileId, invite = {}) {
+  if (!profileId || !invite.fromId) return { successCount: 0, failureCount: 0 };
+  const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
+  const tokens = jsonArray(profile?.deviceTokens).map((t) => String(t || '').trim()).filter(Boolean);
+  if (!tokens.length) return { successCount: 0, failureCount: 0 };
+
+  const name = String(invite.fromName || 'Someone');
+  const title = 'Walkie-talkie';
+  const body = `${name} wants to talk on walkie-talkie`;
+  const imageUrl = resolvePushImageUrl(invite.fromPic) || '';
+  // `from` is a reserved FCM key, so the sender travels as fromId / senderId.
+  const data = forAccount(profile?.id || profileId, {
+    type: 'walkie_invite',
+    fromId: String(invite.fromId),
+    senderId: String(invite.fromId),
+    fromName: name,
+    autoJoin: invite.autoJoin ? '1' : '0',
+    sentAt: String(Date.now()),
+    title,
+    body,
+    ...(imageUrl ? { image: imageUrl } : {}),
+  });
+
+  const expoTokens = tokens.filter(isExpoPushToken);
+  const fcmTokens = tokens.filter((t) => !isExpoPushToken(t));
+  let successCount = 0;
+  let failureCount = 0;
+
+  if (expoTokens.length) {
+    const result = await sendExpoPushBatch(expoTokens.map((to) => ({
+      to, title, body, data, sound: 'default', priority: 'high', channelId: EXPO_DEFAULT_ANDROID_CHANNEL_ID, ttl: 60,
+    })));
+    successCount += result.successCount;
+    failureCount += result.failureCount;
+  }
+  if (!fcmTokens.length) return { successCount, failureCount };
+
+  ensureFirebaseAdminInitialized();
+  if (!admin.apps || admin.apps.length === 0) {
+    return { successCount, failureCount: failureCount + fcmTokens.length };
+  }
+  try {
+    const res = await admin.messaging().sendEachForMulticast({
+      tokens: fcmTokens,
+      data,
+      // An invite that arrives a minute late is of no use.
+      android: { priority: 'high', ttl: 60 * 1000, directBootOk: true },
+      apns: {
+        headers: {
+          'apns-priority': '10',
+          'apns-push-type': 'alert',
+          'apns-expiration': String(Math.floor(Date.now() / 1000) + 60),
+        },
+        payload: { aps: { alert: { title, body }, sound: 'default' } },
+      },
+    });
+    successCount += res.successCount;
+    failureCount += res.failureCount;
+    const invalidTokens = (res.responses || [])
+      .map((r, idx) => (!r.success && isStaleFcmTokenError(r.error) ? fcmTokens[idx] : null))
+      .filter(Boolean);
+    if (invalidTokens.length) await removeStaleDeviceTokens(profileId, invalidTokens);
+  } catch (err) {
+    console.error('FCM walkie invite send error:', err && err.message ? err.message : err);
+    failureCount += fcmTokens.length;
+  }
+  return { successCount, failureCount };
+}
+
+module.exports.sendWalkieInvitePush = sendWalkieInvitePush;

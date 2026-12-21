@@ -1,7 +1,8 @@
 // End-to-end tests for walkie-talkie signalling: real Socket.IO server +
 // clients, database stubbed. Run: node --test sockets/walkieSocket.test.js
 process.env.WALKIE_FLOOR_MAX_MS = '300';
-process.env.WALKIE_INVITE_REPEAT_MS = '0';
+process.env.WALKIE_INVITE_REPEAT_MS = '1';
+process.env.WALKIE_PUSH_REPEAT_MS = '1';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -31,7 +32,21 @@ stub('../utils/db', {
         profile: { findUnique: async ({ where }) => ({ id: where.id, fullName: `User ${where.id}`, profilePic: 'p.png' }) },
     },
 });
-stub('../utils/pushNotifications', { sendPushToProfile: async (id, n) => { pushes.push({ id, n }); } });
+stub('../utils/pushNotifications', { sendWalkieInvitePush: async (id, n) => { pushes.push({ id, n }); } });
+// The memory of first joins: "profile:peer" -> Auto join on/off.
+const JOINS = new Map();
+stub('../utils/walkieJoinStore', {
+    isAutoJoin: async (profile, peer) => JOINS.get(`${profile}:${peer}`) === true,
+    rememberJoin: async (profile, peer) => {
+        const key = `${profile}:${peer}`;
+        if (!JOINS.has(key)) JOINS.set(key, true);
+        return JOINS.get(key);
+    },
+    setAutoJoin: async (profile, peer, on) => { JOINS.set(`${profile}:${peer}`, Boolean(on)); return Boolean(on); },
+});
+// Who is looking at Connect right now (they get no push).
+const FOCUSED = new Set();
+stub('./presence', { isProfileFocused: (id) => FOCUSED.has(String(id)) });
 
 const walkieSocket = require('./walkieSocket');
 
@@ -177,7 +192,8 @@ test('offline peer gets a push, then the invite when they connect', async () => 
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(pushes.length, 1);
     assert.equal(pushes[0].id, 'c');
-    assert.equal(pushes[0].n.data.type, 'walkie_invite');
+    assert.equal(pushes[0].n.fromId, 'a');
+    assert.equal(pushes[0].n.autoJoin, false);
 
     const c = connectClient(url, { query: { profile: 'c' }, transports: ['websocket'], forceNew: true });
     clients.push(c);
@@ -265,4 +281,322 @@ test('ICE servers come from the environment', () => {
     assert.deepEqual(walkieSocket.iceServers(), [{ urls: 'stun:x' }]);
     delete process.env.WALKIE_ICE_SERVERS;
     delete process.env.WALKIE_TURN_URL;
+});
+
+// ---- Auto join ---------------------------------------------------------------
+
+const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+// Also waits until the sockets the test before closed are gone from the server.
+const reset = async () => {
+    for (let i = 0; i < 100 && walkieSocket.channels.size; i += 1) await settle(20);
+    JOINS.clear();
+    FOCUSED.clear();
+    pushes.length = 0;
+};
+// a opens with b, b taps Join; both leave. Afterwards both have joined before.
+// a opens with b; resolves with b's invite (listened for before it is sent).
+const openAB = async (a, b) => {
+    const invited = once(b, 'walkie:invite');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    return invited;
+};
+const firstSession = async (a, b) => {
+    const invite = await openAB(a, b);
+    b.emit('walkie:join', { peerId: 'a' });
+    await once(b, 'walkie:joined');
+    a.emit('walkie:leave', {});
+    b.emit('walkie:leave', {});
+    await settle();
+    return invite;
+};
+
+test('first time people are asked; after the first join the invite says autoJoin', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    const first = await firstSession(a, b);
+    assert.equal(first.autoJoin, false);
+    assert.equal(JOINS.get('b:a'), true);
+    assert.equal(JOINS.get('a:b'), true);
+
+    // A new session: b's device may join by itself, and is let in.
+    const invited = once(b, 'walkie:invite');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    assert.equal((await invited).autoJoin, true);
+    const peerJoined = once(a, 'walkie:peer-joined');
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    const joined = await once(b, 'walkie:joined');
+    assert.equal(joined.autoJoin, true);
+    assert.equal((await peerJoined).profileId, 'b');
+    close(a, b);
+});
+
+test('joining by itself is never remembered as a choice and is refused for first time people', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    // b never joined with a: a device claiming "auto" is turned away.
+    const denied = once(b, 'walkie:auto-denied');
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    assert.deepEqual(await denied, { peerId: 'a', reason: 'off' });
+    assert.equal(JOINS.has('b:a'), false);
+    assert.equal(walkieSocket.channels.get(walkieSocket.channelIdOf('a', 'b')).members.size, 1);
+    close(a, b);
+});
+
+test('the other side cannot turn Auto join on for me', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    // a opens with b many times and sets its own switch: b's stays untouched.
+    const invite = await openAB(a, b);
+    a.emit('walkie:auto-join', { peerId: 'b', on: true });
+    await once(a, 'walkie:auto-join');
+    assert.equal(JOINS.has('b:a'), false);
+    assert.equal(invite.autoJoin, false);
+    a.emit('walkie:leave', {});
+    await settle();
+    assert.equal((await openAB(a, b)).autoJoin, false);
+    close(a, b);
+});
+
+test('someone who left is not pulled back into the same session, a new session joins again', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    await firstSession(a, b);
+
+    await openAB(a, b);
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    await once(b, 'walkie:joined');
+
+    // b leaves; a presses talk again: b is asked, not pulled in.
+    b.emit('walkie:leave', {});
+    await settle();
+    const again = once(b, 'walkie:invite');
+    a.emit('walkie:talk', { talking: true });
+    assert.equal((await again).autoJoin, false);
+    const denied = once(b, 'walkie:auto-denied');
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    assert.equal((await denied).reason, 'left');
+    a.emit('walkie:talk', { talking: false });
+
+    // b may still come back by choice.
+    b.emit('walkie:join', { peerId: 'a' });
+    await once(b, 'walkie:joined');
+
+    // Everyone leaves: the next session joins by itself again.
+    a.emit('walkie:leave', {});
+    b.emit('walkie:leave', {});
+    await settle();
+    const fresh = once(b, 'walkie:invite');
+    a.emit('walkie:join', { peerId: 'b' });
+    assert.equal((await fresh).autoJoin, true);
+    close(a, b);
+});
+
+test('a lost connection or a quiet ending is not a choice to leave', async () => {
+    await reset();
+    const a = await connect('a');
+    let b = await connect('b');
+    await firstSession(a, b);
+    await openAB(a, b);
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    await once(b, 'walkie:joined');
+    b.emit('walkie:leave', { idle: true });
+    await settle();
+    let again = once(b, 'walkie:invite');
+    a.emit('walkie:talk', { talking: true });
+    assert.equal((await again).autoJoin, true);
+    a.emit('walkie:talk', { talking: false });
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    await once(b, 'walkie:joined');
+    b.close();
+    await settle();
+    b = connectClient(url, { query: { profile: 'b' }, transports: ['websocket'], forceNew: true });
+    clients.push(b);
+    assert.equal((await once(b, 'walkie:invite')).autoJoin, true);
+    close(a, b);
+});
+
+test('"Not now" holds for the session', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    await firstSession(a, b);
+    await openAB(a, b);
+    b.emit('walkie:decline', { to: 'a' });
+    await once(a, 'walkie:declined');
+    const again = once(b, 'walkie:invite');
+    a.emit('walkie:talk', { talking: true });
+    assert.equal((await again).autoJoin, false);
+    close(a, b);
+});
+
+test('the switch turns Auto join off and on, for my devices only', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    const b2 = await connect('b');
+    await firstSession(a, b);
+    const told = once(b2, 'walkie:auto-join');
+    b.emit('walkie:auto-join', { peerId: 'a', on: false });
+    assert.deepEqual(await told, { peerId: 'a', on: false });
+    await never(a, 'walkie:auto-join', 80);
+
+    const invited = once(b, 'walkie:invite');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    assert.equal((await invited).autoJoin, false);
+    const denied = once(b, 'walkie:auto-denied');
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    assert.equal((await denied).reason, 'off');
+    // Joining by choice does not switch it back on.
+    b.emit('walkie:join', { peerId: 'a' });
+    assert.equal((await once(b, 'walkie:joined')).autoJoin, false);
+    assert.equal(JOINS.get('b:a'), false);
+
+    // Not connects: the switch is ignored.
+    b.emit('walkie:auto-join', { peerId: 'c', on: true });
+    await settle();
+    assert.equal(JOINS.has('b:c'), false);
+    close(a, b, b2);
+});
+
+test('only one device of a person joins by itself', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    const b2 = await connect('b');
+    await firstSession(a, b);
+    const second = once(b2, 'walkie:invite');
+    await openAB(a, b);
+    await second;
+    const cancelled = once(b2, 'walkie:invite-cancel');
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    await once(b, 'walkie:joined');
+    await cancelled;
+    const denied = once(b2, 'walkie:auto-denied');
+    b2.emit('walkie:join', { peerId: 'a', auto: true });
+    assert.equal((await denied).reason, 'elsewhere');
+    // By choice a second device may still join (as before).
+    b2.emit('walkie:join', { peerId: 'a' });
+    await once(b2, 'walkie:joined');
+    close(a, b, b2);
+});
+
+test('joining by itself needs a live session, connects and no block', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    await firstSession(a, b);
+    // Nobody is there: nothing to join.
+    const ended = once(b, 'walkie:auto-denied');
+    b.emit('walkie:join', { peerId: 'a', auto: true });
+    assert.equal((await ended).reason, 'ended');
+    assert.equal(walkieSocket.channels.has(walkieSocket.channelIdOf('a', 'b')), false);
+
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    BLOCKED.add('b:a');
+    try {
+        b.emit('walkie:join', { peerId: 'a', auto: true });
+        assert.equal((await once(b, 'walkie:error')).code, 'not_connected');
+    } finally {
+        BLOCKED.clear();
+    }
+    CONNECTS.delete('b:a');
+    try {
+        b.emit('walkie:join', { peerId: 'a', auto: true });
+        assert.equal((await once(b, 'walkie:error')).code, 'not_connected');
+    } finally {
+        CONNECTS.add('b:a');
+    }
+    close(a, b);
+});
+
+test('push: sent when they are not looking at Connect, with the autoJoin flag; not when they are', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    await firstSession(a, b);
+    pushes.length = 0;
+
+    // Connected but in the background: push, saying it may join by itself.
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    await settle();
+    assert.equal(pushes.length, 1);
+    assert.deepEqual([pushes[0].id, pushes[0].n.fromId, pushes[0].n.autoJoin], ['b', 'a', true]);
+    a.emit('walkie:leave', {});
+    await settle();
+
+    // Looking at Connect: the socket invite is enough.
+    pushes.length = 0;
+    FOCUSED.add('b');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    await settle();
+    assert.equal(pushes.length, 0);
+    close(a, b);
+});
+
+test('the first words are kept for a device that is still joining', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    await firstSession(a, b);
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    a.emit('walkie:talk', { talking: true });
+    await once(a, 'walkie:floor');
+    a.emit('walkie:audio', { to: [], seq: 1, data: 'AAAA', early: true });
+    a.emit('walkie:audio', { to: [], seq: 2, data: 'BBBB', early: true });
+    await settle();
+
+    const got = [];
+    b.on('walkie:audio', (p) => got.push(p));
+    b.emit('walkie:join', { peerId: 'a', auto: true, backlog: true, relayOnly: true });
+    const joined = await once(b, 'walkie:joined');
+    assert.equal(joined.holder, a.id);
+    await settle();
+    assert.deepEqual(got.map((p) => [p.seq, p.data, p.backlog, p.last]), [[1, 'AAAA', true, false], [2, 'BBBB', true, true]]);
+    assert.equal(got[0].from, a.id);
+    // Given once only, and a relay-only device is announced as such.
+    assert.equal(walkieSocket.channels.get(joined.channel).early.length, 0);
+    assert.deepEqual(walkieSocket.channels.get(joined.channel).relayOnly.has(b.id), true);
+
+    // With a listener present, "early" chunks are not kept.
+    a.emit('walkie:audio', { to: [], seq: 3, data: 'CCCC', early: true });
+    await settle();
+    assert.equal(walkieSocket.channels.get(joined.channel).early.length, 0);
+    close(a, b);
+});
+
+test('a relay-only device is announced to the others; old clients see the same events as before', async () => {
+    await reset();
+    const a = await connect('a');
+    const b = await connect('b');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    const peerJoined = once(a, 'walkie:peer-joined');
+    b.emit('walkie:join', { peerId: 'a', relayOnly: true });
+    const joined = await once(b, 'walkie:joined');
+    assert.deepEqual(await peerJoined, { channel: joined.channel, socketId: b.id, profileId: 'b', relayOnly: true });
+    // A device without the words-kept feature gets none of them in a burst.
+    b.emit('walkie:leave', {});
+    await settle();
+    a.emit('walkie:talk', { talking: true });
+    await once(a, 'walkie:floor');
+    a.emit('walkie:audio', { to: [], seq: 1, data: 'AAAA', early: true });
+    await settle();
+    const none = never(b, 'walkie:audio', 150);
+    b.emit('walkie:join', { peerId: 'a' });
+    await once(b, 'walkie:joined');
+    await none;
+    close(a, b);
 });
