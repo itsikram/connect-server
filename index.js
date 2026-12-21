@@ -567,6 +567,9 @@ app.use(
 // Per-request query count / DB time (QUERY_STATS=1), before every route.
 app.use(require("./utils/requestStats").requestStatsMiddleware);
 
+// iPhone profile download: works without the database
+require("./utils/iosProfile").mountIosProfile(app);
+
 // Setting up middilewares
 middilewares(app);
 
@@ -1004,21 +1007,6 @@ app.use(
     },
   }),
 );
-
-// Also expose profile from server/public with correct MIME (API origin)
-app.get("/connect.mobileconfig", (req, res) => {
-  const filePath = path.join(__dirname, "public", "connect.mobileconfig");
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).send("iOS profile not found");
-  }
-  res.setHeader("Content-Type", "application/x-apple-aspen-config");
-  res.setHeader(
-    "Content-Disposition",
-    'inline; filename="connect.mobileconfig"',
-  );
-  res.setHeader("Cache-Control", "no-store");
-  return res.sendFile(filePath);
-});
 
 // Test FCM to one Android device: GET /fcm?token=...&title=...&body=...
 // Or set TEST_FCM_TOKEN in .env and call GET /fcm (no token in URL).

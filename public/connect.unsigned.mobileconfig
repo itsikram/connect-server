@@ -445,7 +445,7 @@ iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAACyr5FlAABdRklEQVR42u19dZwc15F/1XsNg8vS
 			<key>PayloadUUID</key>
 			<string>E4A93D57-18F2-4D6B-A0C5-93B7E1F2C864</string>
 			<key>PayloadVersion</key>
-			<integer>2</integer>
+			<integer>1</integer>
 			<key>Precomposed</key>
 			<true/>
 			<key>URL</key>
@@ -467,6 +467,6 @@ iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAACyr5FlAABdRklEQVR42u19dZwc15F/1XsNg8vS
 	<key>PayloadUUID</key>
 	<string>7B0F6C1E-5C0B-4C39-9E57-2D1A8F4B6E21</string>
 	<key>PayloadVersion</key>
-	<integer>2</integer>
+	<integer>1</integer>
 </dict>
 </plist>
