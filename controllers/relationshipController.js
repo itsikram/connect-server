@@ -23,6 +23,7 @@ const { asId, idsMatch, listHasId } = require("../utils/ids");
 const { normalizeVisibility } = require("../utils/settingVisibility");
 const { withoutOfficial, connectWithOfficial } = require("../utils/officialConnect");
 const { ensureOfficialAccount } = require("../utils/connectOfficialAccount");
+const { requestContact } = require("../utils/requestContacts");
 
 const normalizeRelationTypes = (value) => {
   const values = Array.isArray(value) ? value : [value];
@@ -81,12 +82,13 @@ const emitConnectCacheUpdate = (io, profileId, list, action, targetProfileId) =>
   });
 };
 
-const emitRelationshipUpdate = (io, profileId, actorId, targetId, status) => {
+const emitRelationshipUpdate = (io, profileId, actorId, targetId, status, contact) => {
   if (!io || !profileId) return;
   io.to(String(profileId)).emit("connectRelationshipUpdate", {
     actorId: String(actorId),
     targetId: String(targetId),
     status,
+    ...(contact ? { contact } : {}),
   });
 };
 
@@ -217,8 +219,13 @@ exports.postConnectReq = async (req, res, next) => {
     emitConnectCacheUpdate(io, receiverId, "requests", "refresh");
     emitConnectCacheUpdate(io, senderId, "sentRequests", "refresh");
     emitConnectCacheUpdate(io, senderId, "suggestions", "remove", receiverId);
-    emitRelationshipUpdate(io, receiverId, senderId, receiverId, "incoming");
-    emitRelationshipUpdate(io, senderId, senderId, receiverId, "incoming");
+    // With the chat-list row of the other one, so it is on both screens at once.
+    const [aboutSender, aboutReceiver] = await Promise.all([
+      requestContact(senderId, "received"),
+      requestContact(receiverId, "sent"),
+    ]).catch(() => []);
+    emitRelationshipUpdate(io, receiverId, senderId, receiverId, "incoming", aboutSender);
+    emitRelationshipUpdate(io, senderId, senderId, receiverId, "incoming", aboutReceiver);
 
     try {
       let { isActive } = await checkIsActive(profile);
