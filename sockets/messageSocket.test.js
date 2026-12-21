@@ -504,6 +504,12 @@ test('a friend who opens the chat later sees the current expression at once', as
     await sleep(120);
     assert.deepEqual(labels(seen), ['Smiling']);
     assert.equal(seen[0].profileId, A);
+    assert.equal(seen[0].current, true, 'marked: it is not a change of the face');
+    await emotion(sender, expression('Sad', '😢'));
+    await sleep(80);
+    assert.equal(seen[1].emotionText, 'Sad');
+    assert.equal(seen[1].current, undefined, 'a real change is not marked');
+    seen.length = 1;
 
     // Only for the two of them, and never back to the sender.
     const own = moodsOf(sender);
