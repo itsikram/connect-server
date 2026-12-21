@@ -1,7 +1,5 @@
 const Router = require("express").Router();
 const dotenv = require("dotenv");
-const path = require("path");
-const fs = require("fs");
 
 dotenv.config();
 const {getData,updateData} = require('../controllers/connectController')
@@ -20,43 +18,7 @@ Router.get('/quick-apps', require('../controllers/quickAppsController').getPubli
 // Every Android APK version, newest first, for the web download page
 Router.get('/apk-versions', require('../controllers/apkController').listVersionsPublic)
 
-// Serve iOS configuration profile with the MIME type Safari requires
-// so it appears under Settings → Profile Downloaded (not Files).
-// A signed profile is DER (PKCS#7) and must start with 0x30; if a text tool
-// mangled it (bytes >= 0x80 become EF BF BD), iOS says "Invalid Profile".
-const isValidSignedProfile = (buf) =>
-    buf.length > 4 && buf[0] === 0x30 && buf.indexOf(Buffer.from([0xef, 0xbf, 0xbd])) === -1;
-
-Router.get('/ios-profile', (req, res) => {
-    const dirs = [
-        path.join(__dirname, '../public'),
-        path.join(__dirname, '../build'),
-        path.join(__dirname, '../../web/public'),
-    ];
-    let profile = null;
-    for (const dir of dirs) {
-        const signedPath = path.join(dir, 'connect.mobileconfig');
-        if (fs.existsSync(signedPath)) {
-            const buf = fs.readFileSync(signedPath);
-            if (isValidSignedProfile(buf) || buf.toString('utf8', 0, 5) === '<?xml') {
-                profile = buf;
-                break;
-            }
-        }
-        const unsignedPath = path.join(dir, 'connect.unsigned.mobileconfig');
-        if (fs.existsSync(unsignedPath)) {
-            profile = fs.readFileSync(unsignedPath);
-            break;
-        }
-    }
-    if (!profile) {
-        return res.status(404).send('iOS profile not found');
-    }
-    res.setHeader('Content-Type', 'application/x-apple-aspen-config');
-    res.setHeader('Content-Disposition', 'inline; filename="connect.mobileconfig"');
-    res.setHeader('Cache-Control', 'no-store');
-    return res.end(profile);
-});
+// GET /ios-profile is mounted in index.js (utils/iosProfile.js), before the database check.
 // Places a paid phone call, so admins only.
 Router.get('/phone-call', isAdminRole, (req, res) => {
     if (!phoneCall.isConfigured()) {

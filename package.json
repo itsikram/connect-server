@@ -13,7 +13,7 @@
     "test:calls": "node --test sockets/callingSocket.test.js utils/connectSounds.test.js",
     "test:socket-auth": "node --test sockets/socketAuth.test.js",
     "test:session": "node --test controllers/session.test.js controllers/deviceLogin.test.js",
-    "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js utils/requestOrigin.test.js middlewares/rateLimit.test.js middlewares/errorHandler.test.js",
+    "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js utils/requestOrigin.test.js middlewares/rateLimit.test.js middlewares/errorHandler.test.js utils/iosProfile.test.js",
     "test:secure-messages": "node --test utils/secureMessages.test.js utils/securePushAvatar.test.js utils/securePushName.test.js",
     "test:message-status": "node --test utils/messageStatus.test.js",
     "test:messages": "node --test sockets/messageSocket.test.js utils/liveMoods.test.js utils/conversationPage.test.js",
