@@ -22,9 +22,10 @@ const CONNECT_PUBLIC_SELECT = {
   isVerified: true,
   isActive: true,
   lastActive: true,
-  lastLocation: true,
   user: true,
 };
+// No lastLocation here: a position is added per viewer by
+// utils/locationPrivacy.js (attachVisibleLocations), never by a shared select.
 
 // The official account is connected with everyone (utils/officialConnect.js).
 // Its own connect list reads as empty: it would name every user.

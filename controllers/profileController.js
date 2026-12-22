@@ -13,6 +13,8 @@ const { asId, listHasId } = require("../utils/ids");
 const { saveNotification } = require("./notificationController");
 const { sendPushToProfile } = require("../utils/pushNotifications");
 const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
+const { viewableLocationIds, attachVisibleLocations } = require("../utils/locationPrivacy");
+const { calculateDistance, isValidLocation } = require("../services/ai/locationService");
 
 const MONGO_ID_RE = /^[a-fA-F0-9]{24}$/;
 const LITE_PROFILE_SELECT = {
@@ -28,24 +30,41 @@ const LITE_PROFILE_SELECT = {
   isVerified: true,
   isActive: true,
   lastActive: true,
-  lastLocation: true,
   appMenuOrder: true,
   user: true,
   ...GRAPH_INCLUDE,
 };
 
+// A profile payload carries a position (its own `lastLocation`, and the one of
+// each connect listed in it) only where `viewerId` may see it: see
+// utils/locationPrivacy.js. Profile reads leave the column out by default.
+const withVisibleLocations = async (viewerId, profile) => {
+  if (!profile) return profile;
+  const listed = Array.isArray(profile.connects)
+    ? profile.connects.filter((connect) => connect && typeof connect === "object")
+    : [];
+  await attachVisibleLocations(viewerId, [profile, ...listed]);
+  return profile;
+};
+
 // Profile with `user` populated (own fields) and graph arrays, as returned by
 // the old findByIdAndUpdate(..., { new: true }).populate("user").
-const loadOwnProfile = (profileId) =>
-  findProfileWithGraph({ id: String(profileId) }, { userSelect: USER_OWN_SELECT });
+const loadOwnProfile = async (profileId) =>
+  withVisibleLocations(
+    profileId,
+    await findProfileWithGraph({ id: String(profileId) }, { userSelect: USER_OWN_SELECT }),
+  );
 
 // Plain profile with graph arrays, as returned by an unpopulated findByIdAndUpdate.
 const loadPlainProfile = async (profileId) =>
-  shapeProfile(
-    await prisma.profile.findUnique({
-      where: { id: String(profileId) },
-      include: GRAPH_INCLUDE,
-    }),
+  withVisibleLocations(
+    profileId,
+    shapeProfile(
+      await prisma.profile.findUnique({
+        where: { id: String(profileId) },
+        include: GRAPH_INCLUDE,
+      }),
+    ),
   );
 
 // Keep only real Profile columns from a client payload (Mongoose ignored the rest).
@@ -91,7 +110,7 @@ const computeIsActive = (profile) =>
 
 const loadProfileDocument = async (
   profileId,
-  { lite = false, includePrivateUserFields = false } = {},
+  { lite = false, includePrivateUserFields = false, viewerId = null } = {},
 ) => {
   if (!profileId) return null;
 
@@ -108,10 +127,13 @@ const loadProfileDocument = async (
       where,
       select: { ...LITE_PROFILE_SELECT, userDoc: { select: userSelect } },
     });
-    return shapeProfile(row);
+    return withVisibleLocations(viewerId, shapeProfile(row));
   }
 
-  return findProfileWithGraph(where, { userSelect, populateConnects: true });
+  return withVisibleLocations(
+    viewerId,
+    await findProfileWithGraph(where, { userSelect, populateConnects: true }),
+  );
 };
 
 exports.prefileHasStory = async function (req, res, next) {
@@ -253,6 +275,7 @@ exports.profileGet = async function (req, res, next) {
     const profileData = await loadProfileDocument(profileId, {
       lite,
       includePrivateUserFields: isOwnProfileRequest(req, profileId),
+      viewerId: req.profile?._id,
     });
     if (!profileData) {
       return res.status(404).json({ message: "Profile Not Found" });
@@ -276,6 +299,7 @@ exports.profilePost = async (req, res, next) => {
     const profileData = await loadProfileDocument(profileId, {
       lite,
       includePrivateUserFields: isOwnProfileRequest(req, profileId),
+      viewerId: req.profile?._id,
     });
     if (!profileData) {
       return res.status(404).json({ message: "Profile Not Found" });
@@ -467,10 +491,19 @@ exports.updateBanglaName = async (req, res, next) => {
   }
 };
 
-// Get nearby profiles based on location
+// People near a point, for the map on the website ("Places near you").
+//
+// Only the signed-in person's own connects whose position they may see are
+// looked at (utils/locationPrivacy.js: sharing on, no block between the two).
+// Everyone else is left out completely, whatever point and radius are asked
+// for: a list of "who is within X km of here" gives a position away as surely
+// as coordinates do. The answer keeps the shape the website reads:
+// { success, count, profiles: [{ ..., lastLocation: { latitude, longitude,
+// timestamp }, distance, isConnect }] }.
 exports.getNearbyProfiles = async (req, res, next) => {
   try {
-    const { latitude, longitude, radius = 50, profileId } = req.query;
+    // `profileId` in the query is ignored: who is asking comes from the token.
+    const { latitude, longitude, radius = 50 } = req.query;
 
     // Validate required parameters
     if (!latitude || !longitude) {
@@ -483,89 +516,57 @@ exports.getNearbyProfiles = async (req, res, next) => {
     const userLng = parseFloat(longitude);
     const maxRadius = parseFloat(radius); // in kilometers
 
-    if (isNaN(userLat) || isNaN(userLng) || isNaN(maxRadius)) {
+    if (isNaN(maxRadius) || !isValidLocation(userLat, userLng)) {
       return res.status(400).json({
         message: "Invalid latitude, longitude, or radius values",
       });
     }
 
-    // Get current user's connects list if profileId is provided
-    let userConnects = [];
-    if (profileId) {
-      try {
-        if (isValidId(profileId)) {
-          userConnects = (await graphIds.connects(profileId)).map((fid) => String(fid));
-        }
-      } catch (err) {
-        console.warn("Error fetching current user connects:", err);
-      }
+    const viewerId = req.profile?._id;
+    if (!viewerId) {
+      return res.status(401).json({ message: "Authentication required" });
     }
 
-    // Find all profiles with valid locations
-    // lastLocation is a Json column: load the rows that have one and keep
-    // those with non-zero numeric coordinates.
-    const allProfiles = (
-      await prisma.profile.findMany({
-        where: { lastLocation: { not: Prisma.AnyNull } },
-        select: { id: true, fullName: true, displayName: true, profilePic: true, username: true, bio: true, lastLocation: true },
-      })
-    ).filter((p) => {
-      const loc = p.lastLocation;
-      return loc && loc.latitude != null && loc.latitude !== 0 && loc.longitude != null && loc.longitude !== 0;
-    });
+    const visible = await viewableLocationIds(viewerId, await graphIds.connects(viewerId));
+    visible.delete(String(viewerId));
+    const connects = visible.size
+      ? await prisma.profile.findMany({
+          where: { id: { in: [...visible] }, isOfficial: false },
+          select: { id: true, fullName: true, displayName: true, profilePic: true, username: true, bio: true, lastLocation: true },
+        })
+      : [];
 
-    // Calculate distance for each profile and filter by radius
     const nearbyProfiles = [];
+    for (const profile of connects) {
+      const stored = profile.lastLocation;
+      if (!stored || stored.latitude == null || stored.longitude == null) continue;
+      const profileLat = Number(stored.latitude);
+      const profileLng = Number(stored.longitude);
+      // 0,0 is what a device sends when it has no fix yet.
+      if (!isValidLocation(profileLat, profileLng) || (profileLat === 0 && profileLng === 0)) continue;
 
-    for (const profile of allProfiles) {
-      // Skip current user if profileId is provided
-      if (profileId && String(profile._id) === String(profileId)) {
-        continue;
-      }
+      const distance = calculateDistance(userLat, userLng, profileLat, profileLng);
+      if (!(distance <= maxRadius)) continue;
 
-      const profileLat = profile.lastLocation.latitude;
-      const profileLng = profile.lastLocation.longitude;
-
-      // Calculate distance using Haversine formula
-      const R = 6371; // Earth's radius in km
-      const dLat = ((profileLat - userLat) * Math.PI) / 180;
-      const dLng = ((profileLng - userLng) * Math.PI) / 180;
-      const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos((userLat * Math.PI) / 180) *
-          Math.cos((profileLat * Math.PI) / 180) *
-          Math.sin(dLng / 2) *
-          Math.sin(dLng / 2);
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      const distance = R * c;
-
-      // Only include profiles within the radius
-      if (distance <= maxRadius) {
-        const profileIdStr = String(profile._id);
-        nearbyProfiles.push({
-          _id: profile._id,
-          fullName: profile.fullName || profile.displayName || "User",
-          displayName: profile.displayName,
-          profilePic: profile.profilePic,
-          username: profile.username,
-          bio: profile.bio,
-          lastLocation: {
-            latitude: profileLat,
-            longitude: profileLng,
-            timestamp: profile.lastLocation.timestamp,
-          },
-          distance: parseFloat(distance.toFixed(2)),
-          isConnect: userConnects.includes(profileIdStr),
-        });
-      }
+      nearbyProfiles.push({
+        _id: profile._id ?? profile.id,
+        fullName: profile.fullName || profile.displayName || "User",
+        displayName: profile.displayName,
+        profilePic: profile.profilePic,
+        username: profile.username,
+        bio: profile.bio,
+        lastLocation: {
+          latitude: profileLat,
+          longitude: profileLng,
+          timestamp: stored.timestamp,
+        },
+        distance: parseFloat(distance.toFixed(2)),
+        isConnect: true,
+      });
     }
 
     // Sort by distance (nearest first)
     nearbyProfiles.sort((a, b) => a.distance - b.distance);
-
-    console.log(
-      `📍 Found ${nearbyProfiles.length} nearby profiles within ${maxRadius}km`,
-    );
 
     return res.status(200).json({
       success: true,

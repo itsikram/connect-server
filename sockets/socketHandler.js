@@ -13,6 +13,7 @@ const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
 const presence = require('./presence');
 const { createSocketAuth } = require('./socketAuth');
+const { locationAudienceIds } = require('../utils/locationPrivacy');
 
 // Profile.connects (join table) -> profile ids of the people who get this
 // person's live location. Not the official account, everyone's connect.
@@ -178,8 +179,14 @@ module.exports = function socketHandler(io) {
                 // Update last active time for location update
                 await updateLastActive(senderProfileId);
 
-                // Get user's connects to broadcast location update
-                const profile = { connects: await connectIdsOf(senderProfileId) };
+                // The live position goes only to the connects who may see it:
+                // none when the sender turned "share my location" off, and
+                // never across a block (utils/locationPrivacy.js).
+                const audience = await locationAudienceIds(
+                    senderProfileId,
+                    await connectIdsOf(senderProfileId),
+                );
+                const profile = { connects: [...audience] };
                 if (profile && profile.connects && profile.connects.length > 0) {
                     console.log('📍 Broadcasting location update to', profile.connects.length, 'connects');
                     // Emit location update to all connects

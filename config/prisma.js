@@ -145,8 +145,16 @@ const isPresenceOnlyWrite = (model, operation, args) =>
   args?.data &&
   Object.keys(args.data).every((key) => PRESENCE_FIELDS.has(key));
 
+// A person's stored position is private: no Profile read returns lastLocation
+// unless it names the column (`select: { lastLocation: true }` or
+// `omit: { lastLocation: false }`). That covers full rows and profiles loaded
+// as a relation (a post's author, a connect, ...). Who may be sent a position
+// is decided in utils/locationPrivacy.js.
+const DEFAULT_OMIT = { profile: { lastLocation: true } };
+
 const base = new PrismaClient({
   log: process.env.NODE_ENV === "production" ? ["error"] : ["warn", "error"],
+  omit: DEFAULT_OMIT,
 });
 
 // updateMany / deleteMany / createMany that matched no rows changed nothing,

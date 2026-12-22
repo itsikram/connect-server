@@ -18,7 +18,8 @@ const {
   processLocationChatQuery,
   getFullConnectDetails,
 } = require("../services/ai/chatLocationService");
-const { isValidLocation, locationHiddenIds } = require("../services/ai/locationService");
+const { isValidLocation } = require("../services/ai/locationService");
+const { viewableLocationIds } = require("../utils/locationPrivacy");
 const { translate } = require("../utils/localization/translations");
 
 /**
@@ -245,9 +246,10 @@ exports.getChatConnectsList = async (req, res, next) => {
     }
 
     const connectIds = userProfile.connects.map((connect) => connect.id);
-    const hidden = await locationHiddenIds(connectIds);
+    // Sharing turned off, or a block between the two: listed without a position.
+    const viewable = await viewableLocationIds(profileId, connectIds);
     userProfile.connects.forEach((connect) => {
-      if (hidden.has(String(connect.id))) connect.lastLocation = null;
+      if (!viewable.has(String(connect.id))) connect.lastLocation = null;
     });
     const relationshipRows = await prisma.relationship.findMany({
       where: {

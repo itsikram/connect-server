@@ -9,6 +9,8 @@ const {
   getTranslations,
   translations,
 } = require("../../utils/localization/translations");
+// Who may see whose position is decided in utils/locationPrivacy.js.
+const { locationHiddenIds, viewableLocationIds } = require("../../utils/locationPrivacy");
 
 /**
  * Calculate distance between two coordinates using Haversine formula
@@ -138,20 +140,6 @@ function isValidLocation(latitude, longitude) {
 }
 
 /**
- * Ids (from `profileIds`) of profiles that turned off "share my location".
- * A profile without a settings row shares, as the setting defaults to on.
- */
-async function locationHiddenIds(profileIds) {
-  const ids = profileIds.map(String).filter(Boolean);
-  if (!ids.length) return new Set();
-  const rows = await prisma.setting.findMany({
-    where: { profile: { in: ids }, isShareLocation: false },
-    select: { profile: true },
-  });
-  return new Set(rows.map((row) => String(row.profile)));
-}
-
-/**
  * Get connects' locations based on user's location
  * @param {object} userProfile - User's profile object
  * @param {number} latitude - User's latitude
@@ -211,9 +199,10 @@ async function getConnectsLocations(
       },
     };
   }
-  const hidden = await locationHiddenIds(connectIds);
+  // Sharing turned off, or a block between the two: listed without a position.
+  const viewable = await viewableLocationIds(ownId, connectsData.map((connect) => connect.id));
   connectsData.forEach((connect) => {
-    if (hidden.has(String(connect.id))) connect.lastLocation = null;
+    if (!viewable.has(String(connect.id))) connect.lastLocation = null;
   });
 
   const relationshipRows = await prisma.relationship.findMany({
