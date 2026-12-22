@@ -6,6 +6,7 @@ const { deliverIfReceiverOnline, markDeliveredWithSeen, markAllSeen } = require(
 const { senderDisplayName } = require('../utils/messagePreview')
 const { findConversationPage, latestMessageIdsByPeer } = require('../utils/conversationPage')
 const { requestContacts } = require('../utils/requestContacts')
+const { messagedContacts } = require('../utils/messagedContacts')
 const presence = require('../sockets/presence')
 const {
     isSecureRequest,
@@ -263,7 +264,19 @@ exports.getChatList = async(req,res,next) => {
             : [];
         if (timedOut || res.headersSent) return;
 
-        if (!withRequests && (myProfile?.connects == null || myProfile.connects.length === 0)) {
+        // Someone I wrote to who is not a connect (and has no pending request)
+        // is in the list as well, from the first message on.
+        const messaged = await messagedContacts(profileIdStr, {
+            peers: sentAgg.map((row) => row._id),
+            shown: new Set([
+                ...myProfile.connects.map((connect) => String(connect._id)),
+                ...requested.map((contact) => String(contact.person._id)),
+            ]),
+            lastMessages: lastMessagesByPeer,
+        });
+        if (timedOut || res.headersSent) return;
+
+        if (!withRequests && !messaged.length && (myProfile?.connects == null || myProfile.connects.length === 0)) {
             clearTimeout(timeout);
             return res.status(200).json({ message: 'No Connects Found' });
         }
@@ -288,7 +301,7 @@ exports.getChatList = async(req,res,next) => {
         // Sort by last message or, without one, by when they asked to connect
         const timeOf = (contact) =>
             new Date(contact.messages?.[0]?.timestamp || contact.request?.at || 0).getTime();
-        profileContacts.push(...requested);
+        profileContacts.push(...requested, ...messaged);
         profileContacts.sort((a, b) => timeOf(b) - timeOf(a));
 
         clearTimeout(timeout);
