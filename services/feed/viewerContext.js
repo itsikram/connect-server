@@ -2,8 +2,10 @@
 //
 // "Taste" changes slowly and is kept for a few minutes: the topics they like
 // (learned from what they react to, comment on, share and post, from the
-// topics they picked, and from their own profile), and the people they are
-// close to (reactions, comments, chats, family ties).
+// videos they watch to the end or leave at once, from the topics they picked,
+// and from their own profile), and the people they are close to (reactions,
+// comments, chats, family ties). Posts and videos teach the same taste: liking
+// cricket videos brings cricket posts up too.
 //
 // "Signals" belong to one set of posts on offer: which of them the person has
 // seen, which their connects reacted to, which authors they share connects,
@@ -12,6 +14,8 @@ const { prisma, jsonArray } = require('../../utils/db');
 const cache = require('../../utils/cache');
 const { classify } = require('./topics');
 const { factsByIds } = require('./postFacts');
+const { watchFactsByIds } = require('./watchFacts');
+const { recentViews, verdictOf } = require('./watchViews');
 
 const DAY_MS = 86400000;
 const TASTE_TTL_MS = 5 * 60 * 1000;
@@ -23,8 +27,10 @@ const MESSAGE_DAYS = 90;
 
 // How much each action says about topics and about the author.
 const REACT_WEIGHT = { love: 1.5, wow: 1.2, haha: 1.2, like: 1, sad: 0.8, angry: 0.3 };
-const TOPIC_WEIGHT = { comment: 2, share: 3, own: 1.5, liked: 4, hidden: -3 };
-const AUTHOR_WEIGHT = { react: 1, comment: 2, share: 3, liked: 4, hidden: -1.5 };
+// "watched": a video played most of the way. "skipped": one left in its
+// first seconds, a weak sign on its own that adds up over several.
+const TOPIC_WEIGHT = { comment: 2, share: 3, own: 1.5, liked: 4, hidden: -3, watched: 0.8, skipped: -0.25 };
+const AUTHOR_WEIGHT = { react: 1, comment: 2, share: 3, liked: 4, hidden: -1.5, watched: 0.6, skipped: -0.1 };
 
 /** Weight of all liked actions at which learned topics count in full. */
 const CONFIDENT_AT = 6;
@@ -112,8 +118,9 @@ const profileText = (profile) =>
 /**
  * Taste from a person's history. Pure: every row is passed in.
  *
- * events:        [{ postId, kind: react|comment|share|own|liked|hidden, type?, at }]
- * posts:         Map(post id -> { author, topics, hashtags })
+ * events:        [{ postId, kind: react|comment|share|own|liked|hidden|watched|skipped, type?, at }]
+ * posts:         Map(post id -> { author, topics, hashtags }); a video is
+ *                under "w:" + its id (WATCH_KEY)
  * messageCounts: Map(profile id -> messages exchanged lately)
  * reciprocity:   Map(profile id -> their reactions and comments on my posts)
  */
@@ -211,6 +218,9 @@ const buildTaste = ({
     };
 };
 
+/** A video's key among a person's events, next to post ids. */
+const WATCH_KEY = (id) => `w:${id}`;
+
 const countBy = (rows, field) => {
     const counts = new Map();
     for (const row of rows) {
@@ -224,7 +234,7 @@ const readTaste = async (profile, prefs) => {
     const me = String(profile._id || profile.id);
     const since = new Date(Date.now() - MESSAGE_DAYS * DAY_MS);
     const newest = { createdAt: 'desc' };
-    const [reacts, comments, shared, ownPosts, follows, relationships, sent, received] = await Promise.all([
+    const [reacts, comments, shared, ownPosts, follows, relationships, sent, received, watchReacts, watchComments, watchShared, ownWatches, views] = await Promise.all([
         prisma.postReact.findMany({ where: { profile: me }, orderBy: newest, take: HISTORY.reacts, select: { post: true, type: true, createdAt: true } }),
         prisma.comment.findMany({ where: { author: me, post: { not: null } }, orderBy: newest, take: HISTORY.comments, select: { post: true, createdAt: true } }),
         prisma.postShare.findMany({ where: { profile: me }, orderBy: newest, take: HISTORY.shares, select: { post: true, createdAt: true } }),
@@ -233,6 +243,12 @@ const readTaste = async (profile, prefs) => {
         prisma.relationship.findMany({ where: { OR: [{ userA: me }, { userB: me }] }, select: { userA: true, userB: true, relationType: true } }),
         prisma.message.groupBy({ by: ['receiverId'], where: { senderId: me, timestamp: { gte: since } }, _count: { _all: true } }),
         prisma.message.groupBy({ by: ['senderId'], where: { receiverId: me, timestamp: { gte: since } }, _count: { _all: true } }),
+        prisma.watchReact.findMany({ where: { profile: me }, orderBy: newest, take: HISTORY.reacts, select: { watch: true, type: true, createdAt: true } }),
+        prisma.comment.findMany({ where: { author: me, watch: { not: null } }, orderBy: newest, take: HISTORY.comments, select: { watch: true, createdAt: true } }),
+        prisma.watchShare.findMany({ where: { profile: me }, orderBy: newest, take: HISTORY.shares, select: { watch: true, createdAt: true } }),
+        prisma.watch.findMany({ where: { author: me }, orderBy: newest, take: HISTORY.ownPosts, select: { id: true, createdAt: true } }),
+        // Watch time is an extra: without its table the feed still ranks.
+        recentViews(me).catch(() => []),
     ]);
 
     const at = (row) => new Date(row.createdAt).getTime();
@@ -244,16 +260,40 @@ const readTaste = async (profile, prefs) => {
         ...[...prefs.liked].map(([postId, when]) => ({ postId, kind: 'liked', at: when })),
         ...[...prefs.hidden].map(([postId, when]) => ({ postId, kind: 'hidden', at: when })),
     ];
+    // The same from videos. A video they reacted to, commented on or shared
+    // already counted: its watch time is not added on top.
+    const acted = new Set([...watchReacts, ...watchComments, ...watchShared].map((row) => row.watch));
+    const watchEvents = [
+        ...watchReacts.map((row) => ({ watchId: row.watch, kind: 'react', type: row.type, at: at(row) })),
+        ...watchComments.map((row) => ({ watchId: row.watch, kind: 'comment', at: at(row) })),
+        ...watchShared.map((row) => ({ watchId: row.watch, kind: 'share', at: at(row) })),
+        ...ownWatches.map((row) => ({ watchId: row.id, kind: 'own', at: at(row) })),
+        ...[...(prefs.watchLiked || [])].map(([watchId, when]) => ({ watchId, kind: 'liked', at: when })),
+        ...[...(prefs.watchHidden || [])].map(([watchId, when]) => ({ watchId, kind: 'hidden', at: when })),
+        ...views
+            .filter((row) => !acted.has(row.watch))
+            .map((row) => ({ watchId: row.watch, kind: verdictOf(row), at: new Date(row.updatedAt).getTime() }))
+            .filter((event) => event.kind),
+    ];
 
     const ownIds = ownPosts.map((row) => row.id);
-    const [facts, theirReacts, theirComments] = await Promise.all([
+    const ownWatchIds = ownWatches.map((row) => row.id);
+    const few = { take: 500 };
+    const [facts, watchFacts, theirReacts, theirComments, theirWatchReacts, theirWatchComments] = await Promise.all([
         factsByIds(events.map((event) => event.postId)),
-        ownIds.length ? prisma.postReact.findMany({ where: { post: { in: ownIds } }, take: 500, select: { profile: true } }) : [],
-        ownIds.length ? prisma.comment.findMany({ where: { post: { in: ownIds } }, take: 500, select: { author: true } }) : [],
+        watchFactsByIds(watchEvents.map((event) => event.watchId)),
+        ownIds.length ? prisma.postReact.findMany({ where: { post: { in: ownIds } }, ...few, select: { profile: true } }) : [],
+        ownIds.length ? prisma.comment.findMany({ where: { post: { in: ownIds } }, ...few, select: { author: true } }) : [],
+        ownWatchIds.length ? prisma.watchReact.findMany({ where: { watch: { in: ownWatchIds } }, ...few, select: { profile: true } }) : [],
+        ownWatchIds.length ? prisma.comment.findMany({ where: { watch: { in: ownWatchIds } }, ...few, select: { author: true } }) : [],
     ]);
 
-    // id -> { author, topics, hashtags } of every post in their history.
+    // id -> { author, topics, hashtags } of every post and video in their history.
     const posts = facts;
+    for (const [id, fact] of watchFacts) posts.set(WATCH_KEY(id), fact);
+    for (const event of watchEvents) events.push({ ...event, postId: WATCH_KEY(event.watchId) });
+    theirReacts.push(...theirWatchReacts);
+    theirComments.push(...theirWatchComments);
     const messageCounts = countBy(sent, 'receiverId');
     for (const [other, count] of countBy(received, 'senderId')) messageCounts.set(other, (messageCounts.get(other) || 0) + count);
     const reciprocity = countBy(theirReacts, 'profile');
@@ -384,4 +424,5 @@ module.exports = {
     placesOf,
     matchPlaces,
     isCloseRelation,
+    countBy,
 };

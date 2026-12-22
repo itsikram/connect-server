@@ -241,6 +241,8 @@ const getFeedPage = async ({ profile, lists, page = 1, limit = 10, visit, refres
 const invalidateFeed = (profileId) => {
     const me = String(profileId);
     cache.removeByPrefix(`feedrank:${me}:`);
+    // The video feed (services/feed/watchFeedService.js) ranks from the same taste.
+    cache.removeByPrefix(`watchrank:${me}:`);
     forgetTaste(me);
 };
 

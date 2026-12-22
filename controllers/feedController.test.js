@@ -201,3 +201,145 @@ test('a fault in the ranking still gives people the plain feed', async () => {
     const res = await call(controller.getRankedPosts, {});
     assert.equal(typeof res.body.visit, 'string');
 });
+
+// ───────────────────────────── The video feed ─────────────────────────────
+
+const feedService = require('../services/feed/feedService');
+const watchFeedService = require('../services/feed/watchFeedService');
+const recommendations = require('../services/recommendationService');
+
+const [W_FRIEND, W_STRANGER, W_OTHER, W_PRIVATE, W_MINE] = [21, 22, 23, 24, 25].map(id);
+const watch = (watchId, author, fields = {}) => ({
+    id: watchId, author, createdAt: at(2), updatedAt: at(2), audience: 1, caption: '', videoUrl: `https://cdn.test/${watchId}.mp4`, ...fields,
+});
+const startVideos = (extra = {}) => start({
+    watches: [
+        watch(W_FRIEND, FRIEND, { caption: 'Cricket match highlights' }),
+        watch(W_STRANGER, STRANGER),
+        watch(W_OTHER, STRANGER, { createdAt: at(30), updatedAt: at(30) }),
+        watch(W_PRIVATE, STRANGER, { audience: 3 }),
+        watch(W_MINE, MY_ID),
+    ],
+    ...extra,
+});
+const videoIds = async (query = {}) => (await call(controller.getRankedWatches, { query })).body.watches.map((item) => item.id);
+
+test('GET /feed/watches returns a ranked page with its visit id', async () => {
+    startVideos();
+    const res = await call(controller.getRankedWatches, { query: { page: '1', limit: '2' } });
+    assert.equal(res.body.watches.length, 2);
+    assert.equal(res.body.hasMore, true);
+    assert.equal(typeof res.body.visit, 'string');
+    assert.equal(res.body.order, 'ranked');
+    assert.ok('feedContext' in res.body.watches[0]);
+    assert.ok(res.body.watches[0].videoUrl);
+
+    const next = await call(controller.getRankedWatches, { query: { page: '2', limit: '2', visit: res.body.visit } });
+    assert.equal(next.body.visit, res.body.visit);
+    const all = [...res.body.watches, ...next.body.watches].map((item) => item.id);
+    assert.deepEqual(all.slice().sort(), [W_FRIEND, W_STRANGER, W_OTHER, W_MINE].sort());
+});
+
+test('"Hide" takes a video out of the video feed; "Undo" brings it back; posts are left alone', async () => {
+    const db = startVideos();
+    const hidden = await call(controller.postFeedback, { body: { watchId: W_STRANGER, action: 'hide' } });
+    assert.deepEqual(hidden.body, { ok: true, action: 'hide', watchId: W_STRANGER });
+    assert.ok(!(await videoIds()).includes(W_STRANGER));
+    assert.deepEqual([db.feedFeedback.rows[0].kind, db.feedFeedback.rows[0].value], ['watch', -1]);
+    assert.ok((await feedIds()).includes(P_STRANGER));
+    assert.equal((await call(controller.getPreferences)).body.hiddenCount, 1);
+
+    await call(controller.postFeedback, { body: { watchId: W_STRANGER, action: 'undo' } });
+    assert.ok((await videoIds()).includes(W_STRANGER));
+    assert.equal(db.feedFeedback.rows.length, 0);
+});
+
+test('"Show hidden" in Settings brings hidden videos back with hidden posts', async () => {
+    const db = startVideos();
+    await call(controller.postFeedback, { body: { watchId: W_STRANGER, action: 'hide' } });
+    await call(controller.postFeedback, { body: { postId: P_STRANGER, action: 'hide' } });
+    assert.equal((await call(controller.getPreferences)).body.hiddenCount, 2);
+    const res = await call(controller.updatePreferences, { body: { showHidden: true } });
+    assert.equal(res.body.hiddenCount, 0);
+    assert.equal(db.feedFeedback.rows.length, 0);
+    assert.ok((await videoIds()).includes(W_STRANGER));
+});
+
+test('snoozing the author of a video keeps their videos and their posts away', async () => {
+    startVideos();
+    const res = await call(controller.postFeedback, { body: { watchId: W_STRANGER, action: 'snooze' } });
+    assert.equal(res.body.authorId, STRANGER);
+    assert.deepEqual((await videoIds()).sort(), [W_FRIEND, W_MINE].sort());
+    assert.deepEqual((await feedIds()).sort(), [P_FRIEND, P_MINE].sort());
+});
+
+test('video feedback is refused for a video they may not see and for their own', async () => {
+    const db = startVideos();
+    const tried = async (body) => (await call(controller.postFeedback, { body })).code;
+    assert.equal(await tried({ watchId: W_PRIVATE, action: 'hide' }), 404);
+    assert.equal(await tried({ watchId: 'not-an-id', action: 'more' }), 404);
+    assert.equal(await tried({ watchId: W_MINE, action: 'hide' }), 400);
+    assert.equal(await tried({ watchId: 'x', action: 'undo' }), 400);
+    // A post id is not a video.
+    assert.equal(await tried({ watchId: P_STRANGER, action: 'hide' }), 404);
+    assert.equal(db.feedFeedback.rows.length, 0);
+});
+
+test('POST /feed/watch-seen keeps watch time for visible videos of others only', async () => {
+    const db = startVideos();
+    const res = await call(controller.markWatchSeen, {
+        body: {
+            views: [
+                { watchId: W_STRANGER, seconds: 31.4, percent: 88 },
+                { watchId: W_STRANGER, seconds: 2, percent: 5 },
+                { watchId: W_PRIVATE, seconds: 30, percent: 90 },
+                { watchId: W_MINE, seconds: 30, percent: 90 },
+                { watchId: 'nope', seconds: 30, percent: 90 },
+                { watchId: W_FRIEND, seconds: 0, percent: 0 },
+                'junk',
+            ],
+        },
+    });
+    assert.deepEqual(res.body, { ok: true, seen: 1 });
+    assert.equal(db.watchView.rows.length, 1);
+    const [row] = db.watchView.rows;
+    assert.deepEqual([row.watch, row.profile, row.seconds, row.percent], [W_STRANGER, MY_ID, 31, 88]);
+
+    assert.deepEqual((await call(controller.markWatchSeen, { body: {} })).body, { ok: true, seen: 0 });
+    assert.deepEqual((await call(controller.markWatchSeen, { body: { views: 'all' } })).body, { ok: true, seen: 0 });
+});
+
+test('a played video moves down on the next visit to the video feed', async () => {
+    startVideos();
+    const before = await videoIds({ refresh: '1' });
+    const top = before.find((item) => item !== W_MINE);
+    await call(controller.markWatchSeen, { body: { views: [{ watchId: top, seconds: 12, percent: 45 }] } });
+    feedService.invalidateFeed(MY_ID);
+    const after = await videoIds();
+    assert.ok(after.indexOf(top) > before.indexOf(top));
+});
+
+test('a fault in the video ranking still gives people the plain video feed', async () => {
+    startVideos();
+    const real = { page: watchFeedService.getWatchFeedPage, plain: recommendations.getRecommendations, error: console.error };
+    let asked;
+    console.error = () => {};
+    watchFeedService.getWatchFeedPage = async () => { throw new Error('ranking is down'); };
+    recommendations.getRecommendations = async (args) => {
+        asked = args;
+        return { items: [{ id: W_FRIEND }, { id: W_STRANGER }], hasMore: false, coldStart: true, fallbackUsed: false };
+    };
+    try {
+        const res = await call(controller.getRankedWatches, { query: { page: '2', limit: '5' } });
+        assert.equal(res.code, 200);
+        assert.deepEqual(res.body.watches.map((item) => item.id), [W_FRIEND, W_STRANGER]);
+        assert.equal(res.body.fallback, true);
+        assert.equal(res.body.visit, undefined);
+        assert.deepEqual([asked.kind, asked.page, asked.limit], ['watch', 2, 5]);
+    } finally {
+        watchFeedService.getWatchFeedPage = real.page;
+        recommendations.getRecommendations = real.plain;
+        console.error = real.error;
+    }
+    assert.equal((await call(controller.getRankedWatches, { query: {} })).body.fallback, false);
+});

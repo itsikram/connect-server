@@ -125,7 +125,7 @@ const unitHash = (text) => {
  * The six marks, the total and the facts behind it for one post.
  * `viewer` is the object built by services/feed/viewerContext.js.
  */
-const scorePost = (post, viewer, { now, scale = MIN_ENGAGEMENT_SCALE, seed = '' } = {}) => {
+const scorePost = (post, viewer, { now, scale = MIN_ENGAGEMENT_SCALE, seed = '', weights = WEIGHTS } = {}) => {
     const authorId = post.authorId ? String(post.authorId) : '';
     const relation = relationOf(authorId, viewer);
     const ageHours = Math.max(0, (now - post.createdAt) / HOUR_MS);
@@ -178,13 +178,13 @@ const scorePost = (post, viewer, { now, scale = MIN_ENGAGEMENT_SCALE, seed = '' 
     }
 
     const parts = {
-        relation: WEIGHTS.affinity * Math.min(base, 1),
-        interact: WEIGHTS.affinity * (affinity - Math.min(base, 1)),
-        topic: WEIGHTS.interest * interest,
-        new: WEIGHTS.recency * recency,
-        popular: WEIGHTS.engagement * engagement,
-        social: WEIGHTS.social * social,
-        profile: WEIGHTS.profile * profile,
+        relation: weights.affinity * Math.min(base, 1),
+        interact: weights.affinity * (affinity - Math.min(base, 1)),
+        topic: weights.interest * interest,
+        new: weights.recency * recency,
+        popular: weights.engagement * engagement,
+        social: weights.social * social,
+        profile: weights.profile * profile,
     };
     let score = parts.relation + parts.interact + parts.topic + parts.new + parts.popular + parts.social + parts.profile;
 
@@ -194,7 +194,9 @@ const scorePost = (post, viewer, { now, scale = MIN_ENGAGEMENT_SCALE, seed = '' 
 
     const consumed = !ownFresh && (viewer.seen?.has(post.id) || viewer.engaged?.has(post.id));
     const resurfaced = consumed && Boolean(viewer.resurfaced?.has(post.id));
-    if (consumed) score *= resurfaced ? RESURFACED_FACTOR : SEEN_FACTOR;
+    // `seenFactors`: how far down one seen item goes, when the feed knows
+    // more than "seen" (a video watched to the end sinks further).
+    if (consumed) score *= resurfaced ? RESURFACED_FACTOR : viewer.seenFactors?.get(post.id) ?? SEEN_FACTOR;
     if (disliked) score *= 1 - TOPIC_DISLIKE * disliked;
     if (authorPoints < 0) score *= 1 - AUTHOR_DISLIKE * Math.min(1, -authorPoints / AUTHOR_DISLIKE_SCALE);
     if (post.flagged && stranger) score *= FLAGGED_FACTOR;
@@ -369,17 +371,19 @@ const diversify = (scored, head = DIVERSITY_HEAD) => {
  *
  * posts:  [{ id, authorId, createdAt (ms), topics, hashtags, reacts, comments,
  *            shares, isOfficial, flagged, same }]
+ * `weights`: the share of each mark, when it is not the home feed's own
+ * (the video feed leans more on interest: services/feed/watchFeedService.js).
  * `same` lists keys a post shares with others that say the same thing (the
  * same words by one author, a post and its re-shares): one of them is enough
  * near the top.
  */
-const rankFeed = (posts, viewer, { now = Date.now(), seed = '' } = {}) => {
+const rankFeed = (posts, viewer, { now = Date.now(), seed = '', weights = WEIGHTS } = {}) => {
     const shown = posts.filter(
         (post) => !viewer.hidden?.has(post.id) && !(post.authorId && viewer.snoozed?.has(String(post.authorId))),
     );
     const scale = engagementScale(shown);
     const scored = shown
-        .map((post) => scorePost(post, viewer, { now, scale, seed }))
+        .map((post) => scorePost(post, viewer, { now, scale, seed, weights }))
         .sort((a, b) => b.score - a.score || (a.id < b.id ? 1 : -1));
     const ordered = diversify(scored);
     const contexts = new Map();
