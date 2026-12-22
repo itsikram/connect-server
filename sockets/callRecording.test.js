@@ -203,8 +203,11 @@ test('a stranger cannot ask, answer, start or sync someone else\'s call', async 
     const prompt = once(callee, 'call-record-request');
     caller.emit('call-record-request', { to: 'rb4', channelName, kind: 'audio' });
     const [{ requestId }] = await Promise.all([asked, prompt]);
+    // Watched for less than the time the question stays open (300 ms here):
+    // with an equal wait, the question's own "timeout" answer arrived inside
+    // the watch on a slower machine and failed the test.
     await Promise.all([
-        noEvent(caller, 'call-record-response'),
+        noEvent(caller, 'call-record-response', 150),
         stranger.emit('call-record-answer', { to: 'ra4', channelName, requestId, allow: true }),
     ]);
     // Claiming the caller's recording started.
