@@ -61,6 +61,8 @@ test.before(async () => {
         const profileId = socket.handshake.query.profile;
         socket.join(String(profileId));
         walkieSocket(io, socket, profileId);
+        // Lets a test wait until the server has handled what a socket sent.
+        socket.on('test:ping', (ack) => { if (typeof ack === 'function') ack(); });
     });
     await new Promise((resolve) => server.listen(0, resolve));
     url = `http://127.0.0.1:${server.address().port}`;
@@ -285,10 +287,22 @@ test('ICE servers come from the environment', () => {
 
 // ---- Auto join ---------------------------------------------------------------
 
-const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Waits until the server has handled everything each open socket sent (events
+// of one socket are handled in order, so one round trip each is enough) and
+// every socket has what the server sent it, then a little longer. A fixed
+// wait alone failed on a busy GitHub runner: a "leave" was handled after the
+// next step's "join", so the invite never came.
+const settle = async (ms = 60) => {
+    await Promise.all(clients.filter((c) => c.connected).map((c) => new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2000);
+        c.emit('test:ping', () => { clearTimeout(timer); resolve(); });
+    })));
+    await sleep(ms);
+};
 // Also waits until the sockets the test before closed are gone from the server.
 const reset = async () => {
-    for (let i = 0; i < 100 && walkieSocket.channels.size; i += 1) await settle(20);
+    for (let i = 0; i < 100 && walkieSocket.channels.size; i += 1) await sleep(20);
     JOINS.clear();
     FOCUSED.clear();
     pushes.length = 0;
