@@ -7,6 +7,7 @@ const { senderDisplayName } = require('../utils/messagePreview')
 const { findConversationPage, latestMessageIdsByPeer } = require('../utils/conversationPage')
 const { requestContacts } = require('../utils/requestContacts')
 const { messagedContacts } = require('../utils/messagedContacts')
+const { hideChat, hiddenChatsOf, withoutHidden } = require('../utils/hiddenChats')
 const presence = require('../sockets/presence')
 const {
     isSecureRequest,
@@ -193,9 +194,11 @@ exports.getChatList = async(req,res,next) => {
         const withRequests = String(req.query.requests || '') === '1';
         // Latest message id per peer (one indexed scan per direction) and the
         // profile's connects don't depend on each other: load them together.
-        const [sentIds, receivedIds, myProfileRow] = await Promise.all([
+        const [sentIds, receivedIds, hiddenChats, myProfileRow] = await Promise.all([
             latestMessageIdsByPeer(profileIdStr, 'sent'),
             latestMessageIdsByPeer(profileIdStr, 'received'),
+            // People this profile took out of the list ("Delete chat")
+            hiddenChatsOf(profileIdStr),
             prisma.profile.findUnique({
                 where: { id: profileIdStr },
                 // Slim connect fields (avoid shipping tokens, push subs, nested connects)
@@ -305,7 +308,8 @@ exports.getChatList = async(req,res,next) => {
         profileContacts.sort((a, b) => timeOf(b) - timeOf(a));
 
         clearTimeout(timeout);
-        return res.status(200).json(profileContacts);
+        // A removed chat stays out until a new message or connect request.
+        return res.status(200).json(withoutHidden(profileContacts, hiddenChats));
         
     } catch (error) {
         clearTimeout(timeout);
@@ -890,9 +894,15 @@ exports.deleteConversation = async (req, res, next) => {
     try {
         const profileId = String(req.profile?._id || '');
         const connectId = req.body?.connectId;
+        // `hide: true` ("Delete chat"): the person also leaves my message
+        // list until there is a new message. Only my own list changes.
+        const hide = req.body?.hide === true || req.body?.hide === 'true';
 
         if (!profileId || !connectId) {
             return res.status(400).json({ message: 'Profile ID and connect ID are required' });
+        }
+        if (hide && (!isValidObjectId(connectId) || String(connectId) === profileId)) {
+            return res.status(400).json({ message: 'Invalid connect ID' });
         }
 
         const conversationQuery = conversationWhere(profileId, connectId);
@@ -903,12 +913,24 @@ exports.deleteConversation = async (req, res, next) => {
         await deleteCloudinaryResources(messages.map((message) => message.attachment));
         await deleteSecureContent(messages.filter((message) => message.messageType === 'secure').map((message) => message.id));
 
+        // After the messages are gone, so that nothing is newer than the moment.
+        let hidden = false;
+        if (hide) {
+            try {
+                await hideChat(profileId, connectId);
+                hidden = true;
+            } catch (error) {
+                console.warn('Could not remove the chat from the list:', error?.message || error);
+            }
+        }
+
         const io = req.app.get('io');
         if (io) {
             io.to(profileId).emit('conversationDeleted', {
                 profileId,
                 connectId: String(connectId),
                 deletedCount: result.deletedCount || 0,
+                hidden,
             });
             io.to(String(connectId)).emit('conversationDeleted', {
                 profileId: String(connectId),
@@ -920,6 +942,7 @@ exports.deleteConversation = async (req, res, next) => {
         return res.status(200).json({
             message: 'Conversation deleted successfully',
             deletedCount: result.deletedCount || 0,
+            hidden,
         });
     } catch (error) {
         console.error('Error deleting conversation:', error);
