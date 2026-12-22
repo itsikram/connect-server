@@ -433,9 +433,14 @@ exports.unregisterAllOtherDeviceTokens = async (req, res, next) => {
     // If currentToken is provided, keep it; otherwise, remove all tokens
     const previousCount = profile.deviceTokens?.length || 0;
     if (currentToken) {
-      // Remove all tokens except the current one
+      // Remove all tokens except the current one, and that same iPhone's
+      // address for Apple call pushes (utils/apnsVoip.js), which is stored
+      // beside it.
+      const { parseVoipDeviceToken } = require("../utils/apnsVoip");
       profile.deviceTokens = profile.deviceTokens.filter(
-        (token) => token === currentToken,
+        (token) =>
+          token === currentToken ||
+          parseVoipDeviceToken(token)?.paired === currentToken,
       );
     } else {
       // Remove all tokens
@@ -507,6 +512,26 @@ exports.rejectIncomingCallFromPush = async (req, res, next) => {
       await rejectCallFromPush(io, calleeId, { callerId, channelName }, isAudio);
     }
     return res.status(200).json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Where a call stands ('ringing', 'accepted', 'finished', 'unknown'), for a
+ * phone that rings because of a push and may have missed the call ending.
+ */
+exports.incomingCallState = async (req, res, next) => {
+  try {
+    const channelName = String(req.body?.channelName || "").trim();
+    if (!channelName) {
+      return res.status(400).json({ message: "channelName is required" });
+    }
+    // Required here: callingSocket loads push helpers this module also uses.
+    const { callState } = require("../sockets/callingSocket");
+    return res
+      .status(200)
+      .json({ state: callState(channelName, String(req.profile._id)) });
   } catch (err) {
     next(err);
   }

@@ -12,6 +12,7 @@ const {
   getNewNotifications,
   rejectIncomingCallFromPush,
   notifyIncomingCallRingingFromPush,
+  incomingCallState,
   resolveLudoInviteNotifications,
   resolveChessInviteNotifications,
 } = require("../controllers/notificationController");
@@ -31,6 +32,7 @@ Router.post(
 Router.post("/send-test", isAuth, sendTestPush);
 Router.post("/call/reject-push", isAuth, rejectIncomingCallFromPush);
 Router.post("/call/notify-ringing", isAuth, notifyIncomingCallRingingFromPush);
+Router.post("/call/state", isAuth, incomingCallState);
 Router.post("/viewall", isAuth, notificationViewAll);
 Router.get("/", isAuth, cacheResponse({ ttl: 15, tags: NOTIFICATION_TAGS }), getNotifications);
 Router.get("/new", isAuth, getNewNotifications);

@@ -576,3 +576,37 @@ test('a blocked person cannot ring, in either direction', async () => {
     assert.equal((await rings).from, 'blockedcaller');
     caller.emit('audio-call-cancel', { to: 'blocker', channelName: 'block-3' });
 });
+
+test('call state for a phone that rings from a push: ringing, accepted, finished, unknown', async () => {
+    const caller = await connect('s1');
+    const callee = await connect('s2');
+
+    const first = 's1-s2-state-1';
+    const ring = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 's2', channelName: first, isAudio: true });
+    await ring;
+    assert.equal(callingSocket.callState(first, 's2'), 'ringing');
+    assert.equal(callingSocket.callState(first, 's1'), 'ringing');
+    assert.equal(callingSocket.callState(first, 'stranger'), 'unknown');
+    assert.equal(callingSocket.callState('never-a-call', 's2'), 'unknown');
+
+    // The caller hangs up before the phone is connected: the phone can still find out.
+    const stopped = once(callee, 'audio-call-cancelled');
+    caller.emit('audio-call-cancel', { to: 's2', channelName: first });
+    await stopped;
+    assert.equal(callingSocket.callState(first, 's2'), 'finished');
+
+    const second = 's1-s2-state-2';
+    const ringAgain = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 's2', channelName: second, isAudio: true });
+    await ringAgain;
+    const accepted = once(caller, 'call-accepted');
+    callee.emit('answer-call', { to: 's1', channelName: second, isAudio: true });
+    await accepted;
+    assert.equal(callingSocket.callState(second, 's2'), 'accepted');
+
+    const ended = once(callee, 'audio-call-ended');
+    caller.emit('audio-call-end', { to: 's2', channelName: second });
+    await ended;
+    assert.equal(callingSocket.callState(second, 's2'), 'finished');
+});

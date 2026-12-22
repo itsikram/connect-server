@@ -798,3 +798,18 @@ module.exports.rejectCallFromPush = (io, calleeId, { callerId, channelName }, is
 
 // Exposed for tests.
 module.exports.applyCallSync = applyCallSync;
+
+/**
+ * Where a call stands for one of its two people: 'ringing', 'accepted',
+ * 'finished' (ended within the last minute) or 'unknown' (not a call of this
+ * server, or not theirs). An iPhone that started ringing from an Apple call
+ * push asks this: it may have missed the caller hanging up.
+ */
+module.exports.callState = (channelName, profileId) => {
+    const call = channelName ? activeCalls.get(String(channelName)) : null;
+    if (call) {
+        if (!isParticipant(call, profileId)) return 'unknown';
+        return call.accepted ? 'accepted' : 'ringing';
+    }
+    return wasFinished(channelName) ? 'finished' : 'unknown';
+};
