@@ -12,8 +12,9 @@ const {
 
 // Suggestions go to anyone signed in: display fields only (no email, wallet,
 // location or block list).
-const { lastLocation: _location, ...SUGGESTION_SELECT } = CONNECT_PUBLIC_SELECT;
+const SUGGESTION_SELECT = CONNECT_PUBLIC_SELECT;
 const { blockedUsers: _blocked, ...SUGGESTION_GRAPH } = GRAPH_INCLUDE;
+const { attachVisibleLocations } = require("../utils/locationPrivacy");
 const { saveNotification } = require("./notificationController");
 const { sendPushToProfile } = require("../utils/pushNotifications");
 const sendEmailNotification = require("../utils/sendEmailNotification.js");
@@ -475,6 +476,9 @@ exports.getProfileConnect = async (req, res, next) => {
     if (!isValidId(profileId)) {
       return res.status(400).json({ message: "Invalid profile id" });
     }
+    // A position (`lastLocation`) is sent only for the people whose position
+    // the asker may see: see utils/locationPrivacy.js. The list can be anyone's.
+    const viewerId = req.profile?._id;
     const isSingle = Boolean(req.query.single);
     if (isSingle) {
       const connectData = await prisma.profile.findUnique({
@@ -482,6 +486,7 @@ exports.getProfileConnect = async (req, res, next) => {
         omit: PRIVATE_OMIT,
         include: GRAPH_INCLUDE,
       });
+      if (connectData) await attachVisibleLocations(viewerId, connectData);
       return res.json(shapeProfile(connectData));
     }
 
@@ -500,7 +505,6 @@ exports.getProfileConnect = async (req, res, next) => {
             username: true,
             banglaName: true,
             isActive: true,
-            lastLocation: true,
             presentAddress: true,
             permanentAddress: true,
             user: true,
@@ -513,6 +517,7 @@ exports.getProfileConnect = async (req, res, next) => {
     const connectProfile = {
       connects: connectRows.map((row) => populated(row.connectDoc, "user")).filter(Boolean),
     };
+    await attachVisibleLocations(viewerId, connectProfile.connects);
 
     const relationshipRows = await prisma.relationship.findMany({
       where: { OR: [{ userA: String(profileId) }, { userB: String(profileId) }] },

@@ -15,6 +15,7 @@ const {
   getConnectsLocations,
 } = require("./locationService");
 const { translate } = require("../../utils/localization/translations");
+const { viewableLocationIds } = require("../../utils/locationPrivacy");
 
 /**
  * Parse natural language queries
@@ -461,6 +462,11 @@ async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
             : "Connect profile not found.",
       };
     }
+
+    // The position is part of the text only when this person may see it
+    // (sharing on, no block between the two): utils/locationPrivacy.js.
+    const viewable = await viewableLocationIds(userProfileId, [connect.id]);
+    if (!viewable.has(String(connect.id))) connect.lastLocation = null;
 
     // Format detailed response
     let details =

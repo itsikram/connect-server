@@ -9,17 +9,19 @@ const { findProfileWithGraph } = require("../utils/profileGraph");
 /** Profile with its graph arrays (connects as ids), as Profile.findById returned. */
 const loadProfile = (profileId) => findProfileWithGraph({ id: String(profileId) });
 
+// Returns the saved position: profile reads leave lastLocation out unless asked.
 const saveLastLocation = (profileId, lat, lon) =>
   prisma.profile.update({
     where: { id: String(profileId) },
     data: { lastLocation: { latitude: lat, longitude: lon, timestamp: new Date() } },
+    select: { id: true, lastLocation: true },
   });
 const {
   getConnectsLocations,
   formatAIResponse,
   isValidLocation,
-  locationHiddenIds,
 } = require("../services/ai/locationService");
+const { viewableLocationIds } = require("../utils/locationPrivacy");
 const { translate } = require("../utils/localization/translations");
 
 /**
@@ -263,8 +265,9 @@ exports.getConnectLocation = async (req, res, next) => {
       });
     }
 
-    const hidden = await locationHiddenIds([connectProfile.id]);
-    if (!connectProfile.lastLocation || hidden.has(String(connectProfile.id))) {
+    // Sharing turned off, or a block between the two: no position.
+    const viewable = await viewableLocationIds(profileId, [connectProfile.id]);
+    if (!connectProfile.lastLocation || !viewable.has(String(connectProfile.id))) {
       return res.status(200).json({
         success: true,
         connect: {

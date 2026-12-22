@@ -39,7 +39,7 @@
     "test:speech": "node --test speech/speechWsServer.test.js",
     "test:media": "node --test Routes/mediaRoutes.test.js",
     "test:audio-only": "node --test utils/audioOnly.test.js",
-    "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js",
+    "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js utils/locationPrivacy.test.js config/prismaLocationOmit.test.js",
     "test:nearby": "node --test utils/nearbyPeople.test.js Routes/nearbyRoutes.test.js controllers/nearbySetting.test.js"
   },
   "keywords": [],
