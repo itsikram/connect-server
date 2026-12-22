@@ -7,6 +7,8 @@ const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
 const { keepConnectSoundFields } = require('../utils/connectSounds')
 const { normalizeVisibility } = require('../utils/settingVisibility')
 const { getRecordingMode, setRecordingMode, normalizeMode } = require('../utils/callRecordingPrefs')
+const nearbyStore = require('../utils/nearbyStore')
+const { nearby } = require('../utils/nearbyPeople')
 const cache = require('../utils/cache')
 
 const defaultSettings = () => ({
@@ -51,9 +53,15 @@ exports.getSetting = async (req, res, next) => {
 
         const settings = await findSetting(profileId)
         const own = String(profileId) === String(req.profile?._id)
-        // "Call recording requests" is kept in its own table (utils/callRecordingPrefs)
-        // and shown to its owner only.
-        const ownExtras = own ? { callRecordingRequests: await getRecordingMode(profileId) } : {}
+        // "Call recording requests" and "People nearby" are kept in their own
+        // tables (utils/callRecordingPrefs, utils/nearbyStore) and shown to
+        // their owner only. nearbyPeople: 'on' | 'off' | 'ask' (never chosen).
+        const ownExtras = own
+            ? {
+                callRecordingRequests: await getRecordingMode(profileId),
+                nearbyPeople: await nearbyStore.getMode(profileId),
+            }
+            : {}
         if (settings) {
             // Another profile's settings come without its private chat settings.
             if (!own) {
@@ -122,8 +130,24 @@ exports.updateSetting = async (req, res, next) => {
             await setRecordingMode(profileId, callRecordingRequests)
             cache.invalidateModels(['Setting'])
         }
-        const withExtras = (row) =>
-            callRecordingRequests ? { ...row, callRecordingRequests } : row
+
+        // Not a column either: the People nearby switch (true / false).
+        let nearbyPeople
+        if (settingObject.nearbyPeople !== undefined) {
+            nearbyPeople = nearbyStore.normalizeMode(settingObject.nearbyPeople)
+            delete settingObject.nearbyPeople
+            if (!nearbyPeople) {
+                return res.status(400).json({ message: 'Invalid choice. Use on or off' })
+            }
+            await nearbyStore.setMode(profileId, nearbyPeople)
+            if (nearbyPeople !== 'on') nearby(req.app?.get('io')).leave(profileId)
+            cache.invalidateModels(['Setting'])
+        }
+        const withExtras = (row) => ({
+            ...row,
+            ...(callRecordingRequests ? { callRecordingRequests } : {}),
+            ...(nearbyPeople ? { nearbyPeople } : {}),
+        })
 
         if (typeof settingObject.connectChatSettings === 'string') {
             try {
