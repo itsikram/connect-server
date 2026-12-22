@@ -7,6 +7,7 @@ const updateLastActive = require('../utils/updateLastActive');
 const callingSocket = require('./callingSocket');
 const screenShareSocket = require('./screenShareSocket');
 const walkieSocket = require('./walkieSocket');
+const shareSocket = require('./shareSocket');
 const { sendBump } = require('../utils/sendBump');
 const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
@@ -79,6 +80,7 @@ module.exports = function socketHandler(io) {
                 callingSocket(io, socket, profileId, onlineUsers);
                 screenShareSocket(io, socket, profileId);
                 walkieSocket(io, socket, profileId);
+                shareSocket(io, socket, profileId);
                 ludoSocket(io, socket, profileId);
                 chessSocket(io, socket, profileId);
             } catch (err) {
