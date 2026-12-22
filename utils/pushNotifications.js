@@ -1,6 +1,8 @@
 /**
  * Push delivery:
  * - `ExponentPushToken[...]` / Expo tokens → Expo Push API (expo-notifications / iOS & Android Expo builds).
+ * - `apnsvoip:...` entries → Apple call pushes, for incoming calls only (utils/apnsVoip.js).
+ *   They are left out of everything else here.
  * - Any other token → Firebase Cloud Messaging (native FCM registration tokens).
  * Optional: set EXPO_ACCESS_TOKEN for higher Expo push rate limits.
  */
@@ -20,6 +22,10 @@ const { getMessageAlertConfig, normalizeNotificationSoundId } = require('./conne
 const { messagePreview } = require('./messagePreview');
 const { resolvePushImageUrl, lookupSenderImage } = require('./pushImage');
 const { isProfileFocused } = require('../sockets/presence');
+const apnsVoip = require('./apnsVoip');
+
+// How long a call rings (the same value as in sockets/callingSocket.js).
+const RING_SECONDS = Math.round((Number(process.env.CALL_RING_TIMEOUT_MS) || 60000) / 1000);
 
 // Calls still ring through push, and `force` (test pushes) always sends;
 // anything else is skipped while the user has the app focused, since they
@@ -596,7 +602,7 @@ async function sendPushToProfile(profileId, notification = {}) {
   if (skipWhileFocused(profile?.id || profileId, notification)) {
     return { successCount: 0, failureCount: 0, skipped: 'focused' };
   }
-  const tokens = jsonArray(profile?.deviceTokens);
+  const { ordinary: tokens, voip } = apnsVoip.splitDeviceTokens(jsonArray(profile?.deviceTokens));
 
   let nextNotification = {
     ...notification,
@@ -621,11 +627,55 @@ async function sendPushToProfile(profileId, notification = {}) {
     };
   }
 
+  if (notification?.data?.type === 'incoming_call' && voip.length > 0 && apnsVoip.isConfigured()) {
+    return sendIncomingCallWithCallPush(profileId, tokens, voip, nextNotification);
+  }
+
   const result = await sendPushToTokens(tokens, nextNotification);
   if (Array.isArray(result?.invalidTokens) && result.invalidTokens.length > 0) {
     await removeStaleDeviceTokens(profileId, result.invalidTokens);
   }
   return result;
+}
+
+/**
+ * An incoming call for a profile with iPhones that take Apple call pushes.
+ * Those iPhones ring on their own call screen, also when the app is closed, so
+ * they do not get the ordinary notification as well; every other device gets
+ * it as always, at the same time. An iPhone whose call push Apple did not take
+ * gets the ordinary notification after all.
+ */
+async function sendIncomingCallWithCallPush(profileId, tokens, voip, notification) {
+  const paired = new Set(voip.map((entry) => entry.paired).filter(Boolean));
+  const others = tokens.filter((token) => !paired.has(String(token || '').trim()));
+  const none = { successCount: 0, failureCount: 0, invalidTokens: [] };
+
+  const [first, callPush] = await Promise.all([
+    others.length > 0 ? sendPushToTokens(others, notification) : none,
+    apnsVoip.sendCallPush(voip, notification.data, { ringSeconds: RING_SECONDS }),
+  ]);
+
+  const fallback = [
+    ...new Set(
+      callPush.failed
+        .map((entry) => entry.paired)
+        .filter((token) => token && tokens.some((t) => String(t || '').trim() === token)),
+    ),
+  ];
+  const second = fallback.length > 0 ? await sendPushToTokens(fallback, notification) : none;
+
+  const invalidTokens = [
+    ...new Set([...(first?.invalidTokens || []), ...(second?.invalidTokens || []), ...callPush.invalid]),
+  ];
+  if (invalidTokens.length > 0) {
+    await removeStaleDeviceTokens(profileId, invalidTokens);
+  }
+  return {
+    successCount: (first?.successCount || 0) + (second?.successCount || 0) + callPush.sent.length,
+    failureCount: (first?.failureCount || 0) + (second?.failureCount || 0) + callPush.failed.length,
+    invalidTokens,
+    callPushes: callPush.sent.length,
+  };
 }
 
 ensureFirebaseAdminInitialized();
@@ -871,7 +921,7 @@ async function sendDataPushToTokens(tokens = [], data = {}) {
 async function sendDataPushToProfile(profileId, data = {}) {
   if (!profileId) return { successCount: 0, failureCount: 0 };
   const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
-  const tokens = jsonArray(profile?.deviceTokens);
+  const tokens = apnsVoip.ordinaryDeviceTokens(jsonArray(profile?.deviceTokens));
   return sendDataPushToTokens(tokens, forAccount(profile?.id || profileId, data));
 }
 
@@ -921,7 +971,7 @@ async function sendChatMessageDataPush(receiverId, payload) {
   if (skipWhileFocused(profile?.id || receiverId, { data })) {
     return { successCount: 0, failureCount: 0, skipped: 'focused' };
   }
-  const tokens = jsonArray(profile?.deviceTokens);
+  const tokens = apnsVoip.ordinaryDeviceTokens(jsonArray(profile?.deviceTokens));
 
   if (!tokens.length) {
     console.warn('[FCM chat] no deviceTokens on profile; client must POST /api/notification/token/register', {
@@ -956,7 +1006,10 @@ module.exports.sendChatMessageDataPush = sendChatMessageDataPush;
 async function sendWalkieInvitePush(profileId, invite = {}) {
   if (!profileId || !invite.fromId) return { successCount: 0, failureCount: 0 };
   const profile = await findProfileByIdOrUser(profileId, { id: true, deviceTokens: true });
-  const tokens = jsonArray(profile?.deviceTokens).map((t) => String(t || '').trim()).filter(Boolean);
+  const tokens = apnsVoip
+    .ordinaryDeviceTokens(jsonArray(profile?.deviceTokens))
+    .map((t) => String(t || '').trim())
+    .filter(Boolean);
   if (!tokens.length) return { successCount: 0, failureCount: 0 };
 
   const name = String(invite.fromName || 'Someone');

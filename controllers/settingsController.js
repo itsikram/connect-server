@@ -6,6 +6,8 @@ const { isDriveStorageEnabled } = require('../utils/googleDrive')
 const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
 const { keepConnectSoundFields } = require('../utils/connectSounds')
 const { normalizeVisibility } = require('../utils/settingVisibility')
+const { getRecordingMode, setRecordingMode, normalizeMode } = require('../utils/callRecordingPrefs')
+const cache = require('../utils/cache')
 
 const defaultSettings = () => ({
     isShareEmotion: false,
@@ -48,16 +50,20 @@ exports.getSetting = async (req, res, next) => {
         }
 
         const settings = await findSetting(profileId)
+        const own = String(profileId) === String(req.profile?._id)
+        // "Call recording requests" is kept in its own table (utils/callRecordingPrefs)
+        // and shown to its owner only.
+        const ownExtras = own ? { callRecordingRequests: await getRecordingMode(profileId) } : {}
         if (settings) {
             // Another profile's settings come without its private chat settings.
-            if (String(settings.profile) !== String(req.profile?._id)) {
+            if (!own) {
                 const { connectChatSettings, chatBackground, ...visible } = settings
                 return res.status(200).json(visible)
             }
-            return res.status(200).json(settings)
+            return res.status(200).json({ ...settings, ...ownExtras })
         }
 
-        return res.status(200).json(defaultSettings())
+        return res.status(200).json({ ...defaultSettings(), ...ownExtras })
     } catch (error) {
         next(error)
     }
@@ -105,6 +111,20 @@ exports.updateSetting = async (req, res, next) => {
             }
         }
 
+        // Not a column of `settings`: saved in its own table.
+        let callRecordingRequests
+        if (settingObject.callRecordingRequests !== undefined) {
+            callRecordingRequests = normalizeMode(settingObject.callRecordingRequests)
+            delete settingObject.callRecordingRequests
+            if (!callRecordingRequests) {
+                return res.status(400).json({ message: 'Invalid choice. Use ask or decline' })
+            }
+            await setRecordingMode(profileId, callRecordingRequests)
+            cache.invalidateModels(['Setting'])
+        }
+        const withExtras = (row) =>
+            callRecordingRequests ? { ...row, callRecordingRequests } : row
+
         if (typeof settingObject.connectChatSettings === 'string') {
             try {
                 settingObject.connectChatSettings = JSON.parse(settingObject.connectChatSettings)
@@ -143,7 +163,7 @@ exports.updateSetting = async (req, res, next) => {
         const existing = await findSetting(profileId)
         if (!existing) {
             const saved = await createSetting(profileId, settingObject)
-            return res.status(200).json(saved)
+            return res.status(200).json(withExtras(saved))
         }
 
         // Per-connection ringtone / message sound survive a save from an
@@ -165,7 +185,7 @@ exports.updateSetting = async (req, res, next) => {
             if (existing?.chatBackground && existing.chatBackground !== updatedSetting.chatBackground) {
                 await deleteCloudinaryResources([existing.chatBackground])
             }
-            return res.status(200).json(updatedSetting)
+            return res.status(200).json(withExtras(updatedSetting))
         }
 
         return res.status(404).json({ message: 'Settings not found' })
