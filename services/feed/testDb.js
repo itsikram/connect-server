@@ -4,6 +4,7 @@
 const { prisma } = require('../../utils/db');
 const cache = require('../../utils/cache');
 const { forgetFacts } = require('./postFacts');
+const { forgetWatchFacts } = require('./watchFacts');
 
 const plain = (value) => (value instanceof Date ? value.getTime() : value ?? null);
 const same = (a, b) => plain(a) === plain(b);
@@ -67,6 +68,13 @@ const table = (rows, { unique = [], decorate = (row) => row, model = '', relatio
             rows.filter((row) => matches(row, where, relations)).forEach((row) => counts.set(row[field], (counts.get(row[field]) || 0) + 1));
             return [...counts].map(([value, count]) => ({ [field]: value, _count: { _all: count } }));
         },
+        update: async ({ where, data }) => {
+            const row = rows.find((item) => matches(item, where));
+            if (!row) throw new Error('testDb: no row to update');
+            Object.assign(row, data, { updatedAt: new Date() });
+            touched();
+            return { id: row.id };
+        },
         createMany: async ({ data, skipDuplicates }) => {
             let count = 0;
             for (const item of [].concat(data)) {
@@ -102,7 +110,9 @@ const table = (rows, { unique = [], decorate = (row) => row, model = '', relatio
  * Puts `data` in place of the database and empties every cache.
  * data: { profiles, posts, reacts, comments, shares, views, reports,
  *         connects, requests, blocks, officialConnects, follows,
- *         relationships, messages, feedback, settings }
+ *         relationships, messages, feedback, settings,
+ *         watches, watchReacts, watchShares, watchViews }
+ * A comment row belongs to a post (`post`) or to a video (`watch`).
  * Returns the tables, so a test can change rows and look at what was written.
  */
 const useDb = (data = {}) => {
@@ -120,6 +130,15 @@ const useDb = (data = {}) => {
         viewers: [],
         comments: [],
     });
+    const watchReacts = rowsOf('watchReacts');
+    const watchShares = rowsOf('watchShares');
+    const fullWatch = (watch) => ({
+        ...watch,
+        authorDoc: withId(profiles.find((profile) => profile.id === watch.author) || null),
+        reacts: watchReacts.filter((row) => row.watch === watch.id).map((row) => ({ id: row.id, profile: row.profile, type: row.type })),
+        shares: watchShares.filter((row) => row.watch === watch.id).map((row) => ({ id: row.id, profile: row.profile })),
+        comments: [],
+    });
     const profileOf = (field) => (row) => {
         const found = profiles.find((profile) => profile.id === row[field]);
         return found && { isOfficial: false, ...found };
@@ -131,6 +150,10 @@ const useDb = (data = {}) => {
         comment: table(rowsOf('comments')),
         postShare: table(shares),
         postViewer: table(rowsOf('views'), { unique: ['post', 'profile'] }),
+        watch: table(rowsOf('watches'), { decorate: fullWatch }),
+        watchReact: table(watchReacts),
+        watchShare: table(watchShares),
+        watchView: table(rowsOf('watchViews'), { unique: ['watch', 'profile'] }),
         report: table(rowsOf('reports')),
         profileConnect: table(rowsOf('connects'), {
             unique: ['profile', 'connect'],
@@ -149,6 +172,7 @@ const useDb = (data = {}) => {
     Object.defineProperty(prisma, '$executeRawUnsafe', { value: async () => 0, configurable: true });
     cache.clear();
     forgetFacts();
+    forgetWatchFacts();
     return tables;
 };
 

@@ -17,11 +17,11 @@ const socialLine = ({ social, how }, whoName) => {
     return social === 1 ? `${whoName} ${verb}` : `${whoName} and ${others(social - 1)} ${verb}`;
 };
 
-const relationLine = (context, author) => {
+const relationLine = (context, author, noun) => {
     const name = author || 'the author';
     switch (context.relation) {
         case 'self':
-            return 'This is your own post.';
+            return `This is your own ${noun}.`;
         case 'close':
             return `You and ${name} are close connects.`;
         case 'connect':
@@ -36,21 +36,25 @@ const relationLine = (context, author) => {
 };
 
 const WHY_TEXT = {
-    relation: (context, names) => relationLine(context, names.author),
-    interact: (context, names) => `You often react to, comment on or chat with ${names.author || 'the author'}.`,
-    topic: (context) =>
+    relation: (context, names, noun) => relationLine(context, names.author, noun),
+    // In the video feed, watching someone's videos to the end counts here too.
+    interact: (context, names, noun) =>
+        noun === 'video'
+            ? `You often watch or respond to videos from ${names.author || 'the author'}, or chat with them.`
+            : `You often react to, comment on or chat with ${names.author || 'the author'}, or watch their videos.`,
+    topic: (context, names, noun) =>
         context.picked
             ? `You chose ${topicAbout(context.topic)} in your feed topics.`
-            : `You like posts about ${topicAbout(context.topic)}.`,
+            : `You like ${noun}s about ${topicAbout(context.topic)}.`,
     social: (context, names) => `${socialLine(context, names.who)}.`,
-    popular: () => 'Many people reacted to this post.',
+    popular: (context, names, noun) => `Many people reacted to this ${noun}.`,
     new: () => 'It was posted recently.',
     profile: (context, names) => `You and ${names.author || 'the author'} share a workplace, school or area.`,
 };
 
 const HEADLINE_TEXT = {
     social: (context, names) => socialLine(context, firstName(names.who)),
-    topic: (context) => `Because you like posts about ${topicAbout(context.topic)}`,
+    topic: (context, names, noun) => `Because you like ${noun}s about ${topicAbout(context.topic)}`,
     know: (context, names) => (names.author ? `You may know ${firstName(names.author)}` : 'People you may know'),
     popular: () => 'Popular on Connect',
     suggested: () => 'Suggested for you',
@@ -59,22 +63,23 @@ const HEADLINE_TEXT = {
 /**
  * { reason, why } for a ranked post. `context` comes from ranker.contextOf;
  * `names` holds the author's name and the name of one connect who reacted.
+ * `noun` is what the thing is called: "post", or "video" in the video feed.
  */
-const explain = (context, names = {}) => {
+const explain = (context, names = {}, noun = 'post') => {
     if (!context) return null;
     const headline = HEADLINE_TEXT[context.headline];
     const why = (context.why || [])
-        .map((kind) => ({ kind, text: WHY_TEXT[kind] ? WHY_TEXT[kind](context, names) : '' }))
+        .map((kind) => ({ kind, text: WHY_TEXT[kind] ? WHY_TEXT[kind](context, names, noun) : '' }))
         .filter((line) => line.text);
     if (context.resurfaced) {
         why.unshift({ kind: 'resurfaced', text: 'Your connects commented on it after you last saw it.' });
     }
     // Nothing ties the viewer to it: say plainly that it is a suggestion.
     if (!why.length && context.relation !== 'self') {
-        why.push({ kind: 'suggested', text: 'This is a public post. Connect shows some to help you find new people and topics.' });
+        why.push({ kind: 'suggested', text: `This is a public ${noun}. Connect shows some to help you find new people and topics.` });
     }
     return {
-        reason: headline ? { kind: context.headline, label: headline(context, names) } : null,
+        reason: headline ? { kind: context.headline, label: headline(context, names, noun) } : null,
         why,
     };
 };
