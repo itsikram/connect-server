@@ -26,6 +26,7 @@ const { sendWebPushToProfile } = require('../utils/webPush')
 const { getIncomingCallAlertForProfile } = require('../utils/ringtone')
 const { peerServersConfigured } = require('../utils/peerSocketAdapter')
 const config = require('../config/config.json');
+const { registerCallRecording, clearCallRecording } = require('./callRecording');
 
 // How long an unanswered call rings before it becomes a missed call.
 const RING_TIMEOUT_MS = Number(process.env.CALL_RING_TIMEOUT_MS) || 60000;
@@ -42,7 +43,8 @@ const CALLER_DISCONNECT_GRACE_MS = Number(process.env.CALLER_DISCONNECT_GRACE_MS
 //
 // channelName -> {
 //   channelName, callerId, calleeId, callerSocketId, isAudio,
-//   accepted, answeredSocketId, createdAt, acceptedAt, timer, logged
+//   accepted, answeredSocketId, createdAt, acceptedAt, timer, logged,
+//   recording (sockets/callRecording.js), recordAsks
 // }
 const activeCalls = new Map();
 // Fallback dedupe for call-log messages when no call record exists
@@ -60,6 +62,7 @@ const pruneStaleCalls = () => {
     for (const [channelName, call] of activeCalls.entries()) {
         if (now - call.createdAt > STALE_CALL_MS) {
             if (call.timer) clearTimeout(call.timer);
+            clearCallRecording(call);
             activeCalls.delete(channelName);
         }
     }
@@ -82,6 +85,7 @@ const removeCall = (channelName) => {
     const call = activeCalls.get(channelName);
     if (call) {
         clearCallTimer(call);
+        clearCallRecording(call);
         finishedCalls.set(String(channelName), Date.now());
     }
     activeCalls.delete(channelName);
@@ -764,6 +768,13 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
             text: transcript,
             isFinal: Boolean(isFinal),
         });
+    });
+
+    // Call recording consent and the "Recording" badge (sockets/callRecording.js).
+    registerCallRecording(io, socket, me, {
+        findCall: (channelName, profile, other) => (channelName ? findCall(channelName, profile, other) : null),
+        isLive: (call) => activeCalls.get(call.channelName) === call,
+        listCalls: () => Array.from(activeCalls.values()),
     });
 
     // Video filter the sender applied to its own camera, shown on the other
