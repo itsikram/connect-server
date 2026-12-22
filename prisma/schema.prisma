@@ -871,11 +871,11 @@ model OfficialConnect {
 model FeedFeedback {
   id        String    @id @default(cuid()) @db.VarChar(32)
   profile   String    @db.VarChar(32)
-  /// "post" | "author" | "topic" | "setting"
+  /// "post" | "watch" | "author" | "topic" | "setting"
   kind      String    @db.VarChar(16)
-  /// Post id, profile id, topic key or setting name
+  /// Post id, video id, profile id, topic key or setting name
   target    String    @db.VarChar(64)
-  /// post: 1 show more, -1 hidden. author: -1 snoozed. topic: 1 picked.
+  /// post, watch: 1 show more, -1 hidden. author: -1 snoozed. topic: 1 picked.
   /// setting "order": 1 newest first.
   value     Int       @default(0)
   expiresAt DateTime?
@@ -885,6 +885,27 @@ model FeedFeedback {
   @@unique([profile, kind, target])
   @@index([kind, target])
   @@map("feedfeedback")
+}
+
+// How much of each video a person watched (services/feed/watchViews.js). The
+// video feed shows a watched video lower and learns from what is watched to
+// the end. The table is created on first use, so live databases need no migration.
+model WatchView {
+  id        String   @id @default(cuid()) @db.VarChar(32)
+  watch     String   @db.VarChar(32)
+  profile   String   @db.VarChar(32)
+  /// The longest the person played it, in seconds
+  seconds   Int      @default(0)
+  /// How far through they got, 0 to 100
+  percent   Int      @default(0)
+  plays     Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([profile, watch])
+  @@index([watch])
+  @@index([profile, updatedAt])
+  @@map("watchviews")
 }
 
 // ───────────────────────────── Site / admin config ─────────────────────────────

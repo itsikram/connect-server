@@ -2,6 +2,7 @@ const { Prisma, prisma, pluck } = require('./db')
 const { deleteCloudinaryResources } = require('./cloudinaryCleanup')
 const { deleteSecureContent } = require('./secureMessages')
 const feedFeedback = require('../services/feed/feedbackStore')
+const watchViews = require('../services/feed/watchViews')
 const officialConnect = require('./officialConnect')
 
 /**
@@ -38,6 +39,7 @@ const deleteUserData = async (profileId) => {
     // The feed's table is created on first use; leave it out if that never
     // happened and it cannot be created now.
     const hasFeedTable = await feedFeedback.ensureTable().then(() => true, () => false)
+    const hasViewsTable = await watchViews.ensureTable().then(() => true, () => false)
     const hasOfficialTable = await officialConnect.ensureTable().then(() => true, () => false)
 
     const own = { profile: profileId }
@@ -80,7 +82,8 @@ const deleteUserData = async (profileId) => {
         prisma.setting.deleteMany({ where: own }),
         prisma.faceEncoding.deleteMany({ where: own }),
         prisma.userInterestProfile.deleteMany({ where: own }),
-        ...(hasFeedTable ? [feedFeedback.deletesForProfile(profileId, postIds)] : []),
+        ...(hasFeedTable ? [feedFeedback.deletesForProfile(profileId, postIds, watchIds)] : []),
+        ...(hasViewsTable ? [watchViews.deletesForProfile(profileId, watchIds)] : []),
         ...(hasOfficialTable ? [prisma.officialConnect.deleteMany({ where: { id: profileId } })] : []),
         prisma.aIChat.deleteMany({ where: byUser }),
         prisma.calendarEvent.deleteMany({ where: byUser }),

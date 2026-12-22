@@ -28,7 +28,7 @@ test('a connect\'s post has no line on the card but still says why', () => {
     assert.equal(told.reason, null);
     assert.deepEqual(told.why.map((line) => line.text), [
         'You and Rahim Uddin are connects.',
-        'You often react to, comment on or chat with Rahim Uddin.',
+        'You often react to, comment on or chat with Rahim Uddin, or watch their videos.',
     ]);
 });
 
@@ -59,4 +59,19 @@ test('no facts kept, nothing made up', () => {
     assert.deepEqual(plain.reason, { kind: 'suggested', label: 'Suggested for you' });
     // A suggestion with nothing behind it still has an honest answer to "why".
     assert.deepEqual(plain.why.map((line) => line.kind), ['suggested']);
+});
+
+test('a video is called a video in every line', () => {
+    const context = {
+        relation: 'none', headline: 'topic', why: ['interact', 'topic', 'popular'], topic: 'sports', picked: false, social: 0,
+    };
+    const told = explain(context, { author: 'Rahim Uddin' }, 'video');
+    assert.equal(told.reason.label, 'Because you like videos about sports');
+    assert.deepEqual(told.why.map((line) => line.text), [
+        'You often watch or respond to videos from Rahim Uddin, or chat with them.',
+        'You like videos about sports.',
+        'Many people reacted to this video.',
+    ]);
+    assert.equal(explain({ relation: 'self', why: ['relation'] }, {}, 'video').why[0].text, 'This is your own video.');
+    assert.match(explain({ relation: 'none', why: [] }, {}, 'video').why[0].text, /^This is a public video\./);
 });

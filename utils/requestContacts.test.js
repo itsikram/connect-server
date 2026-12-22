@@ -122,3 +122,52 @@ test('a request tells both sides at once, each with the row of the other', async
     assert.ok(!JSON.stringify(told).includes('secret'));
     assert.deepEqual(names(await chatList()), ['Ana:sent']);
 });
+
+// ── People I wrote to who are not connects ──────────────────────────────
+test('someone I wrote to is in the list from the first message, connected or not', async () => {
+    latest.sent = ['m1', 'm2'];
+    latest.received = ['m3', 'm4'];
+    db({
+        connects: [{ profile: ME, connect: CLEO }],
+        messages: [
+            { id: 'm1', senderId: ME, receiverId: CLEO, message: 'hi Cleo', timestamp: at(10) },
+            { id: 'm2', senderId: ME, receiverId: ANA, message: 'hello Ana', timestamp: at(20) },
+            // Ana answered: the row shows the newest message of the two.
+            { id: 'm3', senderId: ANA, receiverId: ME, message: 'who is this?', timestamp: at(25) },
+            // Ben only wrote to me: a stranger is not among my contacts until I answer.
+            { id: 'm4', senderId: BEN, receiverId: ME, message: 'buy now', timestamp: at(30) },
+        ],
+    });
+    for (const query of [{ requests: '1' }, {}]) {
+        const list = await chatList(query);
+        assert.deepEqual(names(list), ['Ana', 'Cleo']);
+        assert.equal(list[0].messages[0].message, 'who is this?');
+        assert.equal(list[0].request, undefined);
+        // Not connected: nothing private, and not whether they are online.
+        assert.equal(list[0].isOnline, false);
+        assert.equal(list[0].lastSeen, null);
+        assert.equal(list[0].person.lastActive, undefined);
+        assert.ok(!JSON.stringify(list[0]).includes('secret'));
+    }
+    latest.sent = [];
+    latest.received = [];
+});
+
+test('someone I wrote to is listed once, and not when blocked', async () => {
+    latest.sent = ['m1', 'm2', 'm3', 'm4'];
+    db({
+        messages: [
+            { id: 'm1', senderId: ME, receiverId: ANA, message: 'one', timestamp: at(1) },
+            { id: 'm2', senderId: ME, receiverId: BEN, message: 'two', timestamp: at(2) },
+            { id: 'm3', senderId: ME, receiverId: CLEO, message: 'three', timestamp: at(3) },
+            { id: 'm4', senderId: ME, receiverId: ME, message: 'note to self', timestamp: at(4) },
+        ],
+        // Ana also has a request from me: she stays that one row.
+        requests: [{ profile: ANA, requester: ME, createdAt: at(0) }],
+        blocks: [{ profile: BEN, blocked: ME }],
+    });
+    assert.deepEqual(names(await chatList()), ['Cleo', 'Ana:sent']);
+    // An app that never asks for requests, with no connects at all, still gets the people it wrote to.
+    assert.deepEqual(names(await chatList({})), ['Cleo', 'Ana']);
+    latest.sent = [];
+});

@@ -2,6 +2,8 @@ const { prisma, isValidId, toId, containsInsensitive } = require('../utils/db')
 const generateAndUploadThumbnail = require('../utils/generateThumbnail')
 const { enqueueCategorization } = require('../services/contentCategorizationQueue')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
+const { invalidateFeed } = require('../services/feed/feedService')
+const { forgetWatch } = require('../services/feed/watchViews')
 const {
     profileArgs,
     commentInclude,
@@ -77,6 +79,8 @@ exports.createWatch = async (req, res, next) => {
             },
         })
         enqueueCategorization(savedData.id, 'watch')
+        // Their own new video leads their video feed on the next visit.
+        invalidateFeed(profileId)
         const populated = shapeWatch(await prisma.watch.findUnique({
             where: { id: savedData.id },
             include: watchInclude({ author: profileArgs(['profilePic', 'fullName', 'displayName'], ['firstName', 'surname']) }),
@@ -119,6 +123,8 @@ exports.deleteWatch = async (req, res, next) => {
             prisma.cmntReply.deleteMany({ where: { parent: { in: commentIds } } }),
             prisma.comment.deleteMany({ where: { watch: existing.id } }),
         ])
+        forgetWatch(existing.id)
+        invalidateFeed(profileId)
         await deleteCloudinaryResources([
             existing.videoUrl,
             existing.thumbnail,
