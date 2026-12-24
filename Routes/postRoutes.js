@@ -1,12 +1,17 @@
 const Router = require('express').Router()
 const {createPost,deletePost,sharePost,getMyPosts,getNewsFeed, getSinglePost,updatePost} = require('../controllers/postController')
-const photosUpload = require('../middlewares/photosUpload')
+const multer = require('multer')
 const isAuth = require('../middlewares/isAuth')
 const optionalAuth = require('../middlewares/optionalAuth')
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
 
 
-Router.post('/create',isAuth,photosUpload.single('photos'),createPost)
+// The form carries text only: pictures and videos are uploaded first through
+// /upload, and their addresses come here. A file part is refused (400), so
+// nothing is ever written to the server's own folder.
+const postFields = multer({ limits: { fieldSize: 1024 * 1024, fields: 20 } }).none()
+
+Router.post('/create',isAuth,postFields,createPost)
 Router.post('/share', isAuth, sharePost)
 Router.post('/delete', isAuth, deletePost)
 Router.post('/update', isAuth, updatePost)
