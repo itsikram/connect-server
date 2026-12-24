@@ -3,6 +3,7 @@ const { rankPosts } = require('../utils/feedRanking')
 const { invalidateFeed } = require('../services/feed/feedService')
 const { enqueueCategorization } = require('../services/contentCategorizationQueue')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
+const { readMediaUrl, readGallery, readAudience, isAudience, readText } = require('../utils/postInput')
 const {
     profileArgs,
     commentInclude,
@@ -90,24 +91,31 @@ const findFullPost = async (id, extra) => shapePost(await prisma.post.findUnique
 exports.createPost = async (req, res, next) => {
     try {
         let profileId = toId(req.profile._id)
-        let caption = req.body.caption
-        let thumbnail_url = req.body.photos
-        let gallery = req.body.gallery
-        let feelings = req.body.feelings
-        let location = req.body.location
-        let audience = req.body.audience ? parseInt(req.body.audience) : 3
-        const { hashtags, mentions } = await extractPostTags(caption)
-        if (typeof gallery === 'string') {
-            try {
-                gallery = JSON.parse(gallery)
-            } catch (error) {
-                return res.status(400).json({ message: 'Gallery must be a valid JSON array' })
-            }
-        }
-        if (gallery === undefined || gallery === null || gallery === '') gallery = []
-        if (!Array.isArray(gallery) || gallery.some((url) => typeof url !== 'string' || !url.trim())) {
+        const body = req.body || {}
+        let caption = readText(body.caption)
+        let feelings = readText(body.feelings).trim()
+        let location = readText(body.location).trim()
+        // Anything but 1, 2 or 3 is saved as Only Me, never wider than asked.
+        let audience = readAudience(body.audience)
+        const gallery = readGallery(body.gallery)
+        if (!gallery) {
             return res.status(400).json({ message: 'Gallery must be an array of image URLs' })
         }
+        // Forms send a missing picture as '' or 'null'; that is no picture.
+        // Website copies from before this fix sent their "uploading" spinner
+        // in place of the first picture after "Add more images". The pictures
+        // that did upload are in the gallery, so the first of them leads.
+        const sentSpinner = typeof body.photos === 'string' && /\/assets\/images\/loading\.gif$/.test(body.photos.trim())
+        const photo = readMediaUrl(sentSpinner && gallery.length ? '' : body.photos)
+        if (photo.invalid) {
+            return res.status(400).json({ message: 'The photo or video did not finish uploading. Please add it again.' })
+        }
+        let thumbnail_url = photo.url
+        if (sentSpinner && !thumbnail_url && gallery.length) thumbnail_url = gallery.shift()
+        if (!caption && !thumbnail_url && !gallery.length && !feelings && !location) {
+            return res.status(400).json({ message: 'Write something or add a photo or video first.' })
+        }
+        const { hashtags, mentions } = await extractPostTags(caption)
 
         const savedData = await prisma.post.create({
             data: {
@@ -267,7 +275,7 @@ exports.getSinglePost = async (req, res, next) => {
 exports.updatePost = async (req, res, next) => {
     let { postId, caption, feelings, location, photos, audience, gallery } = req.body
     try {
-        const existing = isValidId(postId) ? await prisma.post.findUnique({ where: { id: String(postId) }, select: { id: true, author: true } }) : null
+        const existing = isValidId(postId) ? await prisma.post.findUnique({ where: { id: String(postId) }, select: { id: true, author: true, photos: true } }) : null
         if (!existing) {
             return res.status(404).json({ message: 'Post not found' })
         }
@@ -294,19 +302,18 @@ exports.updatePost = async (req, res, next) => {
         }
 
         if (photos !== undefined) {
-            updateData.photos = photos
+            const photo = readMediaUrl(photos)
+            // An edit screen sends the picture back as it was stored; only a
+            // changed value has to be a web address.
+            if (photo.invalid && photos !== existing.photos) {
+                return res.status(400).json({ message: 'The photo or video did not finish uploading. Please add it again.' })
+            }
+            if (!photo.invalid) updateData.photos = photo.url
         }
 
         if (gallery !== undefined) {
-            if (typeof gallery === 'string') {
-                try {
-                    gallery = JSON.parse(gallery)
-                } catch (error) {
-                    return res.status(400).json({ message: 'Gallery must be a valid JSON array' })
-                }
-            }
-
-            if (!Array.isArray(gallery) || gallery.some((url) => typeof url !== 'string' || !url.trim())) {
+            gallery = readGallery(gallery)
+            if (!gallery) {
                 return res.status(400).json({ message: 'Gallery must be an array of image URLs' })
             }
 
@@ -314,7 +321,10 @@ exports.updatePost = async (req, res, next) => {
         }
 
         if (audience !== undefined) {
-            updateData.audience = parseInt(audience, 10)
+            if (!isAudience(audience)) {
+                return res.status(400).json({ message: 'Choose Public, Connects or Only Me' })
+            }
+            updateData.audience = Number(audience)
         }
 
         await prisma.post.update({ where: { id: existing.id }, data: updateData })

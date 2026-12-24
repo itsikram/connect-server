@@ -4,6 +4,8 @@ const { enqueueCategorization } = require('../services/contentCategorizationQueu
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
 const { invalidateFeed } = require('../services/feed/feedService')
 const { forgetWatch } = require('../services/feed/watchViews')
+const { parseDriveMediaUrl, getDriveFileMeta } = require('../utils/googleDrive')
+const { readMediaUrl, readAudience, isAudience, readText, isCloudinaryUrl } = require('../utils/postInput')
 const {
     profileArgs,
     commentInclude,
@@ -36,18 +38,26 @@ const fullWatchInclude = () => watchInclude({ author: profileArgs(), comments: w
 
 exports.createWatch = async (req, res, next) => {
     const profileId = toId(req.profile._id)
-    const caption = req.body.caption || ''
-    const videoUrl = req.body.videoUrl
-    const thumbnailUrl = req.body.thumbnailUrl
-    const feeling = req.body.feeling || ''
-    const audience = Number.isFinite(Number(req.body.audience))
-        ? Number(req.body.audience)
-        : 3
+    const body = req.body || {}
+    const caption = readText(body.caption)
+    const feeling = readText(body.feeling).trim()
+    // Anything but 1, 2 or 3 is saved as Only Me, never wider than asked.
+    const audience = readAudience(body.audience)
 
     try {
-        if (!videoUrl || typeof videoUrl !== 'string') {
+        const video = readMediaUrl(body.videoUrl)
+        if (!video.url && !video.invalid) {
             return res.status(400).json({ message: 'videoUrl is required' })
         }
+        const videoUrl = video.url
+        // Only a video uploaded to this app's storage (/upload/video): the
+        // server reads the file to make its thumbnail, and people's players
+        // open the address.
+        if (video.invalid || !(parseDriveMediaUrl(videoUrl) || isCloudinaryUrl(videoUrl))) {
+            return res.status(400).json({ message: 'The video did not finish uploading. Please add it again.' })
+        }
+        const ownThumbnail = readMediaUrl(body.thumbnailUrl)
+        const thumbnailUrl = ownThumbnail.invalid ? null : ownThumbnail.url
 
         const cloudinaryFrameThumb = (url) => {
             if (!url || !url.includes('/upload/')) return ''
@@ -58,13 +68,34 @@ exports.createWatch = async (req, res, next) => {
         }
 
         let thumbnail = thumbnailUrl || ''
+        const driveFile = parseDriveMediaUrl(videoUrl)
+        if (thumbnail && driveFile) {
+            // With its own thumbnail the file is not read below, so check here
+            // that the address really is a video in this app's storage.
+            let meta
+            try {
+                meta = await getDriveFileMeta(driveFile.account, driveFile.fileId)
+            } catch (metaErr) {
+                const status = Number(metaErr?.response?.status || metaErr?.code)
+                // Drive being busy must not stop a post; a missing file must
+                meta = status === 404 ? null : {}
+            }
+            if (!meta || (meta.mimeType && !/^(video\/|application\/octet-stream)/i.test(meta.mimeType))) {
+                return res.status(400).json({ message: 'The video did not finish uploading. Please add it again.' })
+            }
+        }
         if (!thumbnail) {
             try {
                 const result = await generateAndUploadThumbnail(videoUrl)
                 thumbnail = result?.secure_url || ''
             } catch (thumbErr) {
+                if (thumbErr.code === 'VIDEO_NOT_FOUND') {
+                    return res.status(400).json({ message: 'The video did not finish uploading. Please add it again.' })
+                }
                 console.warn('Watch thumbnail generation failed, using fallback:', thumbErr.message)
-                thumbnail = cloudinaryFrameThumb(videoUrl) || videoUrl
+                // No picture is better than the video's own address: players
+                // then show the video's first frame instead of a broken image.
+                thumbnail = (isCloudinaryUrl(videoUrl) && cloudinaryFrameThumb(videoUrl)) || ''
             }
         }
 
@@ -75,7 +106,7 @@ exports.createWatch = async (req, res, next) => {
                 author: profileId,
                 thumbnail,
                 feeling,
-                audience: Math.trunc(audience),
+                audience,
             },
         })
         enqueueCategorization(savedData.id, 'watch')
@@ -276,7 +307,12 @@ exports.updateWatch = async (req, res, next) => {
 
         let updateFields = {}
         if (caption !== undefined) updateFields.caption = caption
-        if (audience !== undefined) updateFields.audience = Math.trunc(Number(audience))
+        if (audience !== undefined) {
+            if (!isAudience(audience)) {
+                return res.status(400).json({ message: 'Choose Public, Connects or Only Me' })
+            }
+            updateFields.audience = Number(audience)
+        }
 
         if (!watchId || Object.keys(updateFields).length === 0) {
             return res.status(400).json({ message: 'Nothing to update' })

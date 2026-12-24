@@ -21,7 +21,7 @@
     "test:message-status": "node --test utils/messageStatus.test.js",
     "test:messages": "node --test sockets/messageSocket.test.js utils/liveMoods.test.js utils/conversationPage.test.js utils/requestContacts.test.js",
     "test:ludo": "node --test sockets/ludo/engine.test.js sockets/ludo/host.test.js sockets/ludo/cluster.test.js",
-    "test:ci": "npm run test:ai-feed && npm run test:feed && npm run test:recovery && npm run test:calls && npm run test:call-recording && npm run test:walkie && npm run test:share && npm run test:socket-auth && npm run test:session && npm run test:access && npm run test:secure-messages && npm run test:message-status && npm run test:messages && npm run test:ludo && npm run test:expression-bridge && npm run test:face-login && npm run test:fb-download && npm run test:ai-agent && npm run test:speech && npm run test:media && npm run test:audio-only && npm run test:privacy && npm run test:nearby",
+    "test:ci": "npm run test:ai-feed && npm run test:feed && npm run test:recovery && npm run test:calls && npm run test:call-recording && npm run test:walkie && npm run test:share && npm run test:socket-auth && npm run test:session && npm run test:access && npm run test:secure-messages && npm run test:message-status && npm run test:messages && npm run test:ludo && npm run test:expression-bridge && npm run test:face-login && npm run test:fb-download && npm run test:ai-agent && npm run test:speech && npm run test:media && npm run test:posts && npm run test:audio-only && npm run test:privacy && npm run test:nearby",
     "start:lb": "node load-balancer/start-cluster.js",
     "start:lb:2": "node load-balancer/start-cluster.js 2",
     "start:lb:4": "node load-balancer/start-cluster.js 4",
@@ -38,6 +38,7 @@
     "test:ai-agent": "node --test controllers/aiCompleteController.test.js",
     "test:speech": "node --test speech/speechWsServer.test.js",
     "test:media": "node --test Routes/mediaRoutes.test.js",
+    "test:posts": "node --test utils/postInput.test.js",
     "test:audio-only": "node --test utils/audioOnly.test.js",
     "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js utils/locationPrivacy.test.js config/prismaLocationOmit.test.js",
     "test:nearby": "node --test utils/nearbyPeople.test.js Routes/nearbyRoutes.test.js controllers/nearbySetting.test.js"
