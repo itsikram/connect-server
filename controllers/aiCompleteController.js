@@ -24,6 +24,7 @@ const {
   toGeminiContents,
   wait,
 } = require("../utils/aiProviderUtils");
+const { shrinkForAi } = require("../utils/imageVariants");
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const GROK_URL = "https://api.x.ai/v1/chat/completions";
@@ -224,6 +225,8 @@ const buildOpenAiBody = ({
   // Groq's GPT-OSS models reason before they answer; "low" keeps them fast and
   // the extra tokens keep the reasoning from using up the reply.
   const reasons = providerLabel === "Groq" && /gpt-oss/i.test(String(model));
+  // Its picture model answers straight away when told not to reason.
+  const direct = providerLabel === "Groq" && /^qwen\//i.test(String(model));
   const bounded = isOllama && stream;
   const tokens = bounded
     ? Math.min(maxTokens, OLLAMA_MAX_TOKENS)
@@ -236,7 +239,7 @@ const buildOpenAiBody = ({
     ),
     temperature,
     ...(stream ? { stream: true } : {}),
-    ...(reasons ? { reasoning_effort: "low" } : {}),
+    ...(reasons ? { reasoning_effort: "low" } : direct ? { reasoning_effort: "none" } : {}),
   };
   if (json && !useTools) body.response_format = { type: "json_object" };
   if (useTools) {
@@ -1027,9 +1030,35 @@ const hasImages = (messages) =>
       message.content.some((part) => part?.type === "image_url"),
   );
 
+// Groq's chat models cannot see pictures; this one can (at most 3 at a time).
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b";
+const AI_PHOTO_SIDE = 1024;
+const DATA_IMAGE = /^data:image\/[^;,]+;base64,/i;
+
+/** Photos straight from a phone are several MB: more than Groq accepts. */
+const shrinkMessageImages = (messages) =>
+  Promise.all(
+    messages.map(async (message) => {
+      if (!hasImages([message])) return message;
+      const content = await Promise.all(
+        message.content.map(async (part) => {
+          const url = part?.type === "image_url" ? String(part.image_url?.url || "") : "";
+          if (!DATA_IMAGE.test(url)) return part;
+          const small = await shrinkForAi(Buffer.from(url.slice(url.indexOf(",") + 1), "base64"), AI_PHOTO_SIDE);
+          return small && small.buffer.length * 1.34 < url.length
+            ? { ...part, image_url: { url: `data:${small.mimeType};base64,${small.buffer.toString("base64")}` } }
+            : part;
+        }),
+      );
+      return { ...message, content };
+    }),
+  );
+
 /** The chosen provider first, then every enabled and configured alternative. */
 const providerCandidates = async ({ provider, model, apiKey, messages }) => {
-  const chosen = { provider, model, apiKey };
+  const pictures = hasImages(messages);
+  const modelFor = (name, usual) => (name === "groq" && pictures ? GROQ_VISION_MODEL : usual);
+  const chosen = { provider, model: modelFor(provider, model), apiKey };
   // Someone using their own key asked for exactly that provider.
   if (apiKey) return [chosen];
   const status = await publicAiStatus();
@@ -1038,9 +1067,11 @@ const providerCandidates = async ({ provider, model, apiKey, messages }) => {
   for (const name of FALLBACK_PROVIDERS) {
     if (name === provider || status.enabled?.[name] === false) continue;
     if (!status.configured?.[name] || !status.models?.[name]) continue;
-    // Groq's chat models cannot see pictures.
-    if (name === "groq" && hasImages(messages)) continue;
-    others.push({ provider: name, model: status.models[name], apiKey: await getProviderKey(name) });
+    others.push({
+      provider: name,
+      model: modelFor(name, status.models[name]),
+      apiKey: await getProviderKey(name),
+    });
   }
   const all = [chosen, ...others].filter((item) => item.apiKey && item.model);
   return [
@@ -1187,7 +1218,13 @@ exports.completeAiChat = async (req, res) => {
       });
     }
 
-    const request = { system, messages, json, temperature, maxTokens };
+    const request = {
+      system,
+      messages: await shrinkMessageImages(messages),
+      json,
+      temperature,
+      maxTokens,
+    };
     const result = await runWithFallback(candidates, (candidate) =>
       candidate.provider === "gemini"
         ? completeGemini({ ...request, ...candidate, useTools })
@@ -1211,6 +1248,74 @@ exports.completeAiChat = async (req, res) => {
 
 // Reused by trusted backend workflows; API keys are resolved server-side by the caller.
 exports.completeGemini = completeGemini;
+
+// "Please try again in 17.6s" / "in 1m2.5s" / "in 350ms", in milliseconds.
+const retryDelay = (error) => {
+  const match = /try again in (?:(\d+)m(?!s))?([\d.]+)(ms|s)/i.exec(String(error?.message || ""));
+  if (!match) return null;
+  return Number(match[1] || 0) * 60000 + Number(match[2]) * (match[3] === "ms" ? 1 : 1000);
+};
+// All users share the picture model's limit per minute: a short wait gives an
+// answer where giving up at once would give an error.
+const MAX_LIMIT_WAIT_MS = 25 * 1000;
+
+/**
+ * One answer about pictures, from the first provider that can see them.
+ * `photos` are small `{ mimeType, buffer }` pictures (see shrinkForAi).
+ */
+exports.completeWithPhotos = async ({ system, text, photos, temperature = 0.6, maxTokens = 300, signal }) => {
+  const messages = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text },
+        ...photos.map(({ mimeType, buffer }) => ({
+          type: "image_url",
+          image_url: { url: `data:${mimeType};base64,${buffer.toString("base64")}` },
+        })),
+      ],
+    },
+  ];
+  const status = await publicAiStatus();
+  const usable = (name) => status.enabled?.[name] !== false && Boolean(status.configured?.[name]);
+  const provider = [status.defaultProvider, ...FALLBACK_PROVIDERS].find(
+    (name) => FALLBACK_PROVIDERS.includes(name) && usable(name),
+  );
+  if (!provider) {
+    throw Object.assign(new Error("No AI provider is set up"), { status: 503 });
+  }
+  const request = { system, messages, json: false, temperature, maxTokens, signal };
+  for (let attempt = 0; ; attempt += 1) {
+    const candidates = await providerCandidates({ provider, model: status.models?.[provider], messages });
+    let overLimit = null;
+    try {
+      return await runWithFallback(
+        candidates,
+        (candidate) =>
+          (candidate.provider === "gemini"
+            ? completeGemini({ ...request, ...candidate })
+            : completeOpenAi({
+                ...request,
+                ...candidate,
+                ...openAiOptionsFor({ provider: candidate.provider, useTools: false }),
+              })
+          ).catch((error) => {
+            if (isRateLimitError(error.status, null, error)) overLimit = overLimit || error;
+            throw error;
+          }),
+        { signal },
+      );
+    } catch (error) {
+      // "Busy" says more than another provider's missing credit.
+      const delay = overLimit && retryDelay(overLimit);
+      if (attempt || delay === null || delay > MAX_LIMIT_WAIT_MS || signal?.aborted) {
+        throw overLimit ? Object.assign(overLimit, { status: 429 }) : error;
+      }
+      await wait(delay + 300);
+      if (signal?.aborted) throw error;
+    }
+  }
+};
 
 const openSse = (res) => {
   res.status(200);
@@ -1447,7 +1552,7 @@ exports.streamAiChat = async (req, res) => {
     openSse(res);
     const request = {
       system,
-      messages,
+      messages: await shrinkMessageImages(messages),
       json,
       temperature,
       maxTokens,

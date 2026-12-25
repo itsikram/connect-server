@@ -35,7 +35,7 @@
     "test:expression-bridge": "node --test sockets/expressionBridge.test.js",
     "test:face-login": "node --test controllers/faceLogin.test.js",
     "test:fb-download": "node --test services/fbDownloadService.test.js",
-    "test:ai-agent": "node --test controllers/aiCompleteController.test.js",
+    "test:ai-agent": "node --test controllers/aiCompleteController.test.js controllers/photoCaption.test.js",
     "test:speech": "node --test speech/speechWsServer.test.js",
     "test:media": "node --test Routes/mediaRoutes.test.js",
     "test:posts": "node --test utils/postInput.test.js",

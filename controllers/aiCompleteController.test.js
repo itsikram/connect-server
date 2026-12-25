@@ -146,6 +146,34 @@ test("pictures reach Gemini on the non-streaming endpoint too", async () => {
   assert.deepEqual(result.body, { text: "A cat", provider: "gemini", model: "gemini-3.8-flash" });
 });
 
+test("Groq answers about a picture with its model that can see, also as the stand-in", async () => {
+  const picture = user([
+    { type: "text", text: "Write a caption" },
+    { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+  ]);
+  const reply = () => ({ status: 200, data: { choices: [{ message: { content: "A cat" } }] } });
+  settings.keys = { gemini: "g1", groq: "q1" };
+  try {
+    const chosen = await withProvider(reply, () =>
+      ask("completeAiChat", { provider: "groq", model: "openai/gpt-oss-20b", useTools: false, messages: picture }));
+    assert.equal(chosen.calls[0].body.model, "qwen/qwen3.8-27b");
+    assert.equal(chosen.result.body.text, "A cat");
+
+    const standIn = await withProvider(
+      ({ url }) => (url.includes("googleapis") ? failure(402, "Your credits are depleted.") : reply()),
+      () => ask("completeAiChat", { useTools: false, messages: picture }),
+    );
+    assert.equal(standIn.calls.at(-1).body.model, "qwen/qwen3.8-27b");
+    assert.equal(standIn.result.body.provider, "groq");
+
+    const words = await withProvider(reply, () =>
+      ask("completeAiChat", { provider: "groq", model: "openai/gpt-oss-20b", useTools: false, messages: user("hi") }));
+    assert.equal(words.calls[0].body.model, "openai/gpt-oss-20b");
+  } finally {
+    settings.keys = { gemini: "g1" };
+  }
+});
+
 test("replies get enough room for JSON plans and long translations", async () => {
   const limitFor = async (body) => {
     const { calls } = await withProvider(() => gemini("{}"), () => ask("completeAiChat", { messages: user("x"), ...body }));
