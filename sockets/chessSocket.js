@@ -1,430 +1,292 @@
-// Chess game socket handler for online multiplayer and connect invites
+// Chess over Socket.IO. Games are hosted by the server (see ./chess/host.js
+// and ./chess/core.js): clients send intents and receive the authoritative
+// `chess:state`. The same shape as Ludo (./ludoSocket.js).
+//
+// Client -> server (every event takes an optional ack callback):
+//   chess:create        { opponent: { kind: bot|local|invite|open, level?, profileId?, name?, avatar? }, color?, host? }
+//   chess:join          { gameId }                 open the board (players) / view it
+//   chess:accept        { gameId }                 take the free seat; the game starts
+//   chess:invites:dismiss { gameId }               decline an invite
+//   chess:invite        { gameId, to }             host: invite a connect
+//   chess:reinvite      { gameId }                 nudge the other player back
+//   chess:start         { gameId, level? }         host: play the computer instead of waiting
+//   chess:move          { gameId, ply, from, to, promotion? }  also the computer's moves (worked out by the player's device)
+//   chess:undo / chess:draw / chess:resign { gameId }
+//   chess:answer        { gameId, what: draw|takeback|rematch, yes }
+//   chess:rematch / chess:restart { gameId }
+//   chess:pause / chess:resume    { gameId }
+//   chess:replace:bot   { gameId, level? }         the computer takes over for an opponent who is away
+//   chess:seat:update   { gameId, playerIndex, name?, avatar?, level? }
+//   chess:leave         { gameId }                 ends the game (a running game with a person counts as lost)
+//   chess:board:closed  { gameId }                 left the board but kept the seat (saved for later)
+//   chess:state:get     { gameId }
+//   chess:ping          { gameId? }                health probe + presence heartbeat
+//   chess:games:get / chess:invites:get
+// Server -> client: chess:state, chess:games, chess:invites, chess:invite,
+//   chess:game:removed, chess:seat:replaced, chess:error
+
+const { createChessHost } = require("./chess/host");
+const store = require("./chess/store");
+const { createCluster } = require("./ludo/cluster");
 const { profileIdOf } = require("./socketAuth");
 
-const STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-
-const games = new Map(); // gameId -> game snapshot
-const userInvites = new Map(); // profileId -> [{ gameId, by, name, avatar, ts }]
-const playerSockets = new Map(); // profileId -> Set<socketId>
-
-// Games and invites live in memory only, so they are swept: finished games
-// shortly after gameover (a rematch resets them first), others once idle.
-const ENDED_GAME_TTL_MS = 10 * 60 * 1000;
-const IDLE_GAME_TTL_MS = 6 * 60 * 60 * 1000;
-const INVITE_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_GAMES_PER_CREATOR = 20;
-
-const sweep = () => {
-  const now = Date.now();
-  games.forEach((game, gameId) => {
-    const idle = now - (game.updatedAt || game.createdAt);
-    if ((game.endedAt && now - game.endedAt > ENDED_GAME_TTL_MS) || idle > IDLE_GAME_TTL_MS) {
-      games.delete(gameId);
-    }
-  });
-  userInvites.forEach((list, pid) => {
-    const fresh = list.filter((invite) => now - Number(invite.ts || 0) < INVITE_TTL_MS && games.has(invite.gameId));
-    if (fresh.length) userInvites.set(pid, fresh);
-    else userInvites.delete(pid);
-  });
+const LOUD_EVENTS = new Set(["action-error", "hook-error", "save-failed", "restore-failed", "restore-move-failed"]);
+const log = (event, data) => {
+  if (LOUD_EVENTS.has(event)) console.error(`[chess] ${event}`, data);
 };
-setInterval(sweep, 5 * 60 * 1000).unref?.();
 
-const isPlayer = (game, pid) =>
-  !!game && !!pid && (game.whitePlayer === String(pid) || game.blackPlayer === String(pid));
+const runtimes = new WeakMap(); // io -> { host, cluster }
 
-const publicGameState = (gameId, game) => ({
-  gameId,
-  fen: game?.fen || STARTING_FEN,
-  whitePlayer: game?.whitePlayer || null,
-  blackPlayer: game?.blackPlayer || null,
-  whitePlayerInfo: game?.whitePlayerInfo || null,
-  blackPlayerInfo: game?.blackPlayerInfo || null,
-  lastMove: game?.lastMove || null,
-  serverTs: Date.now(),
-});
+const str = (value) => (value == null ? "" : String(value));
+const room = (gameId) => `chess_${gameId}`;
+const userRoom = (profileId) => `user_${profileId}`;
 
-const attachPlayerInfo = (game, profileId, info = {}) => {
-  if (!game || !profileId) return;
-  const pid = String(profileId);
-  const nextInfo = {
-    profileId: pid,
-    name: info.name || info.fullName || "",
-    avatar: info.avatar || info.profilePic || "",
+const runtimeFor = (io) => {
+  let runtime = runtimes.get(io);
+  if (runtime) return runtime;
+  const inviteTimers = new Map();
+  const hooks = {
+    // The invite list a player sees spans games owned by every server.
+    onInvitesChanged: (profileId) => {
+      const pid = str(profileId);
+      if (!pid || inviteTimers.has(pid)) return;
+      inviteTimers.set(
+        pid,
+        setTimeout(async () => {
+          inviteTimers.delete(pid);
+          const invites = await collectInvites(runtime, pid);
+          try {
+            io.to(userRoom(pid)).emit("chess:invites", { invites });
+          } catch (_e) {}
+        }, 60),
+      );
+    },
   };
-  if (game.whitePlayer === pid) {
-    game.whitePlayerInfo = { ...game.whitePlayerInfo, ...nextInfo };
-  }
-  if (game.blackPlayer === pid) {
-    game.blackPlayerInfo = { ...game.blackPlayerInfo, ...nextInfo };
-  }
+  const host = createChessHost({ io, store, hooks, log });
+  const cluster = createCluster(host, { path: "/__internal/chess" });
+  runtime = { io, host, cluster };
+  runtimes.set(io, runtime);
+  return runtime;
 };
 
-// The game, created on first use; null when `creatorId` already has too many.
-const ensureGame = (gameId, creatorId) => {
-  if (!games.has(gameId)) {
-    let created = 0;
-    games.forEach((game) => {
-      if (game.creatorId === String(creatorId || "")) created += 1;
+const collectInvites = async (runtime, profileId) => {
+  const answers = await runtime.cluster.callAll("invites", profileId);
+  const byGame = new Map();
+  answers.forEach((answer) => {
+    (answer?.invites || []).forEach((invite) => {
+      const previous = byGame.get(invite.gameId);
+      if (!previous || Number(invite.ts) > Number(previous.ts)) byGame.set(invite.gameId, invite);
     });
-    if (created >= MAX_GAMES_PER_CREATOR) return null;
-    games.set(gameId, {
-      creatorId: String(creatorId || ""),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      endedAt: null,
-      fen: STARTING_FEN,
-      whitePlayer: null,
-      blackPlayer: null,
-      whitePlayerInfo: null,
-      blackPlayerInfo: null,
-      onlinePlayers: new Set(),
-      offlinePlayers: new Map(),
-      lastMove: null,
-    });
-  }
-  return games.get(gameId);
+  });
+  return [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts));
+};
+
+const collectGames = async (runtime, profileId) => {
+  const [answers, saved] = await Promise.all([
+    runtime.cluster.callAll("games", profileId),
+    runtime.host.savedSummaries(profileId),
+  ]);
+  const byGame = new Map();
+  answers.forEach((answer) => (answer?.games || []).forEach((game) => byGame.set(game.gameId, game)));
+  saved.forEach((game) => {
+    if (!byGame.has(game.gameId)) byGame.set(game.gameId, { ...game, saved: true });
+  });
+  return [...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+};
+
+const OPEN_BOARD = {
+  "chess:join": "join",
+  "chess:accept": "accept",
+  "chess:state:get": "state",
+};
+const SIMPLE = {
+  "chess:invites:dismiss": "decline",
+  "chess:invite": "invite",
+  "chess:reinvite": "reinvite",
+  "chess:start": "start",
+  "chess:move": "move",
+  "chess:undo": "undo",
+  "chess:draw": "draw",
+  "chess:resign": "resign",
+  "chess:answer": "answer",
+  "chess:rematch": "rematch",
+  "chess:restart": "restart",
+  "chess:pause": "pause",
+  "chess:resume": "resume",
+  "chess:replace:bot": "replaceBot",
+  "chess:seat:update": "updateSeat",
 };
 
 function chessSocket(io, socket, profileId) {
-  const effectiveProfileId = profileId || profileIdOf(socket);
+  const runtime = runtimeFor(io);
+  const pid = (() => {
+    const raw = str(profileId || profileIdOf(socket));
+    return raw && raw !== "null" && raw !== "undefined" ? raw : "";
+  })();
+  const joined = new Set(); // game rooms this socket is in
+  const ctx = { socketId: socket.id };
 
-  try {
-    socket.on("error", (err) => {
-      try {
-        console.error("[CHESS][server] socket error", {
-          socketId: socket?.id,
-          message: err?.message,
-        });
-      } catch (_e2) {}
-    });
-
-    socket.on("connect_error", (err) => {
-      try {
-        console.error("[CHESS][server] connect_error", {
-          socketId: socket?.id,
-          message: err?.message,
-        });
-      } catch (_e2) {}
-    });
-
-    socket.on("disconnect", (reason) => {
-      try {
-        console.log("[CHESS][server] disconnect", {
-          socketId: socket?.id,
-          reason,
-        });
-      } catch (_e2) {}
-
-      if (effectiveProfileId) {
-        const pid = String(effectiveProfileId);
-        const sockets = playerSockets.get(pid);
-        if (sockets) {
-          sockets.delete(socket.id);
-          if (sockets.size === 0) {
-            playerSockets.delete(pid);
-            games.forEach((game, gameId) => {
-              if (game.onlinePlayers.has(pid)) {
-                game.onlinePlayers.delete(pid);
-                game.offlinePlayers.set(pid, Date.now());
-                io.to(`chess_${gameId}`).emit("chess:player:offline", {
-                  profileId: pid,
-                  gameId,
-                  timestamp: Date.now(),
-                });
-              }
-            });
-          }
-        }
-      }
-    });
-  } catch (_e) {}
-
-  if (effectiveProfileId) {
+  if (pid) {
     try {
-      socket.join(`user_${effectiveProfileId}`);
+      socket.join(userRoom(pid));
     } catch (_e) {}
-
-    const pid = String(effectiveProfileId);
-    if (!playerSockets.has(pid)) {
-      playerSockets.set(pid, new Set());
-    }
-    playerSockets.get(pid).add(socket.id);
-
-    games.forEach((game, gameId) => {
-      if (game.offlinePlayers.has(pid)) {
-        game.offlinePlayers.delete(pid);
-        game.onlinePlayers.add(pid);
-        io.to(`chess_${gameId}`).emit("chess:player:online", {
-          profileId: pid,
-          gameId,
-          timestamp: Date.now(),
-        });
-      }
-    });
-
-    const invites = userInvites.get(pid) || [];
-    if (invites.length > 0) {
-      socket.emit("chess:invites", { invites });
-    }
   }
 
-  const joinRoom = (gameId) => {
-    const room = `chess_${gameId}`;
-    const game = ensureGame(gameId, effectiveProfileId);
-    if (!game) return { room, game: null };
-    socket.join(room);
-    game.updatedAt = Date.now();
-
-    if (effectiveProfileId) {
-      game.onlinePlayers.add(String(effectiveProfileId));
-      game.offlinePlayers.delete(String(effectiveProfileId));
-    }
-
-    return { room, game };
-  };
-
-  const assignSeat = (game, pid, info = {}) => {
-    if (!game || !pid) return;
-    if (game.whitePlayer === pid || game.blackPlayer === pid) {
-      attachPlayerInfo(game, pid, info);
-      return;
-    }
-    if (!game.whitePlayer) {
-      game.whitePlayer = pid;
-      attachPlayerInfo(game, pid, info);
-      return;
-    }
-    if (game.whitePlayer !== pid && !game.blackPlayer) {
-      game.blackPlayer = pid;
-      attachPlayerInfo(game, pid, info);
+  const reply = (ack, result) => {
+    if (typeof ack === "function") {
+      try {
+        ack(result);
+      } catch (_e) {}
     }
   };
 
-  const emitState = (gameId) => {
-    const game = games.get(gameId);
-    if (!game) return;
-    io.to(`chess_${gameId}`).emit("chess:state", publicGameState(gameId, game));
+  const reportError = (result, gameId) => {
+    if (result && !result.ok) {
+      socket.emit("chess:error", {
+        gameId: gameId || result.gameId || null,
+        error: result.error,
+        message: result.message,
+      });
+    }
   };
 
-  socket.on("chess:join", (payload) => {
-    const { gameId, name, avatar } = payload || {};
-    if (!gameId) return;
+  const enterRoom = (gameId) => {
+    socket.join(room(gameId));
+    joined.add(gameId);
+  };
+  const exitRoom = (gameId) => {
+    socket.leave(room(gameId));
+    joined.delete(gameId);
+  };
 
-    const { room, game } = joinRoom(gameId);
-    if (!game) return;
-    const roomSize = io?.sockets?.adapter?.rooms?.get(room)?.size || 0;
-    const pid = effectiveProfileId ? String(effectiveProfileId) : null;
+  const call = (action, gameId, payload) =>
+    runtime.cluster.call(gameId, action, pid, { ...(payload || {}), gameId }, ctx);
 
-    if (game && pid) {
-      assignSeat(game, pid, { name, avatar });
-    }
+  const needsAuth = (ack) => {
+    if (pid) return false;
+    reply(ack, { ok: false, error: "auth", message: "Sign in to play." });
+    return true;
+  };
 
-    io.to(room).emit("chess:joined", {
-      gameId,
-      profileId: effectiveProfileId,
-      roomSize,
+  /** Registers a handler for `(payload, ack)`, where the payload may be left out. */
+  const on = (event, handler) => {
+    socket.on(event, (payload, ack) => {
+      if (typeof payload === "function") handler({}, payload);
+      else handler(payload && typeof payload === "object" ? payload : {}, ack);
     });
-    emitState(gameId);
-  });
+  };
 
-  socket.on("chess:create", (payload) => {
-    const { gameId, name, avatar } = payload || {};
-    if (!gameId) return;
-
-    const { game } = joinRoom(gameId);
-    if (game && effectiveProfileId) {
-      const pid = String(effectiveProfileId);
-      if (!game.whitePlayer) {
-        game.whitePlayer = pid;
+  // Opening a board: join the room first so no broadcast is missed, then ask
+  // the game host; a game that doesn't exist releases the room again.
+  Object.entries(OPEN_BOARD).forEach(([event, action]) => {
+    on(event, async (payload, ack) => {
+      const gameId = str(payload.gameId);
+      if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+      if (needsAuth(ack)) return undefined;
+      enterRoom(gameId);
+      const result = await call(action, gameId, payload);
+      if (!result?.ok) {
+        if (result?.error === "not_found") {
+          exitRoom(gameId);
+          socket.emit("chess:game:removed", { gameId, reason: "not_found", serverTs: Date.now() });
+        }
+        reportError(result, gameId);
+      } else if (result.state) {
+        socket.emit("chess:state", result.state);
       }
-      attachPlayerInfo(game, pid, { name, avatar });
-      emitState(gameId);
-    }
-  });
-
-  socket.on("chess:move", (payload) => {
-    const { gameId, move } = payload || {};
-    if (!gameId || !move) return;
-
-    const game = games.get(gameId);
-    if (!isPlayer(game, effectiveProfileId)) return;
-    game.updatedAt = Date.now();
-
-    game.fen = move.fen;
-    game.lastMove = {
-      from: move.from,
-      to: move.to,
-      promotion: move.promotion,
-      timestamp: Date.now(),
-    };
-
-    io.to(`chess_${gameId}`).emit("chess:move", {
-      ...payload,
-      serverTs: Date.now(),
+      return reply(ack, result);
     });
   });
 
-  socket.on("chess:state", (payload) => {
-    const { gameId, fen, whitePlayer, blackPlayer } = payload || {};
-    if (!gameId) return;
-
-    const game = games.get(gameId);
-    if (!isPlayer(game, effectiveProfileId)) return;
-    game.updatedAt = Date.now();
-    if (fen) game.fen = fen;
-    if (whitePlayer) game.whitePlayer = String(whitePlayer);
-    if (blackPlayer) game.blackPlayer = String(blackPlayer);
-
-    emitState(gameId);
-  });
-
-  socket.on("chess:assign", (payload) => {
-    const { gameId, profileId: assignProfileId, color, name, avatar } =
-      payload || {};
-    if (!gameId || !assignProfileId || !color) return;
-
-    const game = games.get(gameId);
-    if (!isPlayer(game, effectiveProfileId)) return;
-
-    if (color === "white") {
-      game.whitePlayer = String(assignProfileId);
-    } else if (color === "black") {
-      game.blackPlayer = String(assignProfileId);
-    }
-    attachPlayerInfo(game, assignProfileId, { name, avatar });
-    emitState(gameId);
-  });
-
-  socket.on("chess:invite", (raw) => {
-    const payload = raw || {};
-    const { to, gameId } = payload;
-    if (!to || !gameId || !effectiveProfileId) return;
-
-    const invite = {
-      ...payload,
-      // Always from this socket's profile; a `by` in the payload is ignored.
-      by: String(effectiveProfileId),
-      reinvite: payload.reinvite === true,
-      inviteId:
-        payload.inviteId ||
-        `${String(gameId)}:${String(to)}:${Date.now()}`,
-      ts: Date.now(),
-    };
-    const key = String(to);
-    const list = userInvites.get(key) || [];
-    const existingIndex = list.findIndex(
-      (i) =>
-        String(i.gameId) === String(invite.gameId) &&
-        String(i.by) === String(invite.by),
-    );
-    if (existingIndex >= 0) {
-      list[existingIndex] = invite;
-    } else {
-      list.push(invite);
-    }
-    userInvites.set(key, list);
-
-    io.to(`user_${to}`).emit("chess:invite", {
-      ...invite,
-      serverTs: Date.now(),
+  Object.entries(SIMPLE).forEach(([event, action]) => {
+    on(event, async (payload, ack) => {
+      const gameId = str(payload.gameId);
+      if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+      if (needsAuth(ack)) return undefined;
+      const result = await call(action, gameId, payload);
+      if (!result?.ok) reportError(result, gameId);
+      return reply(ack, result);
     });
-    io.to(`user_${to}`).emit("chess:invites", { invites: list });
   });
 
-  socket.on("chess:accept", (raw) => {
-    const payload = raw || {};
-    const { gameId, from, name, avatar } = payload;
-    if (!gameId) return;
-
-    const { room, game } = joinRoom(gameId);
-    if (!game) return;
-    const pid = effectiveProfileId ? String(effectiveProfileId) : null;
-
-    if (game && pid) {
-      assignSeat(game, pid, { name, avatar });
+  on("chess:create", async (payload, ack) => {
+    if (needsAuth(ack)) return;
+    const gameId = runtime.cluster.newLocalGameId();
+    enterRoom(gameId);
+    const result = await call("create", gameId, payload);
+    if (!result?.ok) {
+      exitRoom(gameId);
+      reportError(result, gameId);
+    } else if (result.state) {
+      socket.emit("chess:state", result.state);
     }
+    reply(ack, result);
+  });
 
-    io.to(room).emit("chess:accepted", {
-      ...payload,
-      profileId: effectiveProfileId,
-      serverTs: Date.now(),
-    });
-    emitState(gameId);
+  on("chess:leave", async (payload, ack) => {
+    const gameId = str(payload.gameId);
+    if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+    if (needsAuth(ack)) return undefined;
+    const result = await call("leave", gameId, payload);
+    exitRoom(gameId);
+    return reply(ack, result);
+  });
 
-    if (pid) {
-      const list = userInvites.get(pid) || [];
-      const filtered = list.filter(
-        (i) =>
-          !(
-            String(i.gameId) === String(gameId) &&
-            (from ? String(i.by) === String(from) : true)
-          ),
-      );
-      userInvites.set(pid, filtered);
-      io.to(`user_${pid}`).emit("chess:invites", { invites: filtered });
+  on("chess:board:closed", async (payload, ack) => {
+    const gameId = str(payload.gameId);
+    if (!gameId) return reply(ack, { ok: false });
+    exitRoom(gameId);
+    const result = pid ? await call("away", gameId, payload) : { ok: true };
+    return reply(ack, result);
+  });
+
+  // Health probe for the client's "reconnecting" overlay; with a gameId it is
+  // also the presence heartbeat that keeps the player's seat online.
+  on("chess:ping", (payload, ack) => {
+    reply(ack, { serverTs: Date.now() });
+    const gameId = str(payload.gameId);
+    if (pid && gameId) {
+      if (!joined.has(gameId)) enterRoom(gameId);
+      call("presence", gameId, {}).catch(() => {});
     }
   });
 
-  socket.on("chess:invites:get", () => {
-    const pid = String(effectiveProfileId || "");
-    if (!pid) return;
-    const invites = userInvites.get(pid) || [];
+  on("chess:games:get", async (_payload, ack) => {
+    if (!pid) return reply(ack, { ok: false, games: [] });
+    const games = await collectGames(runtime, pid);
+    socket.emit("chess:games", { games });
+    return reply(ack, { ok: true, games });
+  });
+
+  on("chess:invites:get", async (_payload, ack) => {
+    if (!pid) return reply(ack, { ok: false, invites: [] });
+    const invites = await collectInvites(runtime, pid);
     socket.emit("chess:invites", { invites });
+    return reply(ack, { ok: true, invites });
   });
 
-  socket.on("chess:invites:dismiss", (payload) => {
-    const pid = String(effectiveProfileId || "");
+  socket.on("disconnect", () => {
     if (!pid) return;
-    const { gameId, by } = payload || {};
-    if (!gameId) return;
-
-    const list = userInvites.get(pid) || [];
-    const filtered = list.filter(
-      (i) =>
-        !(
-          String(i.gameId) === String(gameId) &&
-          (by ? String(i.by) === String(by) : true)
-        ),
-    );
-    userInvites.set(pid, filtered);
-    io.to(`user_${pid}`).emit("chess:invites", { invites: filtered });
-  });
-
-  socket.on("chess:reset", (payload) => {
-    const { gameId } = payload || {};
-    if (!gameId) return;
-
-    const game = games.get(gameId);
-    if (!isPlayer(game, effectiveProfileId)) return;
-
-    game.fen = STARTING_FEN;
-    game.lastMove = null;
-    game.endedAt = null;
-    game.updatedAt = Date.now();
-
-    io.to(`chess_${gameId}`).emit("chess:reset", {
-      gameId,
-      serverTs: Date.now(),
+    joined.forEach((gameId) => {
+      runtime.cluster.call(gameId, "away", pid, { gameId }, ctx).catch(() => {});
     });
-    emitState(gameId);
+    joined.clear();
   });
 
-  socket.on("chess:gameover", (raw) => {
-    const payload = raw || {};
-    const { gameId } = payload;
-    if (!gameId) return;
-
-    const game = games.get(gameId);
-    if (!isPlayer(game, effectiveProfileId)) return;
-    // Swept a few minutes later unless a rematch resets it.
-    game.endedAt = Date.now();
-
-    io.to(`chess_${gameId}`).emit("chess:gameover", {
-      ...payload,
-      serverTs: Date.now(),
-    });
-  });
+  // Pending invites as soon as the player connects.
+  if (pid) {
+    collectInvites(runtime, pid)
+      .then((invites) => {
+        if (invites.length) socket.emit("chess:invites", { invites });
+      })
+      .catch(() => {});
+  }
 }
+
+/** Internal route other API servers use to reach the games this one owns. */
+chessSocket.attachRelayRoute = (app, io) => runtimeFor(io).cluster.attachRoute(app);
+
+/** Test helper: the host behind an io instance. */
+chessSocket.hostFor = (io) => runtimeFor(io).host;
 
 module.exports = chessSocket;

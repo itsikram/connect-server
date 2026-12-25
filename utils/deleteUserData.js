@@ -4,6 +4,7 @@ const { deleteSecureContent } = require('./secureMessages')
 const feedFeedback = require('../services/feed/feedbackStore')
 const watchViews = require('../services/feed/watchViews')
 const officialConnect = require('./officialConnect')
+const chessStore = require('../sockets/chess/store')
 
 /**
  * Removes a profile, its user and every row that belongs to them, including
@@ -41,6 +42,7 @@ const deleteUserData = async (profileId) => {
     const hasFeedTable = await feedFeedback.ensureTable().then(() => true, () => false)
     const hasViewsTable = await watchViews.ensureTable().then(() => true, () => false)
     const hasOfficialTable = await officialConnect.ensureTable().then(() => true, () => false)
+    const hasChessTable = await chessStore.ensureTable().then(() => true, () => false)
 
     const own = { profile: profileId }
     const byUser = { user: profileId }
@@ -104,6 +106,7 @@ const deleteUserData = async (profileId) => {
         prisma.recoveryLapse.deleteMany({ where: byUser }),
         prisma.recoveryChatMessage.deleteMany({ where: byUser }),
         prisma.ludoGame.deleteMany({ where: { host: profileId } }),
+        ...(hasChessTable ? [chessStore.deletesForProfile(profileId)] : []),
 
         // Rows keyed by the User id
         prisma.savedVideo.deleteMany({ where: byUserId }),
