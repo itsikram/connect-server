@@ -226,6 +226,56 @@ const resizeImage = async (buffer, mimeType, width) => {
     return { mimeType: 'image/webp', buffer: output }
 }
 
+/**
+ * A small JPEG for an AI model, at most `side` pixels on its longest side: a
+ * model counts a big picture as thousands of words. Null when it is not a
+ * picture that can be read (or sharp is missing).
+ */
+const shrinkForAi = async (buffer, side = 640) => {
+    if (!sharp) return null
+    try {
+        const output = await withResizeSlot(() => sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS, failOn: 'none' })
+            .rotate()
+            .resize({ width: side, height: side, fit: 'inside', withoutEnlargement: true })
+            .flatten({ background: '#ffffff' })
+            .jpeg({ quality: 76 })
+            .toBuffer())
+        return { mimeType: 'image/jpeg', buffer: output }
+    } catch (error) {
+        console.warn('[images] could not read a picture for the AI:', error?.message || error)
+        return null
+    }
+}
+
+/**
+ * Up to four pictures side by side in one square JPEG. An AI model scales every
+ * picture to one size, so a grid costs the same as a single photo.
+ */
+const GRID_SIDE = 1024
+const GRID_GAP = 12
+const gridForAi = async (pictures) => {
+    if (!sharp || pictures.length < 2) return null
+    const shown = pictures.slice(0, 4)
+    const half = (GRID_SIDE - GRID_GAP) / 2
+    // Two photos: one above the other when they are wide, else next to each other
+    const { width = 1, height = 1 } = await sharp(shown[0].buffer).metadata()
+    const cell = shown.length > 2 ? [half, half] : width >= height ? [GRID_SIDE, half] : [half, GRID_SIDE]
+    const across = cell[0] === GRID_SIDE ? 1 : 2
+    return withResizeSlot(async () => {
+        const cells = await Promise.all(shown.map(({ buffer }) =>
+            sharp(buffer).resize({ width: cell[0], height: cell[1], fit: 'contain', background: '#ffffff' }).jpeg({ quality: 90 }).toBuffer()))
+        const output = await sharp({ create: { width: GRID_SIDE, height: GRID_SIDE, channels: 3, background: '#ffffff' } })
+            .composite(cells.map((input, i) => ({
+                input,
+                left: (i % across) * (cell[0] + GRID_GAP),
+                top: Math.floor(i / across) * (cell[1] + GRID_GAP),
+            })))
+            .jpeg({ quality: 78 })
+            .toBuffer()
+        return { mimeType: 'image/jpeg', buffer: output }
+    })
+}
+
 const inFlight = new Map()
 
 // Runs `task` once for simultaneous requests for the same thing
@@ -299,6 +349,8 @@ module.exports = {
     readCached,
     getImage,
     resizeImage,
+    shrinkForAi,
+    gridForAi,
     rememberUpload,
     forgetImage,
 }
