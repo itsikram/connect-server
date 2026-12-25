@@ -23,6 +23,7 @@ const settings = {
 stub("utils/aiSettingsStore.js", {
   getProviderKey: async (provider) => settings.keys[provider] || "",
   isProviderEnabled: async () => true,
+  providerForFeature: async () => settings.defaultProvider,
   publicAiStatus: async () => ({
     ...settings,
     configured: Object.fromEntries(Object.entries(settings.keys).map(([name, key]) => [name, Boolean(key)])),

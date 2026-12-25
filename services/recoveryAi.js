@@ -1,6 +1,9 @@
-// Gemini-powered coaching for the Recovery feature ("Sathi").
-// - Calls go through completeGemini with the admin-configured key and model;
-//   nothing here logs message content.
+// AI coaching for the Recovery feature ("Sathi"), by Gemini or Claude.
+// - The admin chooses the provider (Settings → AI). These are sensitive health
+//   talks, so they go to that provider only, never to another one when it is
+//   down. Nothing here logs message content.
+// - Results keep `source: "gemini"` whichever provider wrote them: the apps
+//   read it as "made by AI".
 // - Every function has a curated fallback, so AI being off, slow, rate-limited,
 //   blocked or returning invalid JSON never breaks the feature.
 // - Replies pass through the output guard in utils/recoveryCrisis.js.
@@ -44,16 +47,46 @@ const RECOVERY_SAFETY_SETTINGS = [
 
 const BLOCKED_FINISH_REASONS = ["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"];
 
+const callClaude = async ({ apiKey, model, outputCap, responseSchema, system, messages, json }) => {
+  const { completeClaude } = require("../utils/claudeClient");
+  try {
+    const answer = await completeClaude({
+      apiKey,
+      model,
+      system,
+      messages,
+      json,
+      schema: responseSchema,
+      effort: "low",
+      maxTokens: outputCap,
+      timeoutMs: 45000,
+    });
+    return { text: answer.text, finishReason: answer.stopReason === "max_tokens" ? "MAX_TOKENS" : "STOP" };
+  } catch (error) {
+    if (error?.refusal) return { text: "", finishReason: "SAFETY" };
+    if (error?.status === 504) error.code = "ETIMEDOUT";
+    throw error;
+  }
+};
+
 const defaultCallModel = async (options) => {
-  const { loadAiSettings, getProviderKey, isProviderEnabled } = require("../utils/aiSettingsStore");
-  if (!(await isProviderEnabled("gemini"))) return null;
-  const apiKey = await getProviderKey("gemini");
+  const {
+    loadAiSettings,
+    getProviderKey,
+    isProviderEnabled,
+    providerForFeature,
+  } = require("../utils/aiSettingsStore");
+  const provider = await providerForFeature("recovery");
+  if (!(await isProviderEnabled(provider))) return null;
+  const apiKey = await getProviderKey(provider);
   if (!apiKey) return null;
   const settings = await loadAiSettings();
+  const model = settings.models?.[provider];
+  if (provider === "claude") return callClaude({ ...options, apiKey, model });
   const { completeGemini } = require("../controllers/aiCompleteController");
   return completeGemini({
     apiKey,
-    model: settings.models?.gemini,
+    model,
     maxTokens: options.outputCap,
     safetySettings: RECOVERY_SAFETY_SETTINGS,
     withMeta: true,

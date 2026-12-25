@@ -167,24 +167,7 @@ test("HeyGen requires a voice", async () => {
   await assert.rejects(() => heygen.createVideo("key", { avatarId: "a", script: "Hi" }), /voice/);
 });
 
-// ---- Claude ----
-test("Claude returns the text blocks", async () => {
-  reset(async () => ({ status: 200, data: { model: "claude-sonnet-5-5", content: [{ type: "text", text: '{"ok":true}' }] } }));
-  const result = await completeClaude({ apiKey: "k", model: "claude-sonnet-5-5", prompt: "hi" });
-  assert.equal(result.text, '{"ok":true}');
-  assert.equal(calls[0].data.messages[0].content, "hi");
-});
-
-test("Claude switches to an available model when the configured one is gone", async () => {
-  reset(async (config) => {
-    if (config.method === "get") return { status: 200, data: { data: [{ id: "claude-opus-9" }, { id: "claude-sonnet-9" }] } };
-    if (config.data.model === "claude-sonnet-old") return { status: 404, data: { error: { type: "not_found_error", message: "model: claude-sonnet-old" } } };
-    return { status: 200, data: { model: config.data.model, content: [{ type: "text", text: "OK" }] } };
-  });
-  const result = await completeClaude({ apiKey: "k", model: "claude-sonnet-old", prompt: "hi" });
-  assert.equal(result.model, "claude-sonnet-9");
-});
-
+// ---- Claude (its requests are tested in utils/claudeClient.test.js) ----
 test("Claude needs a key", async () => {
   await assert.rejects(() => completeClaude({ apiKey: "", model: "m", prompt: "hi" }), /not configured/);
 });

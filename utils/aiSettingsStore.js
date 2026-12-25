@@ -16,13 +16,36 @@ const RETIRED_GEMINI_MODELS = new Set([
 ]);
 let cache = { at: 0, doc: null };
 
-const PROVIDERS = ["gemini", "openai", "cursor", "grok", "groq", "ollama"];
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-opus-5-6";
+const PROVIDERS = ["gemini", "claude", "openai", "cursor", "grok", "groq", "ollama"];
+
+// Which provider answers for the features that work without the user picking
+// one. "default" follows the default provider. Recovery holds sensitive health
+// text, so it uses exactly the provider chosen here and never another one.
+const TEXT_PROVIDERS = ["claude", "gemini", "openai", "groq", "grok"];
+const FEATURES = {
+  captions: { fallback: "default", choices: TEXT_PROVIDERS },
+  categories: { fallback: "gemini", choices: TEXT_PROVIDERS },
+  fitness: { fallback: "gemini", choices: TEXT_PROVIDERS },
+  recovery: { fallback: "gemini", choices: ["claude", "gemini"] },
+  chat: { fallback: "openai", choices: TEXT_PROVIDERS },
+};
+
+const normalizeFeatures = (input) =>
+  Object.fromEntries(
+    Object.entries(FEATURES).map(([name, { fallback, choices }]) => {
+      const wanted = input?.[name];
+      const allowed = choices.includes(wanted) || (wanted === "default" && name !== "recovery");
+      return [name, allowed ? wanted : fallback];
+    }),
+  );
 
 const defaultDoc = () => ({
   singletonKey: "default",
   defaultProvider: "gemini",
   enabled: {
     gemini: true,
+    claude: true,
     openai: true,
     cursor: true,
     grok: true,
@@ -31,13 +54,14 @@ const defaultDoc = () => ({
   },
   models: {
     gemini: GEMINI_MODEL,
+    claude: CLAUDE_MODEL,
     openai: "gpt-4o-mini",
     cursor: "composer-2.5",
     grok: "grok-3-mini",
     groq: "openai/gpt-oss-20b",
     ollama: "qwen3:4b",
   },
-  keys: { gemini: "", openai: "", cursor: "", grok: "", groq: "", ollama: "" },
+  keys: { gemini: "", claude: "", openai: "", cursor: "", grok: "", groq: "", ollama: "" },
   cursorRepoUrl: "",
 });
 
@@ -81,6 +105,12 @@ const envFallbackFor = (provider) => {
   if (provider === "openai") {
     return stripEnvValue(process.env.OPENAI_API_KEY);
   }
+  if (provider === "claude") {
+    return (
+      stripEnvValue(process.env.ANTHROPIC_API_KEY) ||
+      stripEnvValue(process.env.CLAUDE_API_KEY)
+    );
+  }
   if (provider === "grok") {
     return stripEnvValue(process.env.XAI_API_KEY);
   }
@@ -99,7 +129,11 @@ const envFallbackFor = (provider) => {
 
 const normalizeDoc = (doc = {}) => {
   const base = defaultDoc();
-  const configuredModels = { ...base.models, ...(doc.models || {}) };
+  // The feature choices are saved inside `models`: the live database is not
+  // migrated, so there is no column for them.
+  const { features, ...savedModels } = doc.models || {};
+  const configuredModels = { ...base.models, ...savedModels };
+  if (!configuredModels.claude) configuredModels.claude = base.models.claude;
   if (
     !configuredModels.gemini ||
     RETIRED_GEMINI_MODELS.has(configuredModels.gemini)
@@ -114,6 +148,7 @@ const normalizeDoc = (doc = {}) => {
     ...doc,
     enabled: { ...base.enabled, ...(doc.enabled || {}) },
     models: configuredModels,
+    features: normalizeFeatures(doc.features || features),
     keys: { ...base.keys, ...(doc.keys || {}) },
     defaultProvider:
       doc.defaultProvider === "ollama"
@@ -166,6 +201,13 @@ exports.isProviderEnabled = async (provider) => {
   return doc.enabled?.[provider] !== false;
 };
 
+/** The provider an app feature should use ("fitness", "captions", ...). */
+exports.providerForFeature = async (feature) => {
+  const doc = await exports.loadAiSettings();
+  const choice = doc.features?.[feature] || FEATURES[feature]?.fallback || "default";
+  return choice === "default" ? doc.defaultProvider : choice;
+};
+
 exports.publicAiStatus = async () => {
   const doc = await exports.loadAiSettings();
   const configured = {};
@@ -190,6 +232,7 @@ exports.toAdminPayload = async () => {
     defaultProvider: doc.defaultProvider,
     enabled: doc.enabled,
     models: doc.models,
+    features: doc.features,
     cursorRepoUrl: doc.cursorRepoUrl,
     configured,
     updatedAt: doc.updatedAt || null,
@@ -217,6 +260,9 @@ exports.updateAiSettings = async (patch = {}) => {
       }
     }
   }
+  if (patch.features && typeof patch.features === "object") {
+    next.features = normalizeFeatures({ ...next.features, ...patch.features });
+  }
   if (typeof patch.cursorRepoUrl === "string") {
     next.cursorRepoUrl = patch.cursorRepoUrl.trim();
   }
@@ -237,7 +283,7 @@ exports.updateAiSettings = async (patch = {}) => {
   const data = {
     defaultProvider: next.defaultProvider,
     enabled: next.enabled,
-    models: next.models,
+    models: { ...next.models, features: next.features },
     keys: next.keys,
     cursorRepoUrl: next.cursorRepoUrl,
   };
@@ -253,5 +299,6 @@ exports.updateAiSettings = async (patch = {}) => {
 };
 
 exports.PROVIDERS = PROVIDERS;
+exports.FEATURES = FEATURES;
 // Was the AiSettings model static; kept for any importer.
 exports.AI_SETTING_PROVIDERS = PROVIDERS;

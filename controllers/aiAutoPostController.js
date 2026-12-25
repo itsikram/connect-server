@@ -1,21 +1,26 @@
-const { prisma, isValidId, jsonArray } = require("../utils/db");
-const { getConfig, normalizeConfig, generateAutoPost, buildAiPostData } = require("../services/aiAutoPostService");
+const { prisma, isValidId } = require("../utils/db");
+const { publicAiStatus } = require("../utils/aiSettingsStore");
+const posts = require("../services/aiAutoPostService");
+const { WRITERS, choices } = require("../services/socialPosts/options");
+const { readySources } = require("../services/socialPosts/pictures");
 
-const publicError = (error) => String(error?.message || "AI auto-post request failed").slice(0, 300);
-const withHashtags = (item) => item && { ...item, hashtags: jsonArray(item.hashtags) };
-const captionWithTags = (item) =>
-  `${item.caption}${item.hashtags.length ? `\n\n${item.hashtags.map((tag) => `#${tag}`).join(" ")}` : ""}`;
-const findGenerated = async (id) =>
-  isValidId(id) ? withHashtags(await prisma.aIGeneratedPost.findUnique({ where: { id } })) : null;
+const WRITER_IDS = Object.keys(WRITERS).filter((id) => id !== "auto");
+
+const fail = (res, error) => {
+  const status = Number(error?.status) || 502;
+  if (status >= 500) console.error("[ai-auto-post]", error?.message || error);
+  // A key the AI service refused (401) must not look like the admin's own login running out
+  return res.status(status === 401 || status === 403 ? 400 : status).json({ message: String(error?.message || "The post could not be made").slice(0, 300) });
+};
 
 exports.getConfig = async (req, res, next) => {
-  try { return res.json(await getConfig()); } catch (error) { return next(error); }
+  try { return res.json(await posts.getConfig()); } catch (error) { return next(error); }
 };
 
 exports.searchAuthorProfiles = async (req, res, next) => {
   try {
     const query = String(req.query.q || "").trim();
-    const ids = String(req.query.ids || "").split(",").filter((id) => /^[a-f\d]{24}$/i.test(id)).slice(0, 50);
+    const ids = String(req.query.ids || "").split(",").filter((id) => isValidId(id)).slice(0, 50);
     if (query.length < 2 && !ids.length) return res.json([]);
     const where = ids.length
       ? { id: { in: ids } }
@@ -31,87 +36,71 @@ exports.searchAuthorProfiles = async (req, res, next) => {
 };
 
 exports.updateConfig = async (req, res, next) => {
+  try { return res.json(await posts.saveConfig(req.body || {}, req.admin?._id)); } catch (error) { return next(error); }
+};
+
+/** The choices for a brief, and which writers and picture services are set up. */
+exports.getOptions = async (req, res, next) => {
   try {
-    const data = { ...normalizeConfig(req.body || {}), updatedBy: String(req.admin._id) };
-    const saved = await prisma.aIAutoPostConfig.upsert({
-      where: { singletonKey: "default" },
-      create: { singletonKey: "default", ...data },
-      update: data,
+    const [status, sources] = await Promise.all([publicAiStatus(), readySources()]);
+    const ready = (name) => Boolean(status.configured?.[name]) && status.enabled?.[name] !== false;
+    const options = choices();
+    return res.json({
+      ...options,
+      writers: options.writers.map((writer) => ({
+        ...writer,
+        ready: writer.id === "auto" ? WRITER_IDS.some(ready) : ready(writer.id),
+        model: status.models?.[writer.id] || "",
+      })),
+      imageSources: options.imageSources.map((source) => ({ ...source, ready: ["auto", "design"].includes(source.id) || Boolean(sources[source.id]) })),
     });
-    return res.json(normalizeConfig(saved));
   } catch (error) { return next(error); }
+};
+
+exports.ideas = async (req, res) => {
+  try { return res.json({ ideas: await posts.getIdeas(req.body?.brief || {}) }); } catch (error) { return fail(res, error); }
 };
 
 exports.generateNow = async (req, res) => {
   try {
-    const config = normalizeConfig(req.body?.config || await getConfig());
-    const generated = await generateAutoPost({ config, publish: Boolean(req.body?.publish) });
-    return res.status(201).json(generated);
-  } catch (error) {
-    console.error("[ai-auto-post] manual generation failed:", error?.message || error);
-    return res.status(error.status || 502).json({ message: publicError(error) });
-  }
+    if (req.body?.brief) return res.status(202).json(await posts.startPosts({ brief: req.body.brief, count: req.body.count }));
+    // Without a brief: one post from the automation settings, finished when it answers
+    const config = posts.normalizeConfig(req.body?.config || await posts.getConfig());
+    return res.status(201).json(await posts.generateAutoPost({ config, publish: Boolean(req.body?.publish) }));
+  } catch (error) { return fail(res, error); }
 };
 
 exports.listHistory = async (req, res, next) => {
   try {
-    const where = {};
-    if (req.query.status) where.status = String(req.query.status);
-    if (req.query.category) where.category = String(req.query.category).toLowerCase();
-    if (req.query.language) where.language = String(req.query.language);
-    if (req.query.topic) where.topic = { contains: String(req.query.topic).slice(0, 80) };
-    const items = await prisma.aIGeneratedPost.findMany({ where, orderBy: { generatedAt: "desc" }, take: 100 });
-    return res.json(items.map(withHashtags));
+    const { status, category, language, topic, limit } = req.query;
+    return res.json(await posts.listPosts({ status, category, language, topic, take: limit }));
+  } catch (error) { return next(error); }
+};
+
+exports.getGenerated = async (req, res, next) => {
+  try {
+    const item = await posts.findPost(req.params.id);
+    return item && item.status !== "deleted" ? res.json(item) : res.status(404).json({ message: "Generated post not found" });
   } catch (error) { return next(error); }
 };
 
 exports.publish = async (req, res) => {
-  try {
-    const item = await findGenerated(req.params.id);
-    if (!item || item.status === "deleted") return res.status(404).json({ message: "Generated post not found" });
-    if (item.status === "published") return res.json(item);
-    const post = await prisma.post.create({
-      data: buildAiPostData({
-        caption: item.caption,
-        hashtags: item.hashtags,
-        imageUrl: item.imageUrl,
-        author: item.author,
-        category: item.category,
-        provider: item.provider,
-      }),
-    });
-    const updated = await prisma.aIGeneratedPost.update({
-      where: { id: item.id },
-      data: { post: post.id, status: "published", publishedAt: new Date() },
-    });
-    return res.json(withHashtags(updated));
-  } catch (error) { return res.status(502).json({ message: publicError(error) }); }
+  try { return res.json(await posts.publishPost(req.params.id)); } catch (error) { return fail(res, error); }
 };
 
-exports.updateGenerated = async (req, res, next) => {
-  try {
-    if (!(await findGenerated(req.params.id))) return res.status(404).json({ message: "Generated post not found" });
-    const data = { caption: String(req.body?.caption || "").trim().slice(0, 500) };
-    if (Array.isArray(req.body?.hashtags)) data.hashtags = req.body.hashtags.slice(0, 8);
-    const item = withHashtags(await prisma.aIGeneratedPost.update({ where: { id: req.params.id }, data }));
-    if (item.post) {
-      await prisma.post.updateMany({ where: { id: item.post }, data: { caption: captionWithTags(item) } });
-    }
-    return res.json(item);
-  } catch (error) { return next(error); }
+exports.updateGenerated = async (req, res) => {
+  try { return res.json(await posts.updatePost(req.params.id, req.body || {})); } catch (error) { return fail(res, error); }
 };
 
-exports.deleteGenerated = async (req, res, next) => {
+exports.deleteGenerated = async (req, res) => {
   try {
-    if (!(await findGenerated(req.params.id))) return res.status(404).json({ message: "Generated post not found" });
-    const item = await prisma.aIGeneratedPost.update({ where: { id: req.params.id }, data: { status: "deleted" } });
-    if (item.post) await prisma.post.deleteMany({ where: { id: item.post } });
+    await posts.deletePost(req.params.id);
     return res.json({ ok: true });
-  } catch (error) { return next(error); }
+  } catch (error) { return fail(res, error); }
 };
 
 exports.regenerate = async (req, res) => {
-  try { return res.status(201).json(await generateAutoPost({ config: await getConfig(), publish: false })); } catch (error) { return res.status(502).json({ message: publicError(error) }); }
+  try { return res.status(202).json(await posts.regeneratePost(req.params.id, req.body || {})); } catch (error) { return fail(res, error); }
 };
 
 exports.setPaused = async (req, res, next) => {

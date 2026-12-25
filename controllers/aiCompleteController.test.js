@@ -22,6 +22,7 @@ require.cache[storePath] = {
   exports: {
     getProviderKey: async (provider) => settings.keys[provider] || "",
     isProviderEnabled: async (provider) => settings.enabled[provider] !== false,
+    providerForFeature: async () => settings.defaultProvider,
     publicAiStatus: async () => ({
       ...settings,
       configured: Object.fromEntries(

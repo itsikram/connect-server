@@ -8,7 +8,9 @@ const {
   publicAiStatus,
   getProviderKey,
   isProviderEnabled,
+  providerForFeature,
 } = require("../utils/aiSettingsStore");
+const { completeClaude, jsonText, streamClaude } = require("../utils/claudeClient");
 const {
   geminiOutputCap,
   isCompleteJson,
@@ -220,6 +222,7 @@ const buildOpenAiBody = ({
   useTools,
   providerLabel,
   stream = false,
+  outputCap,
 }) => {
   const isOllama = providerLabel === "Ollama";
   // Groq's GPT-OSS models reason before they answer; "low" keeps them fast and
@@ -230,7 +233,7 @@ const buildOpenAiBody = ({
   const bounded = isOllama && stream;
   const tokens = bounded
     ? Math.min(maxTokens, OLLAMA_MAX_TOKENS)
-    : outputTokens(json || useTools, maxTokens) + (reasons ? 300 : 0);
+    : (outputCap || outputTokens(json || useTools, maxTokens)) + (reasons ? 300 : 0);
   const body = {
     model,
     messages: toOpenAiMessages(
@@ -787,6 +790,12 @@ const OPENAI_AGENT_TOOLS = GEMINI_AGENT_TOOLS[0].functionDeclarations.map(
   }),
 );
 
+const CLAUDE_AGENT_TOOLS = OPENAI_AGENT_TOOLS.map(({ function: tool }) => ({
+  name: tool.name,
+  description: tool.description,
+  input_schema: tool.parameters,
+}));
+
 const openAiToolCallIntent = (toolCalls = []) => {
   const actions = toolCalls.filter((call) => call?.function?.name).map((call, index) => {
     let parameters = {};
@@ -1001,6 +1010,18 @@ const completeGemini = async ({
   return text;
 };
 
+// Claude's app actions become the same plan as every other provider's.
+const claudeReply = ({ text, toolCalls }) =>
+  openAiToolCallIntent(
+    toolCalls.map(({ name, input }) => ({ function: { name, arguments: JSON.stringify(input) } })),
+  ) || text;
+
+const completeClaudeText = async ({ useTools = false, ...request }) =>
+  claudeReply(await completeClaude({ ...request, tools: useTools ? CLAUDE_AGENT_TOOLS : undefined }));
+
+const streamClaudeText = async ({ useTools = false, ...request }) =>
+  claudeReply(await streamClaude({ ...request, tools: useTools ? CLAUDE_AGENT_TOOLS : undefined }));
+
 const PROVIDER_LABELS = { grok: "Grok", groq: "Groq", ollama: "Ollama", openai: "ChatGPT" };
 const PROVIDER_ENDPOINTS = {
   grok: GROK_URL,
@@ -1011,15 +1032,19 @@ const PROVIDER_ENDPOINTS = {
 // Other providers to try when the chosen one cannot answer, fastest first.
 // Cursor (slow cloud agents) and Ollama (only on the developer's PC) are left
 // out: they are used only when the user picks them.
-const FALLBACK_PROVIDERS = ["groq", "gemini", "openai", "grok"];
+const FALLBACK_PROVIDERS = ["groq", "gemini", "claude", "openai", "grok"];
+const CHAT_PROVIDERS = ["gemini", "claude", "openai", "cursor", "grok", "groq", "ollama"];
+const UNKNOWN_PROVIDER = "Provider must be gemini, claude, openai, cursor, grok, groq, or ollama";
 // A provider whose account or key is refused (no credit, bad key) is tried last
 // for a few minutes, so every reply does not wait for the same refusal.
 const PROVIDER_DOWN_MS = 5 * 60 * 1000;
 const providerDownUntil = new Map();
-const isProviderDown = (provider) => (providerDownUntil.get(provider) || 0) > Date.now();
+// Remembered per key: a new key saved by the admin is used at once.
+const accountOf = ({ provider, apiKey }) => `${provider}:${apiKey}`;
+const isProviderDown = (candidate) => (providerDownUntil.get(accountOf(candidate)) || 0) > Date.now();
 const isAccountError = (error) =>
   [401, 402, 403].includes(Number(error?.status || error?.response?.status)) ||
-  /api key not valid|incorrect api key|credits? (are|is) depleted|billing/i.test(
+  /api key not valid|incorrect api key|credits? (are|is) depleted|credit balance|billing/i.test(
     String(error?.message || ""),
   );
 
@@ -1075,8 +1100,8 @@ const providerCandidates = async ({ provider, model, apiKey, messages }) => {
   }
   const all = [chosen, ...others].filter((item) => item.apiKey && item.model);
   return [
-    ...all.filter((item) => !isProviderDown(item.provider)),
-    ...all.filter((item) => isProviderDown(item.provider)),
+    ...all.filter((item) => !isProviderDown(item)),
+    ...all.filter((item) => isProviderDown(item)),
   ];
 };
 
@@ -1089,13 +1114,14 @@ const runWithFallback = async (candidates, run, { signal, canRetry = () => true 
   for (const candidate of candidates) {
     try {
       const text = await run(candidate);
-      providerDownUntil.delete(candidate.provider);
+      providerDownUntil.delete(accountOf(candidate));
       return { text, provider: candidate.provider, model: candidate.model };
     } catch (error) {
-      if (signal?.aborted) throw error;
+      // A refusal is an answer: asking someone else would only work around it.
+      if (signal?.aborted || error?.refusal) throw error;
       firstError = firstError || error;
       if (candidates.length > 1 && isAccountError(error)) {
-        providerDownUntil.set(candidate.provider, Date.now() + PROVIDER_DOWN_MS);
+        providerDownUntil.set(accountOf(candidate), Date.now() + PROVIDER_DOWN_MS);
       }
       if (!canRetry()) throw error;
       if (candidate !== candidates[candidates.length - 1]) {
@@ -1114,6 +1140,28 @@ const openAiOptionsFor = ({ provider, useTools }) => ({
   useTools: provider === "groq" && useTools,
 });
 
+/** One complete answer from the candidate, whichever provider it is. */
+const completeWith = (candidate, request, { useTools = false } = {}) => {
+  if (candidate.provider === "gemini") return completeGemini({ ...request, ...candidate, useTools });
+  if (candidate.provider === "claude") return completeClaudeText({ ...request, ...candidate, useTools });
+  return completeOpenAi({
+    ...request,
+    ...candidate,
+    ...openAiOptionsFor({ provider: candidate.provider, useTools }),
+  });
+};
+
+/** Same, but the answer is written piece by piece through `onDelta`. */
+const streamWith = (candidate, request, { useTools = false } = {}) => {
+  if (candidate.provider === "gemini") return streamGeminiProvider({ ...request, ...candidate, useTools });
+  if (candidate.provider === "claude") return streamClaudeText({ ...request, ...candidate, useTools });
+  return streamOpenAi({
+    ...request,
+    ...candidate,
+    ...openAiOptionsFor({ provider: candidate.provider, useTools }),
+  });
+};
+
 exports.getAiProviders = async (req, res) => {
   const status = await publicAiStatus();
   let models = [];
@@ -1131,6 +1179,7 @@ exports.getAiProviders = async (req, res) => {
     models: status.models,
     configured: status.configured,
     gemini: { configured: status.configured.gemini },
+    claude: { configured: Boolean(status.configured.claude) },
     openai: { configured: status.configured.openai },
     cursor: {
       configured: status.configured.cursor,
@@ -1174,10 +1223,8 @@ exports.completeAiChat = async (req, res) => {
       maxTokens,
     });
 
-    if (!["gemini", "openai", "cursor", "grok", "groq", "ollama"].includes(provider)) {
-      return res.status(400).json({
-        message: "Provider must be gemini, openai, cursor, grok, groq, or ollama",
-      });
+    if (!CHAT_PROVIDERS.includes(provider)) {
+      return res.status(400).json({ message: UNKNOWN_PROVIDER });
     }
 
     const enabled = await isProviderEnabled(provider);
@@ -1226,13 +1273,7 @@ exports.completeAiChat = async (req, res) => {
       maxTokens,
     };
     const result = await runWithFallback(candidates, (candidate) =>
-      candidate.provider === "gemini"
-        ? completeGemini({ ...request, ...candidate, useTools })
-        : completeOpenAi({
-            ...request,
-            ...candidate,
-            ...openAiOptionsFor({ provider: candidate.provider, useTools }),
-          }),
+      completeWith(candidate, request, { useTools }),
     );
 
     logAiCall({ callId, ...result, userId, startedAt });
@@ -1259,50 +1300,86 @@ const retryDelay = (error) => {
 // answer where giving up at once would give an error.
 const MAX_LIMIT_WAIT_MS = 25 * 1000;
 
+// JSON the providers without schema support are asked for in words.
+const withSchemaText = (system, schema) =>
+  `${system || ""}\n\nReply with ONLY one JSON object, no other text, in exactly this JSON schema:\n${JSON.stringify(schema)}`.trim();
+
+// Gemini writes the same schema with upper-case types and without the rest.
+const toGeminiSchema = (schema) => {
+  if (!schema || typeof schema !== "object") return schema;
+  const { additionalProperties, type, properties, items, ...rest } = schema;
+  return {
+    ...rest,
+    ...(type ? { type: String(type).toUpperCase() } : {}),
+    ...(properties
+      ? { properties: Object.fromEntries(Object.entries(properties).map(([name, value]) => [name, toGeminiSchema(value)])) }
+      : {}),
+    ...(items ? { items: toGeminiSchema(items) } : {}),
+  };
+};
+
+const forCandidate = ({ schema, effort, timeoutMs, maxTokens, ...request }, { provider }) => {
+  if (provider === "claude") return { ...request, schema, effort, timeoutMs, maxTokens };
+  if (!schema) return { ...request, maxTokens };
+  const shared = { ...request, json: true, maxTokens, outputCap: maxTokens };
+  return provider === "gemini"
+    ? { ...shared, responseSchema: toGeminiSchema(schema) }
+    : { ...shared, system: withSchemaText(request.system, schema) };
+};
+
 /**
- * One answer about pictures, from the first provider that can see them.
- * `photos` are small `{ mimeType, buffer }` pictures (see shrinkForAi).
+ * One answer for a feature of this server (auto posts, captions, fitness, ...):
+ * `{ text, provider, model }`. The provider is `provider` when given, otherwise
+ * the one the admin chose for `feature`; when it cannot answer, the other
+ * configured ones are tried. `fallback: false` never asks another provider.
+ *
+ * `schema` (plain JSON schema) returns JSON text; `effort` is how hard Claude
+ * works on it.
  */
-exports.completeWithPhotos = async ({ system, text, photos, temperature = 0.6, maxTokens = 300, signal }) => {
-  const messages = [
-    {
-      role: "user",
-      content: [
-        { type: "text", text },
-        ...photos.map(({ mimeType, buffer }) => ({
-          type: "image_url",
-          image_url: { url: `data:${mimeType};base64,${buffer.toString("base64")}` },
-        })),
-      ],
-    },
-  ];
+const completeForFeature = async ({
+  feature,
+  provider: wanted = "",
+  model = "",
+  system,
+  messages,
+  json = false,
+  schema,
+  effort,
+  temperature = 0.6,
+  maxTokens = 1024,
+  timeoutMs,
+  signal,
+  fallback = true,
+}) => {
   const status = await publicAiStatus();
-  const usable = (name) => status.enabled?.[name] !== false && Boolean(status.configured?.[name]);
-  const provider = [status.defaultProvider, ...FALLBACK_PROVIDERS].find(
-    (name) => FALLBACK_PROVIDERS.includes(name) && usable(name),
-  );
+  const usable = (name) =>
+    FALLBACK_PROVIDERS.includes(name) && status.enabled?.[name] !== false && Boolean(status.configured?.[name]);
+  const first = wanted && wanted !== "default" ? wanted : await providerForFeature(feature);
+  const provider = fallback
+    ? [first, status.defaultProvider, ...FALLBACK_PROVIDERS].find(usable)
+    : [first].find(usable);
   if (!provider) {
-    throw Object.assign(new Error("No AI provider is set up"), { status: 503 });
+    throw Object.assign(new Error("No AI provider is set up"), { status: 503, code: "AI_NOT_CONFIGURED" });
   }
-  const request = { system, messages, json: false, temperature, maxTokens, signal };
+  const request = { system, messages, json, schema, effort, temperature, maxTokens, timeoutMs, signal };
   for (let attempt = 0; ; attempt += 1) {
-    const candidates = await providerCandidates({ provider, model: status.models?.[provider], messages });
+    const all = await providerCandidates({
+      provider,
+      model: (provider === first && model) || status.models?.[provider],
+      messages,
+    });
+    const candidates = fallback ? all : all.filter((candidate) => candidate.provider === provider);
     let overLimit = null;
     try {
       return await runWithFallback(
         candidates,
         (candidate) =>
-          (candidate.provider === "gemini"
-            ? completeGemini({ ...request, ...candidate })
-            : completeOpenAi({
-                ...request,
-                ...candidate,
-                ...openAiOptionsFor({ provider: candidate.provider, useTools: false }),
-              })
-          ).catch((error) => {
-            if (isRateLimitError(error.status, null, error)) overLimit = overLimit || error;
-            throw error;
-          }),
+          completeWith(candidate, forCandidate(request, candidate))
+            .then((text) => (schema ? jsonText(text) : text))
+            .catch((error) => {
+              if (isRateLimitError(error.status, null, error)) overLimit = overLimit || error;
+              throw error;
+            }),
         { signal },
       );
     } catch (error) {
@@ -1316,6 +1393,34 @@ exports.completeWithPhotos = async ({ system, text, photos, temperature = 0.6, m
     }
   }
 };
+
+exports.completeForFeature = completeForFeature;
+
+/**
+ * One answer about pictures, from the first provider that can see them.
+ * `photos` are small `{ mimeType, buffer }` pictures (see shrinkForAi);
+ * `history` holds earlier `{ role, content }` turns.
+ */
+exports.completeWithPhotos = ({ system, text, photos = [], history = [], feature = "captions", maxTokens = 300, ...options }) =>
+  completeForFeature({
+    ...options,
+    feature,
+    system,
+    maxTokens,
+    messages: [
+      ...history,
+      {
+        role: "user",
+        content: [
+          { type: "text", text },
+          ...photos.map(({ mimeType, buffer }) => ({
+            type: "image_url",
+            image_url: { url: `data:${mimeType};base64,${buffer.toString("base64")}` },
+          })),
+        ],
+      },
+    ],
+  });
 
 const openSse = (res) => {
   res.status(200);
@@ -1500,10 +1605,8 @@ exports.streamAiChat = async (req, res) => {
       maxTokens,
     });
 
-    if (!["gemini", "openai", "cursor", "grok", "groq", "ollama"].includes(provider)) {
-      return res.status(400).json({
-        message: "Provider must be gemini, openai, cursor, grok, groq, or ollama",
-      });
+    if (!CHAT_PROVIDERS.includes(provider)) {
+      return res.status(400).json({ message: UNKNOWN_PROVIDER });
     }
 
     const enabled = await isProviderEnabled(provider);
@@ -1561,14 +1664,7 @@ exports.streamAiChat = async (req, res) => {
     };
     const result = await runWithFallback(
       candidates,
-      (candidate) =>
-        candidate.provider === "gemini"
-          ? streamGeminiProvider({ ...request, ...candidate, useTools })
-          : streamOpenAi({
-              ...request,
-              ...candidate,
-              ...openAiOptionsFor({ provider: candidate.provider, useTools }),
-            }),
+      (candidate) => streamWith(candidate, request, { useTools }),
       // Once part of a reply is on screen, a second one must not follow it.
       { signal: abort.signal, canRetry: () => !text },
     );

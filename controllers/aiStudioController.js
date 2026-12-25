@@ -7,7 +7,9 @@ const heygen = require("../services/aiStudio/heygen");
 const { listPacks } = require("../services/aiStudio/contentPacks");
 
 const send = (res, error, fallback = 500) => {
-  const status = error?.status && error.status >= 400 && error.status < 600 ? error.status : fallback;
+  let status = error?.status && error.status >= 400 && error.status < 600 ? error.status : fallback;
+  // A refused AI key must not look like the admin's own session being refused
+  if (status === 401) status = 400;
   if (status >= 500) console.error("[ai-studio]", error?.message || error);
   return res.status(status).json({ message: String(error?.message || "AI Studio request failed").slice(0, 400) });
 };
@@ -45,7 +47,7 @@ exports.testProvider = async (req, res) => {
     if (!apiKey) return res.status(400).json({ message: `No ${provider} key is set` });
     const models = await resolveModels();
     if (provider === "claude") {
-      const result = await completeClaude({ apiKey, model: models.claude, prompt: "Reply with the single word OK.", maxTokens: 10, temperature: 0 });
+      const result = await completeClaude({ apiKey, model: models.claude, prompt: "Reply with the single word OK.", effort: "low" });
       return res.json({ ok: true, provider, model: result.model, reply: result.text.slice(0, 60) });
     }
     if (provider === "gemini") {

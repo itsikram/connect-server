@@ -36,7 +36,7 @@
     "test:expression-bridge": "node --test sockets/expressionBridge.test.js",
     "test:face-login": "node --test controllers/faceLogin.test.js",
     "test:fb-download": "node --test services/fbDownloadService.test.js",
-    "test:ai-agent": "node --test controllers/aiCompleteController.test.js controllers/photoCaption.test.js",
+    "test:ai-agent": "node --test controllers/aiCompleteController.test.js controllers/photoCaption.test.js controllers/aiFeatures.test.js services/aiAutoPost.test.js utils/claudeClient.test.js utils/aiSettingsStore.test.js",
     "test:speech": "node --test speech/speechWsServer.test.js",
     "test:media": "node --test Routes/mediaRoutes.test.js",
     "test:posts": "node --test utils/postInput.test.js",
@@ -54,6 +54,7 @@
     "socket.io-client": "^4.8.4"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "@deepgram/sdk": "^4.8.0",
     "@distube/ytdl-core": "^4.16.12",
     "@ffmpeg-installer/ffmpeg": "^1.1.0",

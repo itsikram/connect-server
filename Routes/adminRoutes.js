@@ -98,12 +98,15 @@ const {
   updateAdminAiSettings,
   listAdminCursorModels,
   testAdminAiProvider,
+  listAdminClaudeModels,
 } = require('../controllers/aiSettingsController');
 const aiAutoPostController = require('../controllers/aiAutoPostController');
+const aiStudio = require('../controllers/aiStudioController');
 
 Router.get('/ai-settings', isAdminAuth, getAdminAiSettings);
 Router.put('/ai-settings', isAdminRole, updateAdminAiSettings);
 Router.get('/ai-settings/models', isAdminAuth, listAdminCursorModels);
+Router.get('/ai-settings/claude-models', isAdminRole, listAdminClaudeModels);
 Router.post('/ai-settings/test', isAdminRole, testAdminAiProvider);
 
 const {
@@ -156,12 +159,16 @@ Router.get('/apk/versions', isAdminAuth, apk.listVersionsAdmin);
 Router.post('/apk/versions/:id/latest', isAdminRole, apk.makeVersionLatest);
 Router.delete('/apk/versions/:id', isAdminRole, apk.deleteVersion);
 
+Router.use('/ai-auto-post', aiStudio.rememberBase);
+Router.get('/ai-auto-post/options', isAdminRole, aiAutoPostController.getOptions);
 Router.get('/ai-auto-post/config', isAdminRole, aiAutoPostController.getConfig);
 Router.get('/ai-auto-post/author-profiles', isAdminRole, aiAutoPostController.searchAuthorProfiles);
 Router.put('/ai-auto-post/config', isAdminRole, aiAutoPostController.updateConfig);
+Router.post('/ai-auto-post/ideas', isAdminRole, aiAutoPostController.ideas);
 Router.post('/ai-auto-post/generate-now', isAdminRole, aiAutoPostController.generateNow);
 Router.post('/ai-auto-post/generate', isAdminRole, aiAutoPostController.generateNow);
 Router.get('/ai-auto-post/history', isAdminRole, aiAutoPostController.listHistory);
+Router.get('/ai-auto-post/items/:id', isAdminRole, aiAutoPostController.getGenerated);
 Router.post('/ai-auto-post/:id/publish', isAdminRole, aiAutoPostController.publish);
 Router.post('/ai-auto-post/:id/regenerate', isAdminRole, aiAutoPostController.regenerate);
 Router.put('/ai-auto-post/:id', isAdminRole, aiAutoPostController.updateGenerated);
@@ -170,7 +177,6 @@ Router.post('/ai-auto-post/pause', isAdminRole, (req, res, next) => aiAutoPostCo
 Router.post('/ai-auto-post/resume', isAdminRole, (req, res, next) => aiAutoPostController.setPaused({ ...req, body: { ...(req.body || {}), paused: false } }, res, next));
 
 // AI Content Studio: images (Gemini), presenter videos (HeyGen), copy and scripts (Claude / Gemini)
-const aiStudio = require('../controllers/aiStudioController');
 Router.use('/ai-studio', aiStudio.rememberBase);
 Router.get('/ai-studio/settings', isAdminRole, aiStudio.getSettings);
 Router.put('/ai-studio/settings', isAdminRole, aiStudio.updateSettings);

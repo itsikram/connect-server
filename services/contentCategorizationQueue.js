@@ -30,7 +30,8 @@ const processNext = async () => {
             if (
                 content.aiMetadata?.status === 'ready' &&
                 content.aiMetadata.contentHash === hash &&
-                content.aiMetadata.provider === 'gemini'
+                content.aiMetadata.provider &&
+                content.aiMetadata.provider !== 'fallback'
             ) {
                 return;
             }

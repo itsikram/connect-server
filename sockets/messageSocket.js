@@ -3,7 +3,8 @@ const { prisma, isValidId: isValidObjectId, populated } = require("../utils/db")
 const { profileIdOf } = require("./socketAuth");
 const checkIsActive = require("../utils/checkIsActive");
 const updateLastActive = require("../utils/updateLastActive");
-const axios = require("axios");
+// Who an answer in the old "AI" chat is from
+const AI_SENDER_NAMES = { openai: "Chat Gpt", claude: "Claude", gemini: "Gemini", groq: "Groq", grok: "Grok" };
 
 const { sendDataPushToProfile } = require("../utils/pushNotifications");
 const { notifyNewChatMessage } = require("../utils/chatNotifications");
@@ -564,26 +565,15 @@ module.exports = function messageSocket(io, socket, profileId) {
 
       if (isAi) {
         try {
-          const response = await axios.post(
-            "https://api.openai.com/v1/chat/completions",
-            {
-              model: "gpt-3.5-turbo",
-              messages: [{ role: "user", content: message }],
-            },
-            {
-              headers: {
-                Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-                "Content-Type": "application/json",
-              },
-            },
-          );
-
-          const aiReply = response.data.choices[0].message.content;
-          console.log("ai reply", response.data);
+          const { completeForFeature } = require("../controllers/aiCompleteController");
+          const { text: aiReply, provider } = await completeForFeature({
+            feature: "chat",
+            messages: [{ role: "user", content: String(message || "").slice(0, 8000) }],
+          });
 
           const aiPayload = {
             reply: aiReply,
-            senderName: "Chat Gpt",
+            senderName: AI_SENDER_NAMES[provider] || "Connect AI",
             senderPP: config?.logo,
             tempId,
           };
@@ -592,7 +582,7 @@ module.exports = function messageSocket(io, socket, profileId) {
           return;
         } catch (error) {
           reply({ ok: false, error: error.message });
-          return console.error(error.response?.data || error.message);
+          return console.error("AI chat failed:", error?.status || "", String(error?.message || error).slice(0, 200));
         }
       }
 
