@@ -35,6 +35,12 @@ const RING_TIMEOUT_MS = Number(process.env.CALL_RING_TIMEOUT_MS) || 60000;
 const STALE_CALL_MS = 6 * 60 * 60 * 1000;
 // How long a ringing call survives its caller's socket disconnecting.
 const CALLER_DISCONNECT_GRACE_MS = Number(process.env.CALLER_DISCONNECT_GRACE_MS) || 10000;
+// Two people calling each other: how long the device whose call was closed gets
+// to clear its call screen before the other person's call rings on it.
+const CROSSED_RING_DELAY_MS = Number(process.env.CALL_CROSSED_RING_DELAY_MS) || 700;
+// How long a finished call is remembered. A phone or browser may ask about it
+// (callState) long after it ended: a notification opened late.
+const FINISHED_CALL_MEMORY_MS = 10 * 60 * 1000;
 
 // Call state MUST be shared by every socket. The caller and callee are on
 // different sockets (often different platforms: web / Expo), so per-socket
@@ -70,7 +76,7 @@ const pruneStaleCalls = () => {
         if (now - ts > 30000) recentCallLogs.delete(key);
     }
     for (const [key, ts] of finishedCalls.entries()) {
-        if (now - ts > 60000) finishedCalls.delete(key);
+        if (now - ts > FINISHED_CALL_MEMORY_MS) finishedCalls.delete(key);
     }
 };
 
@@ -382,6 +388,9 @@ async function rejectCallAs(io, me, { to, channelName, reason } = {}, isAudioHin
     // Late duplicate: the call was already declined, cancelled or timed out
     // and the caller was told.
     if (!call && wasFinished(channelName)) return;
+    // They were calling each other: "busy" is only this device's own call to
+    // the caller, which startCall already closed in favour of this one.
+    if (call && call.crossed && reason === 'busy') return;
     const isAudio = call ? call.isAudio : isAudioHint;
     const type = callTypeOf(isAudio);
     if (call) removeCall(call.channelName);
@@ -407,6 +416,29 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
     const me = String(profileId);
     listenForCallSync(io);
 
+    // I called someone whose call to me is already ringing (`theirs`): close my
+    // call on this device and ring theirs here instead. `crossed` tells the
+    // device that both people want this very call, so it can answer by itself;
+    // it is left out when one calls with video and the other without.
+    const joinCrossedCall = (theirs, myChannel, isAudio) => {
+        theirs.crossed = true;
+        finishedCalls.set(myChannel, Date.now());
+        socket.emit(`${callTypeOf(isAudio)}-call-cancelled`, {
+            to: me, connectId: theirs.callerId, channelName: myChannel, reason: 'crossed',
+        });
+        setTimeout(() => {
+            if (activeCalls.get(theirs.channelName) !== theirs || theirs.accepted) return;
+            socket.emit(`incoming-${callTypeOf(theirs.isAudio)}-call`, {
+                from: theirs.callerId,
+                channelName: theirs.channelName,
+                isAudio: theirs.isAudio,
+                callerName: theirs.callerInfo?.fullName || 'Someone',
+                callerProfilePic: theirs.callerInfo?.profilePic || '',
+                ...(theirs.isAudio === isAudio ? { crossed: true } : {}),
+            });
+        }, CROSSED_RING_DELAY_MS);
+    };
+
     const startCall = async ({ to, channelName } = {}, isAudio) => {
         const type = callTypeOf(isAudio);
         if (!to || !channelName) {
@@ -422,6 +454,27 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
         const previous = activeCalls.get(String(channelName));
         if (previous && previous.callerId !== me) return;
         removeCall(String(channelName));
+
+        for (const other of Array.from(activeCalls.values())) {
+            if (other.accepted) continue;
+            // The person I am calling is calling me at this very moment. Each
+            // side used to be told the other is "on another call", and both
+            // calls died. Theirs came first: mine closes and theirs rings here.
+            if (other.callerId === calleeId && other.calleeId === me) {
+                joinCrossedCall(other, String(channelName), !!isAudio);
+                return;
+            }
+            // My own earlier call to them still rings: this device was closed
+            // or reloaded while calling and calls again. The new call takes
+            // its place, or it would find them busy with my old one.
+            if (other.callerId === me && other.calleeId === calleeId) {
+                removeCall(other.channelName);
+                const closed = { channelName: other.channelName, reason: 'replaced' };
+                const event = `${callTypeOf(other.isAudio)}-call-cancelled`;
+                io.to(calleeId).emit(event, { ...closed, to: calleeId, connectId: me });
+                socket.to(me).emit(event, { ...closed, to: me, connectId: calleeId });
+            }
+        }
 
         // The person being called is already on another call: tell the caller
         // straight away ("On another call") instead of ringing for a minute,
@@ -801,7 +854,7 @@ module.exports.applyCallSync = applyCallSync;
 
 /**
  * Where a call stands for one of its two people: 'ringing', 'accepted',
- * 'finished' (ended within the last minute) or 'unknown' (not a call of this
+ * 'finished' (ended within the last ten minutes) or 'unknown' (not a call of this
  * server, or not theirs). An iPhone that started ringing from an Apple call
  * push asks this: it may have missed the caller hanging up.
  */

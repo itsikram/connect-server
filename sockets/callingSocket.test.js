@@ -2,6 +2,7 @@
 // the database and push senders stubbed. Run: node --test sockets/callingSocket.test.js
 process.env.CALL_RING_TIMEOUT_MS = '400';
 process.env.CALLER_DISCONNECT_GRACE_MS = '150';
+process.env.CALL_CROSSED_RING_DELAY_MS = '100';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -609,4 +610,102 @@ test('call state for a phone that rings from a push: ringing, accepted, finished
     caller.emit('audio-call-end', { to: 's2', channelName: second });
     await ended;
     assert.equal(callingSocket.callState(second, 's2'), 'finished');
+});
+
+/* ---------- two people calling each other at the same moment -------------- */
+
+test('both call each other at once: one call goes on, nobody is told "busy"', async () => {
+    const anna = await connect('x1');
+    const ben = await connect('y1');
+    const annas = 'x1-y1-one';
+    const bens = 'y1-x1-two';
+
+    const firstRing = once(ben, 'incoming-audio-call');
+    const annaRejected = noEvent(anna, 'audio-call-rejected', 900);
+    const benRejected = noEvent(ben, 'audio-call-rejected', 900);
+    const bensCallCloses = once(ben, 'audio-call-cancelled');
+    anna.emit('audio-call', { to: 'y1', channelName: annas, isAudio: true });
+    ben.emit('audio-call', { to: 'x1', channelName: bens, isAudio: true });
+    // An app that is placing a call answers a call that comes in with "busy".
+    await firstRing;
+    ben.emit('audio-call-reject', { to: 'x1', channelName: annas, reason: 'busy' });
+
+    const closed = await bensCallCloses;
+    assert.equal(closed.channelName, bens);
+    assert.equal(closed.reason, 'crossed');
+
+    // Ben's screen is free again: Anna's call rings on it.
+    const again = await once(ben, 'incoming-audio-call');
+    assert.equal(again.channelName, annas);
+    assert.equal(again.from, 'x1');
+    assert.equal(again.callerName, 'User x1');
+    assert.equal(again.crossed, true);
+    const accepted = once(anna, 'call-accepted');
+    ben.emit('answer-call', { to: 'x1', channelName: annas, isAudio: true });
+    assert.equal((await accepted).channelName, annas);
+    await Promise.all([annaRejected, benRejected]);
+    assert.equal(callingSocket.callState(annas, 'y1'), 'accepted');
+    assert.equal(callingSocket.callState(bens, 'y1'), 'finished');
+    anna.emit('audio-call-end', { to: 'y1', channelName: annas });
+    await sleep(80);
+    // One conversation, one entry in the chat.
+    assert.equal(savedMessages.filter((m) => m.room === 'x1_y1').length, 1);
+});
+
+test('a voice call crossing a video call rings, but is not answered by itself', async () => {
+    const anna = await connect('x2');
+    const ben = await connect('y2');
+    anna.emit('video-call', { to: 'y2', channelName: 'x2-y2-v', isAudio: false });
+    await once(ben, 'incoming-video-call');
+    const closes = once(ben, 'audio-call-cancelled');
+    const again = once(ben, 'incoming-video-call');
+    ben.emit('audio-call', { to: 'x2', channelName: 'y2-x2-a', isAudio: true });
+    assert.equal((await closes).channelName, 'y2-x2-a');
+    const ring = await again;
+    assert.equal(ring.channelName, 'x2-y2-v');
+    assert.ok(!ring.crossed);
+    anna.emit('video-call-cancel', { to: 'y2', channelName: 'x2-y2-v' });
+    await sleep(60);
+});
+
+test('a crossed call that was hung up meanwhile does not ring again', async () => {
+    const anna = await connect('x3');
+    const ben = await connect('y3');
+    anna.emit('audio-call', { to: 'y3', channelName: 'x3-y3-a', isAudio: true });
+    await once(ben, 'incoming-audio-call');
+    ben.emit('audio-call', { to: 'x3', channelName: 'y3-x3-b', isAudio: true });
+    await once(ben, 'audio-call-cancelled');
+    anna.emit('audio-call-cancel', { to: 'y3', channelName: 'x3-y3-a' });
+    await noEvent(ben, 'incoming-audio-call', 400);
+});
+
+test('calling again after a restart replaces my unanswered call instead of saying busy', async () => {
+    const before = await connect('x4');
+    const callee = await connect('y4');
+    before.emit('audio-call', { to: 'y4', channelName: 'x4-y4-1', isAudio: true });
+    await once(callee, 'incoming-audio-call');
+    before.close();
+    const after = await connect('x4');
+    const oldCloses = once(callee, 'audio-call-cancelled');
+    const newRings = once(callee, 'incoming-audio-call');
+    const busy = noEvent(after, 'audio-call-rejected', 300);
+    after.emit('audio-call', { to: 'y4', channelName: 'x4-y4-2', isAudio: true });
+    assert.equal((await oldCloses).channelName, 'x4-y4-1');
+    assert.equal((await newRings).channelName, 'x4-y4-2');
+    await busy;
+    after.emit('audio-call-cancel', { to: 'y4', channelName: 'x4-y4-2' });
+    await sleep(60);
+});
+
+test('someone else calling the callee still hears busy while they ring', async () => {
+    const first = await connect('x5');
+    const callee = await connect('y5');
+    const other = await connect('z5');
+    first.emit('audio-call', { to: 'y5', channelName: 'x5-y5', isAudio: true });
+    await once(callee, 'incoming-audio-call');
+    const rejected = once(other, 'audio-call-rejected');
+    other.emit('audio-call', { to: 'y5', channelName: 'z5-y5', isAudio: true });
+    assert.equal((await rejected).reason, 'busy');
+    first.emit('audio-call-cancel', { to: 'y5', channelName: 'x5-y5' });
+    await sleep(60);
 });
