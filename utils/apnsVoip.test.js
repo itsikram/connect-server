@@ -295,6 +295,26 @@ test('Connect open on another device: calls and missed calls still go out, other
     assert.deepEqual(fcmSends.map((send) => send.data.type), ['incoming_call', 'missed_call']);
 });
 
+test('answered on another device: every phone but that one, short-lived, silent on an iPhone', async () => {
+    unconfigure();
+    profile.deviceTokens = [ANDROID, 'other-phone-token', IPHONE];
+    await sendPushToProfile('p1', {
+        title: 'Call answered', body: 'Audio call from Cleo', exceptToken: ANDROID,
+        data: { type: 'missed_call', callHandled: 'answered', callerId: 'c1', channelName: 'c1-p1-9' },
+    });
+    assert.deepEqual(fcmSends.map((send) => send.tokens), [['other-phone-token']]);
+    const [send] = fcmSends;
+    assert.equal(send.notification, undefined, 'data only, so the app always gets it');
+    assert.equal(send.data.callHandled, 'answered');
+    assert.equal(send.data.title, 'Call answered');
+    assert.equal(send.android.ttl, 60000);
+    assert.deepEqual(send.apns.payload, { aps: { 'content-available': 1 } });
+    assert.equal(expoMessages.length, 1);
+    assert.equal(expoMessages[0].to, IPHONE);
+    assert.equal(expoMessages[0].title, undefined);
+    assert.equal(expoMessages[0].sound, undefined);
+});
+
 test('other pushes never use the call push address', async () => {
     profile.deviceTokens = [IPHONE, ANDROID, `apnsvoip:${HEX_A};${IPHONE}`];
     await sendPushToProfile('p1', {

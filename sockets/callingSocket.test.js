@@ -1,6 +1,10 @@
 // End-to-end tests for call signaling: real Socket.IO server + clients, with
 // the database and push senders stubbed. Run: node --test sockets/callingSocket.test.js
-process.env.CALL_RING_TIMEOUT_MS = '400';
+// Well above the 300 ms the tests wait for "nothing happens", or a busy computer
+// lets the call ring out before it is answered.
+const RING_MS = 1000;
+const PAST_RINGING_MS = RING_MS + 300;
+process.env.CALL_RING_TIMEOUT_MS = String(RING_MS);
 process.env.CALLER_DISCONNECT_GRACE_MS = '150';
 process.env.CALL_CROSSED_RING_DELAY_MS = '100';
 
@@ -243,6 +247,90 @@ test('caller cancels while ringing: every callee device stops, missed call pushe
     assert.ok(pushes.some((p) => p.to === 'b6' && p.p.data?.type === 'missed_call'));
 });
 
+// A phone where Connect is closed rings because of a push; only a push stops it.
+const stopPushes = (to) => pushes.filter((p) => p.to === to && p.p.data?.callHandled);
+
+for (const [how, event] of [['answered', 'answer-call'], ['declined', 'audio-call-reject']]) {
+    test(`${how} on one device: the closed phones are told to stop ringing, once`, async () => {
+        const [a, b] = [`x-${how}`, `y-${how}`];
+        const caller = await connect(a);
+        const callee = await connect(b);
+        const ring = once(callee, 'incoming-audio-call');
+        caller.emit('audio-call', { to: b, channelName: `${a}-${b}`, isAudio: true });
+        await ring;
+        const reply = { to: a, channelName: `${a}-${b}`, isAudio: true, pushToken: 'this-phone' };
+        callee.emit(event, reply);
+        callee.emit(event, reply); // a re-sent answer
+        await sleep(80);
+        const sent = stopPushes(b);
+        assert.deepEqual(sent.map((p) => p.kind).sort(), ['fcm', 'web']);
+        const fcm = sent.find((p) => p.kind === 'fcm').p;
+        assert.equal(fcm.exceptToken, 'this-phone', 'the phone that did it is left out');
+        assert.equal(fcm.data.type, 'missed_call', 'what installed apps stop ringing for');
+        assert.equal(fcm.data.callHandled, how);
+        assert.equal(fcm.data.channelName, `${a}-${b}`);
+        assert.equal(fcm.data.callerId, a);
+        assert.equal(fcm.title, `Call ${how}`);
+        assert.equal(fcm.body, `Audio call from User ${a}`);
+        caller.emit('audio-call-end', { to: b, channelName: `${a}-${b}` });
+    });
+}
+
+test('a device in another call says busy: a missed call, not "declined"', async () => {
+    const caller = await connect('z1');
+    const callee = await connect('z2');
+    const ring = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'z2', channelName: 'z1-z2', isAudio: true });
+    await ring;
+    const rejected = once(caller, 'audio-call-rejected');
+    callee.emit('audio-call-reject', { to: 'z1', channelName: 'z1-z2', reason: 'busy', pushToken: 'this-phone' });
+    assert.equal((await rejected).reason, 'busy');
+    await sleep(80);
+    assert.deepEqual(stopPushes('z2'), []);
+    const missed = pushes.filter((p) => p.to === 'z2' && p.p.data?.type === 'missed_call');
+    assert.deepEqual(missed.map((p) => p.kind).sort(), ['fcm', 'web']);
+    assert.equal(missed[0].p.title, 'Missed audio call');
+});
+
+test('answered on the website: every phone is told', async () => {
+    const caller = await connect('w1');
+    const callee = await connect('w2');
+    const ring = once(callee, 'incoming-video-call');
+    caller.emit('video-call', { to: 'w2', channelName: 'w1-w2', isAudio: false });
+    await ring;
+    callee.emit('answer-call', { to: 'w1', channelName: 'w1-w2', isAudio: false, pushToken: '' });
+    await sleep(80);
+    assert.equal(stopPushes('w2').find((p) => p.kind === 'fcm').p.exceptToken, '');
+    caller.emit('video-call-end', { to: 'w2', channelName: 'w1-w2' });
+});
+
+test('answered by an app too old to say which phone it is: nothing is pushed', async () => {
+    const caller = await connect('v1');
+    const callee = await connect('v2');
+    const ring = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'v2', channelName: 'v1-v2', isAudio: true });
+    await ring;
+    const accepted = once(caller, 'call-accepted');
+    callee.emit('answer-call', { to: 'v1', channelName: 'v1-v2', isAudio: true });
+    await accepted;
+    await sleep(80);
+    assert.deepEqual(stopPushes('v2'), []);
+    caller.emit('audio-call-end', { to: 'v2', channelName: 'v1-v2' });
+});
+
+test('declined with the notification: the other phones stop too', async () => {
+    const caller = await connect('n1');
+    const callee = await connect('n2');
+    const ring = once(callee, 'incoming-audio-call');
+    caller.emit('audio-call', { to: 'n2', channelName: 'n1-n2', isAudio: true });
+    await ring;
+    await callingSocket.rejectCallFromPush(io, 'n2', { callerId: 'n1', channelName: 'n1-n2', pushToken: 'locked-phone' }, true);
+    await sleep(50);
+    const fcm = stopPushes('n2').find((p) => p.kind === 'fcm').p;
+    assert.equal(fcm.exceptToken, 'locked-phone');
+    assert.equal(fcm.data.callHandled, 'declined');
+});
+
 test('unanswered call times out: caller gets call-not-accepted, callee stops ringing', async () => {
     const caller = await connect('a7');
     const callee = await connect('b7');
@@ -334,8 +422,8 @@ test('decline from a push notification closes the call like a socket decline', a
     // The phone also sends the socket reject; the ring timer was cleared, so
     // the caller is neither told twice nor timed out later.
     await Promise.all([
-        noEvent(caller, 'audio-call-rejected', 600),
-        noEvent(caller, 'call-not-accepted', 600),
+        noEvent(caller, 'audio-call-rejected', PAST_RINGING_MS),
+        noEvent(caller, 'call-not-accepted', PAST_RINGING_MS),
         calleeWeb.emit('audio-call-reject', { to: 'a12', channelName }),
     ]);
     await sleep(50);
@@ -413,7 +501,7 @@ test('another server answering the call stops this server\'s ring timer', async 
     // The answer reached a sibling server, which relays call-accepted itself
     // and syncs this server.
     await callingSocket.applyCallSync(io, { type: 'answered', channelName, by: 'b16' });
-    await noEvent(caller, 'call-not-accepted', 700);
+    await noEvent(caller, 'call-not-accepted', PAST_RINGING_MS);
 
     // The hang-up also lands on the sibling: this server closes and logs it.
     await callingSocket.applyCallSync(io, { type: 'finished', channelName, by: 'b16', reason: 'ended' });
