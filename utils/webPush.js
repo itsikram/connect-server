@@ -44,9 +44,10 @@ async function sendWebPushToProfile(profileId, payload = {}) {
   if (!ensureConfigured() || !profileId) {
     return { successCount: 0, failureCount: 0, skipped: true };
   }
-  // The user is in the app right now; calls still ring, `force` always sends.
+  // The user is in the app right now; calls still ring (and stop ringing, with
+  // missed_call, on their other devices), `force` always sends.
   const type = payload.type || payload.data?.type;
-  if (payload.force !== true && type !== 'incoming_call' && isProfileFocused(profileId)) {
+  if (payload.force !== true && !['incoming_call', 'missed_call'].includes(type) && isProfileFocused(profileId)) {
     return { successCount: 0, failureCount: 0, skipped: 'focused' };
   }
 

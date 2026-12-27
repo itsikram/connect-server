@@ -1125,6 +1125,12 @@ connectMySQL().then((ready) => {
 process.on("unhandledRejection", (reason) => {
   console.error("[unhandledRejection]", reason);
 });
+// The same for an exception thrown in a socket, timer or stream callback. When
+// the server never got to listen (port in use), exit so the host restarts it.
+process.on("uncaughtException", (error) => {
+  console.error("[uncaughtException]", error);
+  if (!httpServer.listening) process.exit(1);
+});
 
 // On a deploy or restart: stop accepting connections, let running requests
 // finish and close the database pool. Clients reconnect their sockets.
