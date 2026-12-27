@@ -46,7 +46,8 @@ const log = (event, data) => {
 
 const runtimes = new WeakMap(); // io -> { host, cluster }
 
-const str = (value) => (value == null ? "" : String(value));
+/** An id or a word somebody sent. Anything else is none: String({ toString: 1 }) throws and would stop the server. */
+const str = (value) => (typeof value === "string" || typeof value === "number" ? String(value) : "");
 const room = (gameId) => `ludo_${gameId}`;
 const userRoom = (profileId) => `user_${profileId}`;
 
@@ -290,7 +291,7 @@ ludoSocket.dispatch = (action, gameId, profileId, payload = {}) => {
   const io = global.io;
   if (!io) return Promise.resolve({ ok: false, error: "unavailable" });
   const runtime = runtimeFor(io);
-  return runtime.cluster.call(str(gameId), action, str(profileId), { ...payload, gameId: str(gameId) }, {});
+  return runtime.cluster.call(str(gameId), action, profileId ? String(profileId) : "", { ...payload, gameId: str(gameId) }, {});
 };
 
 /** Internal route other API servers use to reach the games this one owns. */

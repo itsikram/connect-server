@@ -108,10 +108,12 @@ test("vs computer: the server plays the computer and the match ends", async () =
   assert.equal(created.state.mode, "computer");
   assert.equal(created.state.currentPlayer, 0);
   const player = autoPlay(host, HOST, created.gameId);
+  // A client on the board says so every few seconds; without that the computers wait.
+  const beat = setInterval(() => host.handle("presence", HOST, { gameId: created.gameId }, { socketId: "s1" }), 1000);
   const end = await waitFor(async () => {
     const s = await stateOf(host, created.gameId);
     return s.gameEnded ? s : null;
-  }, { timeout: 60000, label: "game end" });
+  }, { timeout: 60000, label: "game end" }).finally(() => clearInterval(beat));
   await player.stop();
   assert.equal(end.status, "ended");
   assert.equal(end.standings.length, 4);

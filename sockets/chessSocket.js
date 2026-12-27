@@ -37,7 +37,8 @@ const log = (event, data) => {
 
 const runtimes = new WeakMap(); // io -> { host, cluster }
 
-const str = (value) => (value == null ? "" : String(value));
+/** An id or a word somebody sent. Anything else is none: String({ toString: 1 }) throws and would stop the server. */
+const str = (value) => (typeof value === "string" || typeof value === "number" ? String(value) : "");
 const room = (gameId) => `chess_${gameId}`;
 const userRoom = (profileId) => `user_${profileId}`;
 

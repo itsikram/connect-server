@@ -1,4 +1,4 @@
-// Used by both Ludo and chess (sockets/chessSocket.js).
+// Used by Ludo, chess (sockets/chessSocket.js) and carrom (sockets/carromSocket.js).
 //
 // Several API servers can run behind the load balancer (PEER_SERVERS). Sockets
 // stick to one server, but the players of one game may sit on different ones,
@@ -56,7 +56,7 @@ const postTo = async (path, url, body) => {
   }
 };
 
-// `path` keeps the games of one kind (Ludo, chess) apart: each has its own
+// `path` keeps the games of one kind (Ludo, chess, carrom) apart: each has its own
 // host and its own internal route.
 function createCluster(host, { path = INTERNAL_PATH } = {}) {
   const post = (url, body) => postTo(path, url, body);
