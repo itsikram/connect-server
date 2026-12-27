@@ -1,12 +1,13 @@
 const Router = require('express').Router()
-const { getDriveFileStream, getDriveFileMeta, getDriveStorageStatus, isDriveStorageEnabled } = require('../utils/googleDrive')
+const { getDriveFileStream, getDriveFileMeta, isDriveStorageEnabled } = require('../utils/googleDrive')
+const { isRunnable, isDrawing } = require('../utils/mediaStorage')
 const { headerReader, isThrottled, openDriveFile, loadImageFromDrive } = require('../utils/driveImages')
 const images = require('../utils/imageVariants')
 const { createAudioOnlyHandler } = require('../utils/audioOnly')
 
 // Streams files stored in Google Drive. Public like Cloudinary URLs were:
 // the Drive file id is unguessable and only files this app created are reachable.
-const PASS_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']
+const PASS_HEADERS = ['content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']
 
 const FOREVER = 'public, max-age=31536000, immutable'
 // Never let the CDN keep a failure: it would show a broken picture long after
@@ -18,8 +19,24 @@ const sendFailure = (res, status) => {
 }
 const failureStatus = (status) => (status === 416 ? 416 : isThrottled(status) ? 503 : 404)
 
+/**
+ * The file's type, for every answer that names one. A web page or script (older
+ * uploads can be one) would run on this app's address as the person who opens
+ * it, so those are only downloaded. A drawing keeps its type: a picture on a
+ * page needs it, and scripts in it do not run there.
+ */
+const setType = (res, value) => {
+    const type = String(value || 'application/octet-stream')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    if (!isRunnable(type)) return res.setHeader('Content-Type', type)
+    res.setHeader('Content-Type', isDrawing(type) ? 'image/svg+xml' : 'application/octet-stream')
+    res.setHeader('Content-Disposition', 'attachment')
+    return res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+}
+
 const sendImage = (res, { mimeType, buffer }, cacheControl = FOREVER) => {
-    res.set({ 'Content-Type': mimeType, 'Cache-Control': cacheControl, 'X-Content-Type-Options': 'nosniff' })
+    setType(res, mimeType)
+    res.setHeader('Cache-Control', cacheControl)
     return res.status(200).send(buffer) // also answers If-None-Match with 304
 }
 
@@ -37,8 +54,8 @@ const serveMedia = async (req, res) => {
         if (req.method === 'HEAD') {
             const meta = await getDriveFileMeta(account, fileId)
             if (!meta) return res.status(404).end()
+            setType(res, meta.mimeType)
             res.set({
-                'Content-Type': meta.mimeType || 'application/octet-stream',
                 // A resized copy has another length, only known once it is made
                 ...(width && images.isResizable(meta.mimeType) ? {} : { 'Content-Length': meta.size }),
                 'Accept-Ranges': 'bytes',
@@ -68,13 +85,13 @@ const serveMedia = async (req, res) => {
         }
 
         const readHeader = headerReader(upstream)
+        setType(res, readHeader('content-type'))
         for (const header of PASS_HEADERS) {
             const value = readHeader(header)
             if (value) res.setHeader(header, value)
         }
         if (!res.getHeader('accept-ranges')) res.setHeader('Accept-Ranges', 'bytes')
         res.setHeader('Cache-Control', cacheControl)
-        res.setHeader('X-Content-Type-Options', 'nosniff')
         res.status(upstream.status)
 
         req.on('close', () => upstream.data.destroy())
@@ -92,19 +109,15 @@ const serveMedia = async (req, res) => {
     }
 }
 
-// Quick public health check for the Drive setup (full details are on the admin page)
+// Quick public health check. The accounts, their free space and errors are on
+// the admin page only.
 Router.get('/status', async (req, res) => {
     try {
-        const accounts = (await getDriveStorageStatus()).map(({ name, enabled, pool, free, error }) => ({
-            name,
-            enabled,
-            pool,
-            ...(error ? { error } : { freeGB: free === Number.MAX_SAFE_INTEGER ? 'unlimited' : +(free / 1024 ** 3).toFixed(2) }),
-        }))
         res.set('Cache-Control', 'no-store')
-        res.json({ enabled: await isDriveStorageEnabled(), accounts })
+        res.json({ enabled: await isDriveStorageEnabled() })
     } catch (error) {
-        res.status(500).json({ error: error?.message || 'Status check failed' })
+        console.error('[media] status check failed', error?.message || error)
+        res.status(500).json({ error: 'Status check failed' })
     }
 })
 

@@ -303,7 +303,8 @@ const getWatchFeedPage = async ({ profile, lists, page = 1, limit = 10, visit, r
     }
 
     const ids = current.ids.slice(start, start + limit);
-    const watches = await cache.wrap(`watchpage:${me}:${current.visit}:${start}:${limit}`, PAGE_TTL_MS, PAGE_TAGS, () =>
+    // Past the end there is nothing to load, or to keep
+    const watches = !ids.length ? [] : await cache.wrap(`watchpage:${me}:${current.visit}:${start}:${limit}`, PAGE_TTL_MS, PAGE_TAGS, () =>
         loadPage({ ids, where, contexts: current.contexts, prefs }),
     );
     return {

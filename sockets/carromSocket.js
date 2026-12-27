@@ -30,15 +30,13 @@
 const { createCarromHost } = require("./carrom/host");
 const store = require("./carrom/store");
 const { createCluster } = require("./ludo/cluster");
+const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("./ludo/guard");
 const { profileIdOf } = require("./socketAuth");
 
 // What one connection may send. A player's screen stays far below both; the
 // first is passed on to other servers and screens, the second costs processor time.
 const AIMS = { perSecond: 15, atOnce: 5 };
 const SHOTS = { perSecond: 5, atOnce: 10 };
-// Whatever may ring at somebody else: every one is a push and a row in their bell.
-const INVITES = { perSecond: 0.1, atOnce: 6 };
-const INVITING = new Set(["invite", "reinvite", "rematch"]);
 
 const LOUD_EVENTS = new Set(["action-error", "hook-error", "save-failed", "restore-failed"]);
 const log = (event, data) => {
@@ -47,8 +45,8 @@ const log = (event, data) => {
 
 const runtimes = new WeakMap(); // io -> { host, cluster }
 
-/** An id or a word somebody sent. Anything else is none: String({ toString: 1 }) throws and would stop the server. */
-const str = (value) => (typeof value === "string" || typeof value === "number" ? String(value) : "");
+const { mayOpen, mayAct } = createAskLimits();
+
 const room = (gameId) => `carrom_${gameId}`;
 const userRoom = (profileId) => `user_${profileId}`;
 
@@ -103,7 +101,7 @@ const collectInvites = async (runtime, profileId) => {
       if (!previous || Number(invite.ts) > Number(previous.ts)) byGame.set(invite.gameId, invite);
     });
   });
-  return [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts));
+  return openInvites(store, profileId, [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts)));
 };
 
 const collectGames = async (runtime, profileId) => {
@@ -116,7 +114,7 @@ const collectGames = async (runtime, profileId) => {
   saved.forEach((game) => {
     if (!byGame.has(game.gameId)) byGame.set(game.gameId, { ...game, saved: true });
   });
-  return [...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  return lightGames([...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)));
 };
 
 const OPEN_BOARD = {
@@ -146,11 +144,10 @@ function carromSocket(io, socket, profileId) {
     const raw = str(profileId || profileIdOf(socket));
     return raw && raw !== "null" && raw !== "undefined" ? raw : "";
   })();
-  const joined = new Set(); // game rooms this socket is in
+  const { joined, enterRoom, exitRoom } = createWatchedRooms(socket, room); // the games this socket is in
   const ctx = { socketId: socket.id };
   const mayAim = allowance(AIMS);
   const mayShoot = allowance(SHOTS);
-  const mayInvite = allowance(INVITES);
 
   if (pid) {
     try {
@@ -174,15 +171,6 @@ function carromSocket(io, socket, profileId) {
         message: result.message,
       });
     }
-  };
-
-  const enterRoom = (gameId) => {
-    socket.join(room(gameId));
-    joined.add(gameId);
-  };
-  const exitRoom = (gameId) => {
-    socket.leave(room(gameId));
-    joined.delete(gameId);
   };
 
   const call = (action, gameId, payload) =>
@@ -209,15 +197,15 @@ function carromSocket(io, socket, profileId) {
       }
     });
   };
-  const tooFast = (gameId) => ({ ok: false, gameId, error: "too_fast", message: "Wait a moment." });
 
   // Opening a board: join the room first so no broadcast is missed, then ask
   // the game host; a game that doesn't exist releases the room again.
   Object.entries(OPEN_BOARD).forEach(([event, action]) => {
     on(event, async (payload, ack) => {
-      const gameId = str(payload.gameId);
-      if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+      const gameId = gameIdOf(payload.gameId);
+      if (!gameId) return reply(ack, NO_GAME);
       if (needsAuth(ack)) return undefined;
+      if (!mayOpen(pid)) return reply(ack, TOO_FAST);
       enterRoom(gameId);
       const result = await call(action, gameId, payload);
       if (!result?.ok) {
@@ -235,10 +223,10 @@ function carromSocket(io, socket, profileId) {
 
   Object.entries(SIMPLE).forEach(([event, action]) => {
     on(event, async (payload, ack) => {
-      const gameId = str(payload.gameId);
-      if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+      const gameId = gameIdOf(payload.gameId);
+      if (!gameId) return reply(ack, NO_GAME);
       if (needsAuth(ack)) return undefined;
-      if ((action === "shoot" && !mayShoot()) || (INVITING.has(action) && !mayInvite())) return reply(ack, tooFast(gameId));
+      if ((action === "shoot" && !mayShoot()) || !mayAct(pid)) return reply(ack, { ...TOO_FAST, gameId });
       const result = await call(action, gameId, payload);
       if (!result?.ok) reportError(result, gameId);
       return reply(ack, result);
@@ -249,7 +237,7 @@ function carromSocket(io, socket, profileId) {
   // refused: bad ones and those that come too fast stop here.
   on("carrom:aim", (payload, ack) => {
     const { x, dx, dy, power } = payload;
-    const gameId = str(payload.gameId);
+    const gameId = gameIdOf(payload.gameId);
     const wellFormed = Number.isInteger(x) && [dx, dy, power].every((value) => value == null || Number.isInteger(value));
     if (!pid || !gameId || !wellFormed || !mayAim()) return reply(ack, { ok: false });
     call("aim", gameId, { x, dx, dy, power }).then((result) => reply(ack, { ok: Boolean(result?.ok) }), () => {});
@@ -258,8 +246,8 @@ function carromSocket(io, socket, profileId) {
 
   on("carrom:create", async (payload, ack) => {
     if (needsAuth(ack)) return;
-    if (payload.opponent?.kind === "invite" && !mayInvite()) {
-      reply(ack, tooFast(null));
+    if (!mayOpen(pid)) {
+      reply(ack, TOO_FAST);
       return;
     }
     const gameId = runtime.cluster.newLocalGameId();
@@ -275,18 +263,20 @@ function carromSocket(io, socket, profileId) {
   });
 
   on("carrom:leave", async (payload, ack) => {
-    const gameId = str(payload.gameId);
-    if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+    const gameId = gameIdOf(payload.gameId);
+    if (!gameId) return reply(ack, NO_GAME);
     if (needsAuth(ack)) return undefined;
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = await call("leave", gameId, payload);
     exitRoom(gameId);
     return reply(ack, result);
   });
 
   on("carrom:board:closed", async (payload, ack) => {
-    const gameId = str(payload.gameId);
+    const gameId = gameIdOf(payload.gameId);
     if (!gameId) return reply(ack, { ok: false });
     exitRoom(gameId);
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = pid ? await call("away", gameId, payload) : { ok: true };
     return reply(ack, result);
   });
@@ -295,15 +285,19 @@ function carromSocket(io, socket, profileId) {
   // also the presence heartbeat that keeps the player's seat online.
   on("carrom:ping", (payload, ack) => {
     reply(ack, { serverTs: Date.now() });
-    const gameId = str(payload.gameId);
-    if (pid && gameId) {
-      if (!joined.has(gameId)) enterRoom(gameId);
-      call("presence", gameId, {}).catch(() => {});
-    }
+    const gameId = gameIdOf(payload.gameId);
+    if (!pid || !gameId || !(joined.has(gameId) || mayOpen(pid))) return;
+    if (!joined.has(gameId)) enterRoom(gameId);
+    call("presence", gameId, {})
+      .then((result) => {
+        if (result?.error === "not_found") exitRoom(gameId);
+      })
+      .catch(() => {});
   });
 
   on("carrom:games:get", async (_payload, ack) => {
     if (!pid) return reply(ack, { ok: false, games: [] });
+    if (!mayOpen(pid)) return reply(ack, { ...TOO_FAST, games: [] });
     const games = await collectGames(runtime, pid);
     socket.emit("carrom:games", { games });
     return reply(ack, { ok: true, games });
@@ -311,6 +305,7 @@ function carromSocket(io, socket, profileId) {
 
   on("carrom:invites:get", async (_payload, ack) => {
     if (!pid) return reply(ack, { ok: false, invites: [] });
+    if (!mayOpen(pid)) return reply(ack, { ...TOO_FAST, invites: [] });
     const invites = await collectInvites(runtime, pid);
     socket.emit("carrom:invites", { invites });
     return reply(ack, { ok: true, invites });
@@ -336,5 +331,8 @@ function carromSocket(io, socket, profileId) {
 
 /** Internal route other API servers use to reach the games this one owns. */
 carromSocket.attachRelayRoute = (app, io) => runtimeFor(io).cluster.attachRoute(app);
+
+/** The rooms of this server, for Routes/agoraRoutes.js. */
+carromSocket.hostFor = (io) => runtimeFor(io).host;
 
 module.exports = carromSocket;

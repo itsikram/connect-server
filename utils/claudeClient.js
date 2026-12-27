@@ -6,7 +6,7 @@
 //   hard the model works is set with `effort`;
 // - thinking counts against max_tokens, so every request gets extra room;
 // - a refusal arrives as a normal answer with stop_reason "refusal".
-const { isCompleteJson } = require("./aiProviderUtils");
+const { isCompleteJson, remember } = require("./aiProviderUtils");
 
 const TIMEOUT_MS = Number(process.env.CLAUDE_TIMEOUT_MS) || 90000;
 // Ends a stream that stops sending. Longer than for the other providers:
@@ -14,6 +14,8 @@ const TIMEOUT_MS = Number(process.env.CLAUDE_TIMEOUT_MS) || 90000;
 const STREAM_IDLE_MS = Number(process.env.CLAUDE_STREAM_IDLE_MS) || 60000;
 const THINKING_ROOM = 6000;
 const MAX_OUTPUT_TOKENS = 20000;
+// Keys tried for one answer, two requests each at most.
+const MAX_KEYS = 5;
 
 // Models whose safety refusals Anthropic can hand to another Claude model.
 const REFUSAL_FALLBACK_MODELS = new Set([
@@ -73,7 +75,8 @@ const toPublicError = (error) => {
   if (error instanceof Anthropic.APIError && error.status) {
     const detail = String(error.apiMessage || error.message || `HTTP ${error.status}`).slice(0, 300);
     // "Your credit balance is too low" is an account problem, not a bad request.
-    const status = /credit balance|billing/i.test(detail) ? 402 : error.status;
+    // Only at the start: further on the text may repeat what the person sent.
+    const status = error.type === "billing_error" || /^your credit balance/i.test(detail) ? 402 : error.status;
     return claudeError(`Claude: ${detail}`, status, { claude: true });
   }
   return error;
@@ -183,7 +186,8 @@ const OPENING_FENCE = /^\s*```(?:json)?[ \t]*\r?\n?/i;
 
 /** The JSON inside a reply, without code fences or words around it. */
 const jsonText = (text) => {
-  const bare = String(text || "").replace(OPENING_FENCE, "").replace(/\s*```\s*$/, "").trim();
+  let bare = String(text || "").replace(OPENING_FENCE, "").trim();
+  if (bare.endsWith("```")) bare = bare.slice(0, -3).trim();
   if (isCompleteJson(bare)) return bare;
   const start = bare.search(/[{[]/);
   const end = Math.max(bare.lastIndexOf("}"), bare.lastIndexOf("]"));
@@ -250,21 +254,23 @@ const listClaudeModels = async (apiKey) => {
 };
 
 // When the configured model no longer exists, the closest current one is used.
+// Only the server's own key decides that for everybody: what somebody's own key
+// may use counts for that person's request alone.
 const replacements = new Map();
-const replacementFor = async (apiKey, wanted) => {
+const replacementFor = async (apiKey, wanted, ownKey) => {
   const known = replacements.get(wanted);
   if (known && known.until > Date.now()) return known.model;
   const models = await listClaudeModels(apiKey).catch(() => []);
   const family = /opus|haiku|sonnet|fable/i.exec(wanted)?.[0]?.toLowerCase() || "sonnet";
   const pick = models.find((model) => model.id.includes(family)) || models[0];
   if (!pick || pick.id === wanted) return null;
-  replacements.set(wanted, { model: pick.id, until: Date.now() + 60 * 60 * 1000 });
+  if (!ownKey) remember(replacements, wanted, { model: pick.id, until: Date.now() + 60 * 60 * 1000 });
   return pick.id;
 };
 
 /** Runs `send(client, request)` with each key, a current model and one retry. */
 const run = async (options, send) => {
-  const keys = byAvailability(parseKeys(options.apiKey));
+  const keys = byAvailability(parseKeys(options.apiKey)).slice(0, MAX_KEYS);
   if (!keys.length) {
     throw claudeError(
       "Claude is not configured. Add an Anthropic API key in Connect Admin → Settings → AI.",
@@ -287,7 +293,7 @@ const run = async (options, send) => {
         lastError = error;
         if (error.status === 404 && !retried) {
           retried = true;
-          const next = await replacementFor(key, model);
+          const next = await replacementFor(key, model, options.ownKey);
           if (next) {
             console.warn(`[claude] model ${model} is not available; using ${next}`);
             model = next;
@@ -299,7 +305,7 @@ const run = async (options, send) => {
           continue;
         }
         if (![401, 402, 403, 429].includes(error.status)) throw error;
-        coolingKeys.set(key, Date.now() + 60 * 1000);
+        remember(coolingKeys, key, Date.now() + 60 * 1000);
         break;
       }
     }
@@ -312,6 +318,7 @@ const run = async (options, send) => {
  *
  * `messages` use the same shape as the other providers (OpenAI-style parts for
  * photos). `json` asks for JSON; `schema` makes Claude follow that shape.
+ * `ownKey` says that the key is the person's own, not this server's.
  */
 const completeClaude = (options) =>
   run(options, async (client, request) =>

@@ -32,6 +32,7 @@ const prisma = {
   },
   user: {
     update: async ({ where, data }) => Object.assign(db.users.get(where.id), data),
+    findMany: async ({ where }) => [...db.users.values()].filter((user) => where.id.in.includes(user.id) && user.faceLoginEnabled === where.faceLoginEnabled),
   },
   $transaction: async (ops) => Promise.all(ops),
 };
@@ -46,6 +47,7 @@ stub("../utils/sendEmailNotification", async () => {});
 
 const { faceRegister, faceLogin, faceRemove } = require("./authControllers");
 const { FACE_MODEL } = require("../utils/faceEncodingStore");
+const { signFaceDevice } = require("../utils/signIns");
 
 // ── Fake hosted face service: returns whatever encoding the test queues ──
 const faceCalls = [];
@@ -78,7 +80,7 @@ const jitter = (vector, amount = 0.01) => vector.map((v, i) => v + Math.cos(i * 
 
 const frames = Array.from({ length: 16 }, () => "data:image/jpeg;base64,AAAA");
 const addAccount = (n) => {
-  const user = { id: `user${n}`, _id: `user${n}`, firstName: `First${n}`, surname: "S", profile: `profile${n}`, faceLoginEnabled: false };
+  const user = { id: `user${n}`, _id: `user${n}`, password: "hash", firstName: `First${n}`, surname: "S", profile: `profile${n}`, faceLoginEnabled: false };
   const profile = { id: `profile${n}`, _id: `profile${n}`, username: `person${n}`, user: user.id };
   db.users.set(user.id, user);
   db.profiles.set(profile.id, profile);
@@ -97,6 +99,10 @@ const call = (handler, req) =>
 
 const alice = addAccount(1);
 const bob = addAccount(2);
+// A face capture on a device where these accounts were signed in before.
+const onDevice = (...accounts) => ({
+  body: { frames, faceDevices: accounts.map(({ user }) => signFaceDevice({ ...user, faceLoginEnabled: true })) },
+});
 
 test("register stores a tagged encoding in MySQL and turns face login on", async () => {
   nextFaceReply = encoded(face(1));
@@ -132,20 +138,36 @@ test("login matches the closest stored face and signs that account in", async ()
   assert.equal((await call(faceRegister, bob.req)).status, 200);
 
   nextFaceReply = encoded(jitter(face(2), 0.015));
-  const { status, body } = await call(faceLogin, { body: { frames } });
+  const { status, body } = await call(faceLogin, onDevice(alice, bob));
   assert.equal(status, 202, JSON.stringify(body));
   assert.equal(body.user_id, "user2");
   assert.ok(body.accessToken);
+  assert.ok(body.faceDevice);
 
   nextFaceReply = encoded(face(7));
-  assert.equal((await call(faceLogin, { body: { frames } })).status, 401);
+  assert.equal((await call(faceLogin, onDevice(alice, bob))).status, 401);
+});
+
+test("pictures of a face alone sign nobody in: the device must know that very account", async () => {
+  const before = faceCalls.length;
+  nextFaceReply = encoded(jitter(face(2), 0.015));
+  const forged = [undefined, [], "x", ["junk", null, {}], onDevice(bob).body.faceDevices.map((token) => token.slice(0, -4) + "AAAA")];
+  for (const faceDevices of forged) {
+    const { status, body } = await call(faceLogin, { body: { frames, faceDevices } });
+    assert.equal(status, 403);
+    assert.equal(body.code, "face_device_unknown");
+  }
+  assert.equal(faceCalls.length, before, "the pictures are not even looked at");
+  // Alice's phone knows Alice only: Bob's face opens nothing there.
+  assert.equal((await call(faceLogin, onDevice(alice))).status, 401);
 });
 
 test("old face-api.js rows are never matched", async () => {
   db.faceencodings.push({ id: "legacy", name: "old", profile: "profile3", faceEncoding: face(9) });
-  db.profiles.set("profile3", { id: "profile3", user: "user1" });
+  const carl = addAccount(3);
+  carl.user.faceLoginEnabled = true;
   nextFaceReply = encoded(face(9));
-  assert.equal((await call(faceLogin, { body: { frames } })).status, 401);
+  assert.equal((await call(faceLogin, onDevice(carl))).status, 401);
 });
 
 test("a failed liveness check is not a session error and stores nothing", async () => {
@@ -156,7 +178,7 @@ test("a failed liveness check is not a session error and stores nothing", async 
   assert.match(register.body.message, /liveness/);
   // The client retries a missed blink automatically when it sees this code.
   assert.equal(register.body.code, "liveness_failed");
-  const login = await call(faceLogin, { body: { frames } });
+  const login = await call(faceLogin, onDevice(alice));
   assert.equal(login.status, 401);
   assert.equal(login.body.code, "liveness_failed");
   assert.equal(faceCalls.at(-1).body.purpose, "login");
@@ -170,19 +192,20 @@ test("remove deletes the account's face data and turns face login off", async ()
   assert.equal(alice.user.faceLoginEnabled, false);
 
   nextFaceReply = encoded(face(1));
-  assert.equal((await call(faceLogin, { body: { frames } })).status, 401);
+  assert.equal((await call(faceLogin, onDevice(alice))).status, 403);
 });
 
 test("login refuses an account that turned face login off", async () => {
   bob.user.faceLoginEnabled = false;
   nextFaceReply = encoded(face(2));
-  assert.equal((await call(faceLogin, { body: { frames } })).status, 404);
+  assert.equal((await call(faceLogin, onDevice(bob))).status, 403);
+  bob.user.faceLoginEnabled = true;
 });
 
 test("oversized captures are thinned to fit the face host's upload limit", async () => {
   const big = Array.from({ length: 24 }, (_, i) => `data:image/jpeg;base64,${i}`.padEnd(60000, "A"));
   nextFaceReply = encoded(face(21));
-  await call(faceLogin, { body: { frames: big } });
+  await call(faceLogin, { body: { ...onDevice(bob).body, frames: big } });
   const sent = faceCalls.at(-1).body.frames;
   assert.ok(JSON.stringify(faceCalls.at(-1).body).length < 1000000);
   assert.ok(sent.length >= 12 && sent.length < 24);

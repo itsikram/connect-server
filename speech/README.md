@@ -44,6 +44,8 @@ SPEECH_GEMINI_REFINE=false            # never ask Gemini
 
 ## Protocol
 
+Signing in: the login token, in one of three ways. The website offers two WebSocket protocols, `connect-speech` and `token.<jwt>`, and the server answers with `connect-speech` only. The app sends it as the `Authorization` header. `?token=` still works for installed versions from before 2026-12; do not use it in new code, because addresses end up in log files. Without a valid token: an `error` message, then close code 1008.
+
 Client to server: `start`, then audio as binary messages or `{ "type": "audio", "data": "<base64>" }`, then `{ "type": "stop" }`.
 
 ```json
@@ -67,5 +69,19 @@ Server to client:
 - `empty: true`: nothing was said; do not use the live text instead.
 - `done: true`: the last final after a `stop`; the socket can be closed.
 - `mode: "gemini"`: Deepgram is not available, so there is no live text, only finals.
+
+## Limits per person
+
+Normal use is one connection at a time, with sound that comes as fast as it is spoken.
+
+| What | Limit |
+| --- | --- |
+| Connections at once | 3; one without sound for 10 s makes room for a new one |
+| `start` | 30 a minute |
+| Sound | 120 minutes a day, and never more than 2 minutes ahead of the clock |
+| Second opinions from Gemini | 30 a minute, 1000 a day; after that the live text counts |
+| A connection without sound | closed after 60 s (`ping` does not count) |
+
+Over a limit the client gets an `error` message in plain words.
 
 Tests: `npm run test:speech`.

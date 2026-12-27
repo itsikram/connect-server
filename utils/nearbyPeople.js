@@ -2,7 +2,7 @@
 //
 // A signed-in app or website that has the feature on reports where it is
 // while it is open ("here"). When two people who do not know each other are
-// within RADIUS_M of each other, each is told about the other: the one who
+// about RADIUS_M from each other, each is told about the other: the one who
 // just reported gets the answer in the reply, the other over their socket
 // ('nearby:person'). The client shows a popup and confirms it ("seen"); from
 // then on that pair is never announced again.
@@ -15,11 +15,17 @@
 // - Positions are kept in this process's memory only and dropped after
 //   FRESH_MS; nothing is written to the database or sent to anyone.
 // - The other person only learns "nearby": no distance, no coordinates.
+// - Every position is rounded to a field of the map of RADIUS_M before anything
+//   is compared: "near" is the same field or one next to it. Whoever reports
+//   made-up places around somebody learns the field and never the spot in it.
 // - A position that is too rough (desktop browsers often only know the city)
 //   is ignored rather than guessed from.
 // - Someone who jumps across the map faster than a plane is making positions
 //   up to look for people elsewhere; they see and trigger nothing for a while.
-// - A person gets at most one popup per COOLDOWN_MS and DAILY_MAX a day.
+//   Leaving or switching off in between does not help.
+// - A person is told about somebody at most once per COOLDOWN_MS and DAILY_MAX
+//   times a day, and MAX_OFFERS times about the same one. It counts when the
+//   server tells it, not when the client says that it showed the popup.
 //
 // The live API runs as one process, so memory is enough here. With several
 // processes this map would have to move to a shared store.
@@ -29,11 +35,13 @@ const FRESH_MS = Number(process.env.NEARBY_FRESH_MS) || 8 * 60 * 1000;
 const MAX_ACCURACY_M = Number(process.env.NEARBY_MAX_ACCURACY_M) || 250;
 const COOLDOWN_MS = Number(process.env.NEARBY_COOLDOWN_MS) || 5 * 60 * 1000;
 const DAILY_MAX = Number(process.env.NEARBY_DAILY_MAX) || 10;
-const EMIT_GAP_MS = Number(process.env.NEARBY_EMIT_GAP_MS) || 30 * 1000;
+const MAX_OFFERS = 3; // a locked phone or a call can keep the popup from showing
+const REMEMBER_OFFERS_MS = 7 * 24 * 60 * 60 * 1000;
 const RELATIONS_TTL_MS = 60 * 1000;
 const CARD_TTL_MS = 5 * 60 * 1000;
 const MAX_SPEED_MPS = 100; // 360 km/h
-const JUMP_MIN_M = 2000; // position noise is never a "jump"
+const JUMP_MIN_M = 1000; // position noise is never a "jump"
+const TRAIL_MS = 60 * 60 * 1000; // how long the last position counts for that
 const SUSPECT_MS = 30 * 60 * 1000;
 const MAX_NOTIFY = 25; // other people told about one arrival
 const PRUNE_EVERY_MS = 60 * 1000;
@@ -46,6 +54,26 @@ const CELL_DEG = Math.max(0.005, (RADIUS_M / M_PER_DEG) * 1.01);
 const LON_CELLS = Math.round(360 / CELL_DEG);
 
 const rad = (deg) => (deg * Math.PI) / 180;
+
+// Fields of RADIUS_M by RADIUS_M. Degrees of longitude get narrower towards the
+// poles; the width is taken once per degree of latitude, so fields line up.
+const FIELD_LAT = RADIUS_M / M_PER_DEG;
+const fieldLon = (lat) => FIELD_LAT / Math.max(0.01, Math.cos(rad(Math.min(89.5, Math.floor(Math.abs(lat)) + 0.5))));
+
+/** The middle of the field a position is in. */
+function roundToField({ lat, lon }) {
+    const width = fieldLon(lat);
+    return {
+        lat: (Math.floor(lat / FIELD_LAT) + 0.5) * FIELD_LAT,
+        lon: (Math.floor(lon / width) + 0.5) * width,
+    };
+}
+
+/** Two rounded positions in the same field or in fields next to each other. */
+function areNeighbours(a, b) {
+    const gap = Math.abs(a.lon - b.lon);
+    return Math.abs(a.lat - b.lat) < 1.5 * FIELD_LAT && Math.min(gap, 360 - gap) < 1.5 * fieldLon(a.lat);
+}
 
 function distanceM(a, b) {
     const dLat = rad(b.lat - a.lat);
@@ -79,16 +107,18 @@ const dayOf = (time) => Math.floor(time / 86400000);
  * @param {() => number} [deps.now]
  */
 function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
-    // profileId -> { lat, lon, acc, at, cell }
+    // profileId -> { lat, lon, at, cell }, rounded to the field
     const live = new Map();
+    // profileId -> { lat, lon, at }: the last position, for the jump check only
+    const trail = new Map();
     // cell key -> Set<profileId>
     const cells = new Map();
-    // profileId -> time of the last confirmed popup
+    // profileId -> time they were last told about somebody
     const lastPopupAt = new Map();
     // profileId -> { day, count }
     const popupsToday = new Map();
-    // profileId -> time of the last socket offer
-    const lastOfferAt = new Map();
+    // "viewer:person" -> { count, at }: how often this viewer was told about them
+    const offers = new Map();
     // profileId -> time until which this person is ignored
     const suspectUntil = new Map();
     let lastPrune = 0;
@@ -112,8 +142,9 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
 
     const place = (id, pos, time) => {
         forget(id);
-        const { key } = cellOf(pos);
-        live.set(id, { lat: pos.lat, lon: pos.lon, acc: pos.acc, at: time, cell: key });
+        const { lat, lon } = roundToField(pos);
+        const { key } = cellOf({ lat, lon });
+        live.set(id, { lat, lon, at: time, cell: key });
         if (!cells.has(key)) cells.set(key, new Set());
         cells.get(key).add(id);
     };
@@ -123,7 +154,8 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
         lastPrune = time;
         for (const [id, entry] of live) if (time - entry.at > FRESH_MS) forget(id);
         for (const [id, until] of suspectUntil) if (until <= time) suspectUntil.delete(id);
-        for (const [id, at] of lastOfferAt) if (time - at > EMIT_GAP_MS) lastOfferAt.delete(id);
+        for (const [id, entry] of trail) if (time - entry.at > TRAIL_MS) trail.delete(id);
+        for (const [pair, entry] of offers) if (time - entry.at > REMEMBER_OFFERS_MS) offers.delete(pair);
         for (const [id, at] of lastPopupAt) if (time - at > COOLDOWN_MS) lastPopupAt.delete(id);
         const today = dayOf(time);
         for (const [id, entry] of popupsToday) if (entry.day !== today) popupsToday.delete(id);
@@ -131,6 +163,10 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
         for (const id of live.keys()) {
             if (live.size < MAX_TRACKED) break;
             forget(id);
+        }
+        for (const id of trail.keys()) {
+            if (trail.size < MAX_TRACKED) break;
+            trail.delete(id);
         }
     };
 
@@ -142,13 +178,25 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
         return !(today && today.day === dayOf(time) && today.count >= DAILY_MAX);
     };
 
-    /** Fresh, trusted people within RADIUS_M of `id`, nearest first. */
+    /** `viewer` is told about `other` now. */
+    const countOffer = async (viewer, other, time) => {
+        lastPopupAt.set(viewer, time);
+        const today = popupsToday.get(viewer);
+        if (today && today.day === dayOf(time)) today.count += 1;
+        else popupsToday.set(viewer, { day: dayOf(time), count: 1 });
+
+        const pair = `${viewer}:${other}`;
+        const count = (offers.get(pair)?.count || 0) + 1;
+        offers.set(pair, { count, at: time });
+        if (count >= MAX_OFFERS) await store.markSeen(viewer, other);
+    };
+
+    /** Fresh, trusted people in the field of `id` or next to it, nearest first. */
     const around = (id, time) => {
         const me = live.get(id);
         if (!me) return [];
         const { row, col } = cellOf(me);
-        const lonRadiusDeg = RADIUS_M / (M_PER_DEG * Math.max(0.01, Math.cos(rad(me.lat))));
-        const span = Math.min(LON_CELLS, Math.ceil(lonRadiusDeg / CELL_DEG));
+        const span = Math.min(LON_CELLS, Math.ceil((1.5 * fieldLon(me.lat)) / CELL_DEG));
         const found = [];
         const checked = new Set();
         for (let r = row - 1; r <= row + 1; r += 1) {
@@ -160,8 +208,7 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
                     if (other === id) continue;
                     const entry = live.get(other);
                     if (!entry || time - entry.at > FRESH_MS || isSuspect(other, time)) continue;
-                    const distance = distanceM(me, entry);
-                    if (distance <= RADIUS_M) found.push({ id: other, distance });
+                    if (areNeighbours(me, entry)) found.push({ id: other, distance: distanceM(me, entry) });
                 }
             }
         }
@@ -188,14 +235,15 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
             return { mode, person: null, reason: pos ? 'imprecise' : 'invalid' };
         }
 
-        const before = live.get(id);
+        const before = trail.get(id);
         if (before) {
-            const moved = distanceM(before, pos);
-            const seconds = Math.max(1, (time - before.at) / 1000);
-            if (moved > JUMP_MIN_M && moved / seconds > MAX_SPEED_MPS) {
+            const seconds = Math.max(0, (time - before.at) / 1000);
+            if (distanceM(before, pos) > JUMP_MIN_M + MAX_SPEED_MPS * seconds) {
                 suspectUntil.set(id, time + SUSPECT_MS);
             }
         }
+        trail.delete(id); // set again below, so that the oldest come first
+        trail.set(id, { lat: pos.lat, lon: pos.lon, at: time });
         place(id, pos, time);
         if (isSuspect(id, time)) return { mode, person: null };
 
@@ -213,7 +261,11 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
             for (const entry of strangers) {
                 if (seen.has(entry.id)) continue;
                 person = await cardFor(id, entry.id);
-                if (person) break;
+                if (!person) continue;
+                // Asked again: another request may have been answered meanwhile.
+                if (mayPopup(id, time)) await countOffer(id, entry.id, time);
+                else person = null;
+                break;
             }
         }
 
@@ -223,13 +275,12 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
             if (told >= MAX_NOTIFY) break;
             const other = entry.id;
             if (!mayPopup(other, time)) continue;
-            if (time - (lastOfferAt.get(other) || -Infinity) < EMIT_GAP_MS) continue;
             const seen = await store.seenBy(other);
             if (seen.has(id)) continue;
             const card = await cardFor(other, id);
-            if (!card) continue;
+            if (!card || !mayPopup(other, time)) continue;
             if (emit(other, 'nearby:person', { person: card })) {
-                lastOfferAt.set(other, time);
+                await countOffer(other, id, time);
                 told += 1;
             }
         }
@@ -240,20 +291,16 @@ function createNearby({ store, knownTo, cardFor, emit, now = Date.now }) {
     /** The client showed its popup about `seenId`: never announce that pair again. */
     async function seen(viewerId, seenId) {
         const viewer = String(viewerId);
-        const time = now();
-        const stored = await store.markSeen(viewer, String(seenId));
-        if (!stored) return false;
-        lastPopupAt.set(viewer, time);
-        const today = popupsToday.get(viewer);
-        if (today && today.day === dayOf(time)) today.count += 1;
-        else popupsToday.set(viewer, { day: dayOf(time), count: 1 });
-        return true;
+        const person = String(seenId);
+        // Only somebody they were told about: each one is a row in the table.
+        if (!offers.has(`${viewer}:${person}`)) return false;
+        return Boolean(await store.markSeen(viewer, person));
     }
 
-    /** The app was closed, signed out, or the feature turned off. */
+    /** The app was closed, signed out, or the feature turned off. The trail stays for the jump check. */
     const leave = (profileId) => forget(String(profileId));
 
-    return { here, seen, leave, _live: live, _cells: cells, _suspectUntil: suspectUntil };
+    return { here, seen, leave, _live: live, _cells: cells, _suspectUntil: suspectUntil, _trail: trail };
 }
 
 // ------------------------------------------------------------ live instance

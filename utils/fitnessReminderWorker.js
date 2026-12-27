@@ -26,6 +26,28 @@ function getLocalParts(date, timezone) {
   );
 }
 
+const PAGE = 500;
+/**
+ * The reminders that are switched on, a page at a time. Rows with a longer
+ * list of days than a client can make (seven numbers) are left out by the
+ * database, so that nobody can fill the memory of the server with them.
+ */
+async function* enabledReminders() {
+  for (let after = ""; ;) {
+    const ids = (await prisma.$queryRaw`
+      SELECT id FROM reminders
+      WHERE enabled = 1 AND id > ${after} AND (days IS NULL OR LENGTH(days) <= 100)
+      ORDER BY id LIMIT ${PAGE}`).map((row) => row.id);
+    if (!ids.length) return;
+    yield* await prisma.reminder.findMany({
+      where: { id: { in: ids }, enabled: true },
+      select: { id: true, user: true, title: true, message: true, time: true, days: true, timezone: true, lastNotifiedAt: true, updatedAt: true },
+    });
+    if (ids.length < PAGE) return;
+    after = ids[ids.length - 1];
+  }
+}
+
 async function runFitnessReminderTick() {
   if (isRunning) return;
   isRunning = true;
@@ -33,15 +55,12 @@ async function runFitnessReminderTick() {
     const now = new Date();
     const windowMs = Math.min(CATCH_UP_MS, Math.max(INTERVAL_MS, now.getTime() - lastTickAt));
     const minuteStart = now.getTime() - (now.getTime() % 60000);
-    const reminders = await prisma.reminder.findMany({
-      where: { enabled: true },
-      select: { id: true, user: true, title: true, message: true, time: true, days: true, timezone: true, lastNotifiedAt: true, updatedAt: true },
-    });
+    const localParts = new Map(); // timezone -> local time now, the same for many people
 
-    for (const reminder of reminders) {
-      let local;
+    for await (const reminder of enabledReminders()) {
+      let local = localParts.get(reminder.timezone);
       try {
-        local = getLocalParts(now, reminder.timezone);
+        if (!local) localParts.set(reminder.timezone, (local = getLocalParts(now, reminder.timezone)));
       } catch (error) {
         console.warn("[fitness-reminder] invalid timezone", reminder.timezone, error?.message || error);
         continue;

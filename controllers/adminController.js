@@ -14,9 +14,9 @@ const {
     removeContent,
 } = require('../services/contentShape')
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const SECRET_KEY = process.env.JWT_SECRET_KEY;
+const { signAdminSession, WITH_PASSWORD } = require('../utils/sessionToken')
+const { replacePassword } = require('../utils/signIns')
 const deleteUserData = require('../utils/deleteUserData')
 const sendEmailNotification = require('../utils/sendEmailNotification')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
@@ -44,7 +44,21 @@ const getAdminAppUrl = () => {
 // Never send password hashes / reset tokens in admin payloads.
 const USER_SAFE = { omit: { password: true, resetPasswordToken: true, resetPasswordExpire: true } }
 
-const findAdminByEmail = (email) => prisma.admin.findFirst({ where: { email } })
+// The comparison in MySQL ignores accents and trailing spaces, so only the exact
+// address counts: otherwise look-alikes would each get their own attempts.
+// Checked when there is no such admin, so that the answer takes as long.
+const NO_ACCOUNT_HASH = '$2a$10$5SC4SJRvPAjtVI30sct/yeCOfZ2TKduPBxJOJTMgNCIlnlJcHgBKW'
+
+const passwordProblem = (password) => {
+    if (typeof password !== 'string' || password.length < 6) return 'The password needs at least 6 characters'
+    return password.length > 200 ? 'The password is too long' : null
+}
+
+const findAdminByEmail = async (value) => {
+    const email = String(value).trim().toLowerCase()
+    const admins = await prisma.admin.findMany({ where: { email }, take: 20, ...WITH_PASSWORD })
+    return admins.find((admin) => admin.email.trim().toLowerCase() === email) || null
+}
 
 /** Admin profile payload: full profile, populated user and graph arrays (connects etc. as profile objects). */
 const profileGraphInclude = (populate = []) => {
@@ -106,6 +120,8 @@ exports.signUp = async (req, res, next) => {
                 message: 'Full name, email, and password are required'
             });
         }
+        const problem = passwordProblem(password);
+        if (problem) return res.status(400).json({ message: problem });
 
         if (req.bootstrapAdmin) {
             role = 'superAdmin';
@@ -116,7 +132,7 @@ exports.signUp = async (req, res, next) => {
         }
 
         // Check if admin already exists
-        let existingAdmin = await findAdminByEmail(email.toLowerCase());
+        let existingAdmin = await findAdminByEmail(email);
         if (existingAdmin) {
             return res.status(400).json({
                 message: `Admin account already exists with email ${email}`
@@ -130,10 +146,11 @@ exports.signUp = async (req, res, next) => {
         let adminData = await prisma.admin.create({
             data: {
                 fullName,
-                email: email.toLowerCase(),
+                email: String(email).trim().toLowerCase(),
                 password: hashPassword,
                 role
-            }
+            },
+            ...WITH_PASSWORD,
         });
 
         // A super admin creating someone else keeps their own session, so
@@ -149,12 +166,7 @@ exports.signUp = async (req, res, next) => {
         }
 
         // Generate JWT token
-        let accessToken = jwt.sign({
-            admin_id: adminData._id,
-            role: adminData.role
-        }, SECRET_KEY, {
-            expiresIn: '30d'
-        });
+        let accessToken = signAdminSession(adminData);
 
         return res.status(201).json({
             message: 'Admin account created successfully',
@@ -181,31 +193,18 @@ exports.login = async (req, res, next) => {
             });
         }
 
-        // Find admin by email
-        let admin = await findAdminByEmail(email.toLowerCase());
+        // The same answer for an unknown address and a wrong password
+        let admin = await findAdminByEmail(email);
+        let matchPassword = await bcrypt.compare(String(password), admin?.password || NO_ACCOUNT_HASH);
 
-        if (!admin) {
-            return res.status(404).json({
-                message: 'Admin account not found'
-            });
-        }
-
-        // Verify password
-        let matchPassword = await bcrypt.compare(password, admin.password);
-
-        if (!matchPassword) {
+        if (!admin || !matchPassword) {
             return res.status(401).json({
-                message: 'Invalid password'
+                message: 'Wrong email or password'
             });
         }
 
         // Generate JWT token
-        let accessToken = jwt.sign({
-            admin_id: admin._id,
-            role: admin.role
-        }, SECRET_KEY, {
-            expiresIn: '30d'
-        });
+        let accessToken = signAdminSession(admin);
 
         return res.status(200).json({
             message: 'Login successful',
@@ -232,21 +231,18 @@ exports.deleteAccount = async (req, res, next) => {
             });
         }
 
-        // Find admin by email
-        let admin = await findAdminByEmail(email.toLowerCase());
+        let admin = await findAdminByEmail(email);
+        let matchPassword = await bcrypt.compare(String(password), admin?.password || NO_ACCOUNT_HASH);
 
-        if (!admin) {
-            return res.status(404).json({
-                message: 'Admin account not found'
+        if (!admin || !matchPassword) {
+            return res.status(401).json({
+                message: 'Wrong email or password'
             });
         }
 
-        // Verify password before deletion
-        let matchPassword = await bcrypt.compare(password, admin.password);
-
-        if (!matchPassword) {
-            return res.status(401).json({
-                message: 'Invalid password'
+        if (admin.role === 'superAdmin' && (await prisma.admin.count({ where: { role: 'superAdmin' } })) < 2) {
+            return res.status(400).json({
+                message: 'This is the last super admin account. Create another super admin first.'
             });
         }
 
@@ -356,7 +352,11 @@ exports.updateProfile = async (req, res, next) => {
 
         // Update user fields
         if (profile.user && userFields.length) {
-            await prisma.user.updateMany({ where: { id: profile.user }, data: pickModelFields('User', pick(userFields)) });
+            const user = await prisma.user.findUnique({ where: { id: profile.user }, select: { email: true } });
+            const data = pickModelFields('User', pick(userFields));
+            // Reset links and proofs belong to the old address
+            if (data.email !== undefined && data.email !== user?.email) Object.assign(data, { resetPasswordToken: null, resetPasswordExpire: null });
+            await prisma.user.updateMany({ where: { id: profile.user }, data });
         }
 
         if (profileFields.length) {
@@ -388,6 +388,8 @@ exports.setUserPassword = async (req, res, next) => {
         if (newPassword !== confirmPassword) {
             return res.status(400).json({ message: 'New password and confirm password do not match' });
         }
+        const problem = passwordProblem(newPassword);
+        if (problem) return res.status(400).json({ message: problem });
 
         // Find profile and associated user
         const profile = isValidId(id)
@@ -400,9 +402,11 @@ exports.setUserPassword = async (req, res, next) => {
             return res.status(404).json({ message: 'Profile or user not found' });
         }
 
-        // Hash and set the new password
-        const hashed = await bcrypt.hash(newPassword, 10);
-        await prisma.user.update({ where: { id: user.id }, data: { password: hashed } });
+        // Signs the account out everywhere, fingerprint and face included
+        await replacePassword({ id: user.id, profile: profile.id }, newPassword, {
+            data: { resetPasswordToken: null },
+            io: req.app?.get('io'),
+        });
 
         return res.status(200).json({ message: 'Password updated successfully' });
     } catch (error) {
@@ -537,13 +541,13 @@ exports.deletePost = async (req, res, next) => {
         const { id } = req.params;
 
         // Find the post first
-        let post = isValidId(id) ? await prisma.post.findUnique({ where: { id: String(id) }, select: { id: true, photos: true } }) : null;
+        let post = isValidId(id) ? await prisma.post.findUnique({ where: { id: String(id) }, select: { id: true, photos: true, author: true, createdAt: true } }) : null;
         if (!post) {
             return res.status(404).json({ message: 'Post not found' });
         }
 
         const result = await deleteContentWithComments('post', post.id);
-        await deleteCloudinaryResources([post.photos, ...result.attachments]);
+        await deleteCloudinaryResources([post.photos, ...result.attachments], { owner: post.author, since: post.createdAt });
 
         return res.status(200).json({
             message: 'Post and all associated comments and replies deleted successfully',
@@ -557,7 +561,7 @@ exports.deletePost = async (req, res, next) => {
 
 /** Delete a post / watch / story, its comments and their replies. */
 const deleteContentWithComments = async (kind, id) => {
-    const { comments, replies, commentIds } = await deleteCommentsWhere({ [kind]: id })
+    const { comments, replies, commentIds, attachments } = await deleteCommentsWhere({ [kind]: id })
     await prisma.$transaction([
         prisma.cmntReply.deleteMany({ where: { parent: { in: commentIds } } }),
         prisma.comment.deleteMany({ where: { id: { in: commentIds } } }),
@@ -566,7 +570,7 @@ const deleteContentWithComments = async (kind, id) => {
     return {
         deletedComments: comments.length,
         deletedReplies: replies.length,
-        attachments: [...comments.map((comment) => comment.attachment), ...replies.map((reply) => reply.attachment)],
+        attachments,
     }
 }
 
@@ -652,14 +656,14 @@ exports.deleteWatch = async (req, res, next) => {
 
         // Find the watch first
         let watch = isValidId(id)
-            ? await prisma.watch.findUnique({ where: { id: String(id) }, select: { id: true, videoUrl: true, thumbnail: true } })
+            ? await prisma.watch.findUnique({ where: { id: String(id) }, select: { id: true, videoUrl: true, thumbnail: true, author: true, createdAt: true } })
             : null;
         if (!watch) {
             return res.status(404).json({ message: 'Watch not found' });
         }
 
         const result = await deleteContentWithComments('watch', watch.id);
-        await deleteCloudinaryResources([watch.videoUrl, watch.thumbnail, ...result.attachments]);
+        await deleteCloudinaryResources([watch.videoUrl, watch.thumbnail, ...result.attachments], { owner: watch.author, since: watch.createdAt });
 
         return res.status(200).json({
             message: 'Watch and all associated comments and replies deleted successfully',
@@ -689,7 +693,7 @@ exports.deleteStory = async (req, res, next) => {
     try {
         const { id } = req.params;
         const story = isValidId(id)
-            ? await prisma.story.findUnique({ where: { id: String(id) }, select: { id: true, image: true, music: true } })
+            ? await prisma.story.findUnique({ where: { id: String(id) }, select: { id: true, image: true, music: true, author: true, createdAt: true } })
             : null;
 
         if (!story) {
@@ -697,7 +701,7 @@ exports.deleteStory = async (req, res, next) => {
         }
 
         const result = await deleteContentWithComments('story', story.id);
-        await deleteCloudinaryResources([story.image, story.music, ...result.attachments]);
+        await deleteCloudinaryResources([story.image, story.music, ...result.attachments], { owner: story.author, since: story.createdAt });
 
         return res.status(200).json({
             message: 'Story and associated comments and replies deleted successfully',
@@ -806,9 +810,19 @@ const shapeReport = (report) => {
     return report
 }
 
+// Open reports first, or somebody could hide one by sending 200 more.
+const reportsToShow = async ({ where, include }) => {
+    const newest = { include, orderBy: { createdAt: 'desc' } }
+    const [open, done] = await Promise.all([
+        prisma.report.findMany({ where: { ...where, status: 'open' }, ...newest, take: 1000 }),
+        prisma.report.findMany({ where: { ...where, status: { not: 'open' } }, ...newest, take: 200 }),
+    ])
+    return [...open, ...done]
+}
+
 exports.getReportedPosts = async (req, res, next) => {
     try {
-        const reports = (await prisma.report.findMany({
+        const reports = (await reportsToShow({
             where: { type: 'post' },
             include: {
                 targetPostDoc: {
@@ -819,8 +833,6 @@ exports.getReportedPosts = async (req, res, next) => {
                 },
                 reportedByDoc: REPORTER,
             },
-            orderBy: { createdAt: 'desc' },
-            take: 200,
         })).map(shapeReport)
         return res.status(200).json(reports)
     } catch (error) {
@@ -830,7 +842,7 @@ exports.getReportedPosts = async (req, res, next) => {
 
 exports.getReportedProfiles = async (req, res, next) => {
     try {
-        const reports = (await prisma.report.findMany({
+        const reports = (await reportsToShow({
             where: { type: 'profile' },
             include: {
                 targetProfileDoc: {
@@ -841,8 +853,6 @@ exports.getReportedProfiles = async (req, res, next) => {
                 },
                 reportedByDoc: REPORTER,
             },
-            orderBy: { createdAt: 'desc' },
-            take: 200,
         })).map(shapeReport)
         return res.status(200).json(reports)
     } catch (error) {
@@ -971,9 +981,8 @@ exports.resetPassword = async (req, res, next) => {
         return res.status(400).json({ message: 'Password and confirm password do not match' });
     }
 
-    if (String(password).length < 6) {
-        return res.status(400).json({ message: 'Password must be at least 6 characters' });
-    }
+    const problem = passwordProblem(password);
+    if (problem) return res.status(400).json({ message: problem });
 
     try {
         const hashedResetToken = crypto.createHash('sha256').update(resetToken).digest('hex');
@@ -1042,12 +1051,12 @@ const bulkDeleteContent = (kind, model, mediaFields) => async (req, res, next) =
     try {
         const ids = bulkIds(req, res)
         if (!ids) return
-        const select = Object.fromEntries(['id', ...mediaFields].map((field) => [field, true]))
+        const select = Object.fromEntries(['id', 'author', 'createdAt', ...mediaFields].map((field) => [field, true]))
         const result = await runBulk(ids, async (id) => {
             const row = await prisma[model].findUnique({ where: { id }, select })
             if (!row) return false
             const removed = await deleteContentWithComments(kind, row.id)
-            await deleteCloudinaryResources([...mediaFields.map((field) => row[field]), ...removed.attachments])
+            await deleteCloudinaryResources([...mediaFields.map((field) => row[field]), ...removed.attachments], { owner: row.author, since: row.createdAt })
             return true
         })
         return res.status(200).json(result)

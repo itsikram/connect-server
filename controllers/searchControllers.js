@@ -1,30 +1,32 @@
-const { prisma, populated, containsInsensitive, toId } = require("../utils/db");
-const { PRIVATE_OMIT } = require("../utils/profileGraph");
+const { prisma, populated, containsInsensitive } = require("../utils/db");
 const {
+  profileArgs,
   postInclude,
   watchInclude,
   shapePost,
   shapeWatch,
-  audienceLists,
-  audienceWhere,
-  publicWhere,
+  visibleWhere,
+  hideClosedParents,
 } = require("../services/contentShape");
 const {
   getSearchMatchScore,
   getSearchTokens,
 } = require("../utils/searchMatching");
 
-// Posts / watches `viewer` may see under the feed's audience rules (public
-// only when signed out); authors always see their own.
-const visibleWhere = async (viewer) => {
-  if (!viewer?._id) return publicWhere(await audienceLists());
-  const viewerId = toId(viewer._id);
-  return { OR: [{ author: viewerId }, audienceWhere(viewerId, await audienceLists(viewer))] };
-};
+// People type a few words. Each word is looked up in the database and then
+// compared letter by letter with a hundred captions, so what is searched, and
+// how much of a caption, has an end.
+const MAX_INPUT = 100;
+const MAX_TOKENS = 10;
+const MAX_CAPTION = 1000;
+// All captions of one search together. Usual ones have far fewer letters; when
+// they do not, only the beginning of the last ones is compared.
+const MAX_COMPARED = 30000;
+const MIN_CAPTION = 200;
 
 exports.getSearchResult = async (req, res, next) => {
   try {
-    const queryString = String(req.query.input || "").trim();
+    const queryString = String(req.query.input || "").trim().slice(0, MAX_INPUT).trim();
 
     let searchResponse = {
       posts: null,
@@ -33,8 +35,14 @@ exports.getSearchResult = async (req, res, next) => {
     };
 
     const nameFields = ["fullName", "banglaName", "displayName", "nickname", "username"];
+    // Not the people who blocked this person. The ones this person blocked stay:
+    // unblocking is done on their profile.
+    const blockedBy = req.profile?.blockedBy || [];
     let usersFound = await prisma.profile.findMany({
-      where: { OR: nameFields.map((field) => ({ [field]: containsInsensitive(queryString) })) },
+      where: {
+        OR: nameFields.map((field) => ({ [field]: containsInsensitive(queryString) })),
+        ...(blockedBy.length ? { id: { notIn: blockedBy } } : {}),
+      },
       select: {
         id: true,
         fullName: true,
@@ -55,20 +63,22 @@ exports.getSearchResult = async (req, res, next) => {
       searchResponse.users = usersFound;
     }
 
-    const authorArgs = { omit: PRIVATE_OMIT };
+    // The author as in the feed: display fields only
+    const authorArgs = profileArgs();
     const visible = await visibleWhere(req.profile);
-    let postsFound = (
-      await prisma.post.findMany({
-        where: { AND: [{ caption: containsInsensitive(queryString) }, visible] },
-        include: postInclude({ author: authorArgs }),
-        take: 25,
-      })
-    ).map(shapePost);
+    const postRows = await prisma.post.findMany({
+      where: { AND: [{ caption: containsInsensitive(queryString) }, visible] },
+      include: postInclude({ author: authorArgs }),
+      take: 25,
+    });
+    let postsFound = await hideClosedParents(postRows.map(shapePost), visible);
 
     if (postsFound) {
       searchResponse.posts = postsFound;
     }
-    const videoTokens = getSearchTokens(queryString);
+    const allTokens = getSearchTokens(queryString);
+    const videoTokens = allTokens.slice(0, MAX_TOKENS);
+    const compared = allTokens.length > MAX_TOKENS ? videoTokens.join(" ") : queryString;
     const findVideos = ({ where, ...args }) =>
       prisma.watch
         .findMany({
@@ -90,11 +100,13 @@ exports.getSearchResult = async (req, res, next) => {
       videoCandidates = await findVideos({ orderBy: { createdAt: "desc" } });
     }
 
+    let left = MAX_COMPARED;
     const videosFound = videoCandidates
-      .map((video) => ({
-        video,
-        score: getSearchMatchScore(queryString, video.caption),
-      }))
+      .map((video) => {
+        const caption = String(video.caption || "").slice(0, Math.max(MIN_CAPTION, Math.min(MAX_CAPTION, left)));
+        left -= caption.length;
+        return { video, score: getSearchMatchScore(compared, caption) };
+      })
       .filter(({ score }) => score >= 0.55)
       .sort((left, right) => right.score - left.score)
       .slice(0, 20)

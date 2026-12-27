@@ -1,7 +1,12 @@
 const { prisma } = require('../utils/db')
 
 const bcrypt = require('bcryptjs');
-const { signSession } = require('../utils/sessionToken');
+const jwt = require('jsonwebtoken');
+const { signSession, keepForAMoment, WITH_PASSWORD } = require('../utils/sessionToken');
+const {
+    EMAIL_PROVEN, WITH_SIGN_INS, isEmailProven, resetTokenFor, resetTokenIs,
+    closeOldSockets, replacePassword, ownerMissing, signFaceDevice, faceDeviceProfiles,
+} = require('../utils/signIns');
 
 const { OAuth2Client } = require('google-auth-library');
 const crypto = require('crypto');
@@ -118,7 +123,11 @@ const callFaceService = async (path, payload) => {
 
 
 // Google OAuth2 Client
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+// The client id of the website and the app. It is public; it is here so that a
+// forgotten setting can't make the server accept tokens made for other apps.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID
+    || '560231541864-igg3lvikjeii27kd0qoj6drm7jgkh9u6.apps.googleusercontent.com';
+const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
 
 
 
@@ -145,6 +154,37 @@ const getClientAppUrl = () => {
     return url;
 };
 
+const MIN_PASSWORD_LENGTH = 6;
+const MAX_PASSWORD_LENGTH = 200;
+const passwordProblem = (password) => {
+    if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) return `The password needs at least ${MIN_PASSWORD_LENGTH} characters`;
+    return password.length > MAX_PASSWORD_LENGTH ? 'The password is too long' : null;
+};
+
+const cleanEmail = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
+/**
+ * The account with exactly this address. MySQL's own comparison ignores accents
+ * and invisible characters: look-alikes would find the account too, each with
+ * its own fresh number of password attempts, or with somebody else's Google
+ * account behind it.
+ */
+const findUserByEmail = async (value) => {
+    const email = cleanEmail(value);
+    if (!email) return null; // `{ email: undefined }` would match anybody
+    const users = await prisma.user.findMany({ where: { email }, take: 20, ...WITH_SIGN_INS });
+    return users.find((user) => cleanEmail(user.email) === email) || null;
+};
+
+// Checked when there is no such account, so that the answer takes as long.
+const NO_ACCOUNT_HASH = '$2a$10$5SC4SJRvPAjtVI30sct/yeCOfZ2TKduPBxJOJTMgNCIlnlJcHgBKW';
+// What the official account's password looked like before it was random; its
+// time could be read from the public profile.
+const OLD_OFFICIAL_PASSWORD = /^connect-official-\d+$/;
+
+const mailNotice = (email, subject, lines) => {
+    sendEmailNotification(email, subject, lines.join('\n'), 'Connect').catch(() => {});
+};
+
 const escapeHtml = (value) =>
     String(value)
         .replace(/&/g, '&amp;')
@@ -154,26 +194,19 @@ const escapeHtml = (value) =>
         .replace(/'/g, '&#39;');
 
 exports.forgotPassword = async (req, res, next) => {
-    const rawEmail = req.body?.email || '';
-    const email = String(rawEmail).trim().toLowerCase();
+    const email = cleanEmail(req.body?.email);
 
     if (!email) {
         return res.status(400).json({ message: 'Email is required' });
     }
 
     try {
-        const user = await prisma.user.findFirst({ where: { email } });
+        const user = await findUserByEmail(email);
 
         // Always return a generic success to avoid email enumeration
         if (!user) {
             return res.status(200).json({
                 message: 'If an account with that email exists, a reset link has been sent.'
-            });
-        }
-
-        if (!user.password) {
-            return res.status(400).json({
-                message: 'This account uses Google sign-in. Please continue with Google.'
             });
         }
 
@@ -183,7 +216,7 @@ exports.forgotPassword = async (req, res, next) => {
         await prisma.user.update({
             where: { id: user.id },
             data: {
-                resetPasswordToken: hashedResetToken,
+                resetPasswordToken: resetTokenFor(user, hashedResetToken),
                 resetPasswordExpire: new Date(Date.now() + 15 * 60 * 1000),
             },
         });
@@ -229,7 +262,7 @@ exports.forgotPassword = async (req, res, next) => {
         } catch (mailError) {
             await prisma.user.update({
                 where: { id: user.id },
-                data: { resetPasswordToken: null, resetPasswordExpire: null },
+                data: { resetPasswordToken: isEmailProven(user) ? EMAIL_PROVEN : null, resetPasswordExpire: null },
             });
             console.error('Forgot password email send failed:', mailError.message || mailError);
             return res.status(500).json({
@@ -261,12 +294,15 @@ exports.resetPassword = async (req, res, next) => {
         return res.status(400).json({ message: 'Password and confirm password do not match' });
     }
 
+    const problem = passwordProblem(password);
+    if (problem) return res.status(400).json({ message: problem });
+
     try {
         const hashedResetToken = crypto.createHash('sha256').update(resetToken).digest('hex');
 
         const user = await prisma.user.findFirst({
             where: {
-                resetPasswordToken: hashedResetToken,
+                resetPasswordToken: resetTokenIs(hashedResetToken),
                 resetPasswordExpire: { gt: new Date() },
             },
         });
@@ -275,18 +311,21 @@ exports.resetPassword = async (req, res, next) => {
             return res.status(400).json({ message: 'Invalid or expired reset link' });
         }
 
-        await prisma.user.update({
-            where: { id: user.id },
-            data: {
-                password: await bcrypt.hash(password, 10),
-                resetPasswordToken: null,
-                resetPasswordExpire: null,
-            },
+        // Whoever had the old password may have added a device, a face or their
+        // own Google account too. The owner's Google account is linked again
+        // by its address the next time they use it.
+        await replacePassword(user, password, {
+            data: { resetPasswordToken: EMAIL_PROVEN, googleId: null },
+            io: req.app?.get('io'),
         });
-        // Whoever had the old password may have enrolled a device too.
-        await revokeAllDevices(user.id);
 
-        return res.status(200).json({ message: 'Password reset successful. Please login.' });
+        // Somebody who came in with another Google address would get a new,
+        // empty account there.
+        return res.status(200).json({
+            message: user.googleId
+                ? 'Password reset successful. Please sign in with this e-mail address and your new password.'
+                : 'Password reset successful. Please login.',
+        });
     } catch (e) {
         next(e)
     }
@@ -294,11 +333,13 @@ exports.resetPassword = async (req, res, next) => {
 
 exports.signUp = async (req, res, next) => {
     let { firstName, surname, password, DOB, gender, language = 'eng' } = req.body || {}
-    let email = String(req.body?.email || '').toLowerCase();
+    let email = cleanEmail(req.body?.email);
 
     if (!email || !password) {
         return res.status(400).json({ message: 'Email and password are required' })
     }
+    const problem = passwordProblem(password);
+    if (problem) return res.status(400).json({ message: problem })
 
     try {
 
@@ -333,7 +374,7 @@ exports.signUp = async (req, res, next) => {
             if (profile) {
                 await connectNewProfile(profile.id)
 
-                let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id } })
+                let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id }, ...WITH_PASSWORD })
 
 
                 if (updatedUser) {
@@ -381,29 +422,31 @@ exports.changePass = async (req, res, next) => {
     if (newPassword !== confirmPassword) {
         return res.status(400).json({ message: 'Your New Password and confirm password is not same' })
     }
+    const problem = passwordProblem(newPassword);
+    if (problem) return res.status(400).json({ message: problem })
 
     try {
-        let user = await prisma.user.findFirst({ where: { profile: myProfile._id } });
+        let user = await prisma.user.findFirst({ where: { profile: myProfile._id }, ...WITH_PASSWORD });
         if (!user) {
             return res.status(404).json({ message: 'User not found' })
         }
 
-        let matchPassword = await bcrypt.compare(currentPassword, user.password)
+        if (!user.password) {
+            return res.status(400).json({ message: 'You sign in with Google, so there is no password yet. To set one, use "Forgot password" on the sign-in page.' })
+        }
+        let matchPassword = await bcrypt.compare(String(currentPassword), user.password)
         if (!matchPassword) {
             return res.status(400).json({ message: 'Your Current Password Is Invalid' })
         }
 
-        // Only proceed with hashing if we have a valid new password
-        let newHashPassword = await bcrypt.hash(newPassword, 10);
-        let updatedUser = await prisma.user.update({
-            where: { id: String(userId) },
-            data: { password: newHashPassword },
-        })
+        // This device goes on with the token in the answer; every other
+        // sign-in ends. The app enrolls its device again when the user asks.
+        // `pushAgain`: it also registers for messages and calls again. Apps
+        // that don't do that yet would miss them until their next start.
+        keepForAMoment(req.headers.authorization);
+        let updatedUser = await replacePassword(user, newPassword, { io: req.app?.get('io'), keepPush: req.body?.pushAgain !== true });
 
         if (updatedUser) {
-            // Device sign-in on every phone ends with the old password; the
-            // app enrolls this device again when the user asks.
-            await revokeAllDevices(userId);
             let profile = await prisma.profile.findUnique({ where: { id: myProfile._id } })
             let accessToken = signSession(updatedUser)
 
@@ -412,6 +455,7 @@ exports.changePass = async (req, res, next) => {
                 user_id: updatedUser._id,
                 surname: updatedUser.surname,
                 profile: profile._id,
+                faceLoginEnabled: false,
                 accessToken
             }
 
@@ -450,6 +494,10 @@ exports.changeEmail = async (req, res, next) => {
             });
         }
 
+        const user = await prisma.user.findUnique({ where: { id: String(userId) }, ...WITH_PASSWORD });
+        const refusal = user && await ownerMissing(req, user);
+        if (refusal) return res.status(400).json(refusal);
+
         const existing = await prisma.user.findFirst({
             where: { email, id: { not: String(userId) } },
             select: { id: true },
@@ -459,7 +507,13 @@ exports.changeEmail = async (req, res, next) => {
         }
 
         const updatedUser = await prisma.user
-            .update({ where: { id: String(userId) }, data: { email } })
+            .update({
+                where: { id: String(userId) },
+                // Nobody has shown yet that the new address is theirs, and
+                // links sent to the old one end.
+                data: { email, resetPasswordToken: null, resetPasswordExpire: null },
+                ...WITH_PASSWORD,
+            })
             .catch((err) => {
                 if (err?.code === 'P2025') return null;
                 throw err;
@@ -469,7 +523,17 @@ exports.changeEmail = async (req, res, next) => {
             return res.status(404).json({ message: 'User not found' });
         }
 
-        const accessToken = signSession(updatedUser);
+        mailNotice(currentEmail, 'Your Connect e-mail address was changed', [
+            `Hello ${updatedUser.firstName || 'there'},`,
+            '',
+            `The e-mail address of your Connect account is now ${email}.`,
+            '',
+            'If this was not you, please answer this mail right away.',
+        ]);
+
+        // The same sign-in goes on, so its start stays the same.
+        const session = jwt.decode(req.headers.authorization);
+        const accessToken = signSession(updatedUser, { startedAt: Number(session?.st) || Date.now(), by: session?.by });
 
         return res.status(200).json({
             firstName: updatedUser.firstName,
@@ -485,27 +549,19 @@ exports.changeEmail = async (req, res, next) => {
 }
 
 exports.login = async (req, res, next) => {
-    let password = req.body?.password;
-    // A missing email must not reach findFirst: `{ email: undefined }` matches any user.
-    let email = typeof req.body?.email === 'string' ? req.body.email.toLowerCase() : '';
+    let password = String(req.body?.password ?? '').slice(0, MAX_PASSWORD_LENGTH);
 
     try {
 
-        let user = await prisma.user.findFirst({ where: { email } })
+        let user = await findUserByEmail(req.body?.email)
+        let matchPassword = await bcrypt.compare(password, user?.password || NO_ACCOUNT_HASH)
 
-        if (!user) {
+        // The same answer in every case: it must not tell strangers who has an
+        // account. Not 401: an app that adds a second account would take that
+        // for the end of the sign-in it is using.
+        if (!user?.password || !matchPassword || OLD_OFFICIAL_PASSWORD.test(password)) {
             return res.status(404).json({
-                'message': 'You Don\' Having An account'
-            })
-        }
-
-        let matchPassword = user.password
-            ? await bcrypt.compare(String(password ?? ''), user.password)
-            : false
-
-        if (!matchPassword) {
-            return res.status(401).json({
-                message: 'Invalid Password'
+                message: 'Wrong e-mail address or password. If you joined with Google, please use "Continue with Google".'
             })
         }
 
@@ -520,6 +576,7 @@ exports.login = async (req, res, next) => {
             profile: user.profile,
             language: user.language || 'eng',
             faceLoginEnabled: Boolean(user.faceLoginEnabled),
+            faceDevice: signFaceDevice(user),
             accessToken
         })
 
@@ -587,10 +644,11 @@ exports.faceRegister = async (req, res, next) => {
             });
         }
         await saveEncoding(prisma, { profileId, name: username, vector });
-        await prisma.user.update({ where: { id: String(req.profile.user._id) }, data: { faceLoginEnabled: true } });
+        const user = await prisma.user.update({ where: { id: String(req.profile.user._id) }, data: { faceLoginEnabled: true }, ...WITH_PASSWORD });
         return res.status(200).json({
             success: true,
             message: data.message || 'Face registered successfully',
+            faceDevice: signFaceDevice(user),
         });
     } catch (error) {
         console.error('[face-auth] face registration service error', {
@@ -662,6 +720,14 @@ exports.faceLogin = async (req, res, next) => {
     }
 
     try {
+        const allowed = await faceDeviceProfiles(req.body?.faceDevices);
+        if (!allowed.length) {
+            return res.status(403).json({
+                success: false,
+                code: 'face_device_unknown',
+                message: 'Face sign-in works on devices where you have signed in before. Please sign in with your password or Google once (and update Connect if you use an older version), then your face works here.',
+            });
+        }
         const fitted = fitFrames(frames, MIN_LOGIN_FRAMES);
         if (!fitted) return res.status(413).json(FACE_TOO_LARGE);
         const { response, data } = await callFaceService('/api/face/encode', { frames: fitted, purpose: 'login' });
@@ -677,9 +743,9 @@ exports.faceLogin = async (req, res, next) => {
             });
         }
 
-        // Faces are stored per profile in MySQL; sign in only when the
-        // closest face belongs to an account that turned face login on.
-        const match = findBestMatch(data.encoding.map(Number), await loadEncodings(prisma));
+        // Faces are stored per profile in MySQL. Only accounts that turned
+        // face login on and were signed in on this device before count.
+        const match = findBestMatch(data.encoding.map(Number), (await loadEncodings(prisma)).filter((face) => allowed.includes(face.profile)));
         if (!match) {
             return res.status(401).json({
                 success: false,
@@ -689,7 +755,7 @@ exports.faceLogin = async (req, res, next) => {
         }
         const matchedProfile = await prisma.profile.findUnique({
             where: { id: match.profile },
-            include: { userDoc: true },
+            include: { userDoc: WITH_PASSWORD },
         });
         const user = matchedProfile?.userDoc || null;
         if (!user || !user.faceLoginEnabled) {
@@ -699,13 +765,15 @@ exports.faceLogin = async (req, res, next) => {
             });
         }
 
-        const accessToken = signSession(user);
+        const accessToken = signSession(user, { by: 'face' });
 
         return res.status(202).json({
             firstName: user.firstName,
             user_id: user._id,
             surname: user.surname,
             profile: user.profile,
+            faceLoginEnabled: true,
+            faceDevice: signFaceDevice(user),
             accessToken,
         });
     } catch (error) {
@@ -754,7 +822,7 @@ exports.deviceLogin = async (req, res, next) => {
     const { credentialId, secret } = req.body || {};
     try {
         const userId = await verifyDevice({ credentialId, secret });
-        const user = userId ? await prisma.user.findUnique({ where: { id: userId } }) : null;
+        const user = userId ? await prisma.user.findUnique({ where: { id: userId }, ...WITH_PASSWORD }) : null;
         if (!user) {
             return res.status(401).json({
                 success: false,
@@ -763,7 +831,7 @@ exports.deviceLogin = async (req, res, next) => {
             });
         }
 
-        const accessToken = signSession(user);
+        const accessToken = signSession(user, { by: 'device' });
 
         return res.status(202).json({
             firstName: user.firstName,
@@ -772,6 +840,7 @@ exports.deviceLogin = async (req, res, next) => {
             profile: user.profile,
             language: user.language || 'eng',
             faceLoginEnabled: Boolean(user.faceLoginEnabled),
+            faceDevice: signFaceDevice(user),
             accessToken,
         });
     } catch (error) {
@@ -800,7 +869,7 @@ exports.googleSignIn = async (req, res, next) => {
     console.log('[google] sign-in attempt', {
         googleIdPresent: Boolean(googleId)
     });
-    if (!idToken) {
+    if (!idToken || typeof idToken !== 'string') {
         return res.status(400).json({ message: 'Google idToken is required' });
     }
 
@@ -808,7 +877,7 @@ exports.googleSignIn = async (req, res, next) => {
         // Verify the Google ID token
         const ticket = await googleClient.verifyIdToken({
             idToken: idToken,
-            audience: process.env.GOOGLE_CLIENT_ID,
+            audience: GOOGLE_CLIENT_ID,
         });
         console.log('[google] idToken verified', { ms: Date.now() - startedAt });
 
@@ -825,19 +894,20 @@ exports.googleSignIn = async (req, res, next) => {
         // Identity comes only from the verified token, never from the request
         // body: a body email would let anyone sign in to someone else's account.
         const email = String(payload.email || '').toLowerCase();
-        if (!email || payload.email_verified === false) {
+        if (!email || payload.email_verified !== true) {
             return res.status(401).json({
                 message: 'Your Google account email is not verified'
             });
         }
-        const name = String(payload.name || req.body?.name || email.split('@')[0]);
-        const givenName = payload.given_name || req.body?.givenName;
-        const familyName = payload.family_name || req.body?.familyName;
-        const photo = payload.picture || req.body?.photo;
+        const textOf = (value) => (typeof value === 'string' ? value.trim().slice(0, 191) : '');
+        const name = textOf(payload.name) || textOf(req.body?.name) || email.split('@')[0];
+        const givenName = textOf(payload.given_name) || textOf(req.body?.givenName);
+        const familyName = textOf(payload.family_name) || textOf(req.body?.familyName);
+        const photo = payload.picture; // everybody who sees the profile opens it
 
         // Check if user already exists: by Google account first, then by email
-        let user = await prisma.user.findFirst({ where: { googleId: googleUserId } })
-            || await prisma.user.findFirst({ where: { email } });
+        let user = await prisma.user.findFirst({ where: { googleId: googleUserId }, ...WITH_SIGN_INS })
+            || await findUserByEmail(email);
 
         if (user) {
             if (user.googleId && user.googleId !== googleUserId) {
@@ -847,8 +917,24 @@ exports.googleSignIn = async (req, res, next) => {
                 });
             }
             if (!user.googleId) {
-                // Add Google ID to existing user
-                user = await prisma.user.update({ where: { id: user.id }, data: { googleId: googleUserId } });
+                // Sign-up never checks the address, so this account may have
+                // been prepared by somebody else who knows its password. Google
+                // has shown who owns the address: that person keeps the
+                // account, and what was set up before stops working, unless
+                // the password came from a link sent to this address.
+                if (user.password && !isEmailProven(user)) {
+                    user = await replacePassword(user, null, { data: { googleId: googleUserId }, io: req.app?.get('io') });
+                    mailNotice(user.email, 'You now sign in to Connect with Google', [
+                        `Hello ${user.firstName || 'there'},`,
+                        '',
+                        'You signed in to your Connect account with Google for the first time.',
+                        'For your safety the old password, fingerprint and face sign-in were turned off, and other devices were signed out.',
+                        '',
+                        'Keep using "Continue with Google", or set a new password with "Forgot password" on the sign-in page.',
+                    ]);
+                } else {
+                    user = await prisma.user.update({ where: { id: user.id }, data: { googleId: googleUserId }, ...WITH_PASSWORD });
+                }
             }
 
             // Generate JWT token
@@ -861,6 +947,7 @@ exports.googleSignIn = async (req, res, next) => {
                 profile: user.profile,
                 language: user.language || 'eng',
                 faceLoginEnabled: Boolean(user.faceLoginEnabled),
+                faceDevice: signFaceDevice(user),
                 accessToken
             });
         } else {
@@ -890,7 +977,7 @@ exports.googleSignIn = async (req, res, next) => {
                 await connectNewProfile(profile.id);
 
                 // Update user with profile reference
-                let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id } });
+                let updatedUser = await prisma.user.update({ where: { id: userData.id }, data: { profile: profile.id }, ...WITH_PASSWORD });
 
                 if (updatedUser) {
                     let accessToken = signSession(updatedUser);
@@ -931,9 +1018,12 @@ exports.deleteAccount = async (req, res, next) => {
     const userId = authUserId
 
     try {
-        let getUser = await prisma.user.findUnique({ where: { id: userId } })
+        let getUser = await prisma.user.findUnique({ where: { id: userId }, ...WITH_PASSWORD })
 
         if (getUser) {
+            const refusal = await ownerMissing(req, getUser)
+            if (refusal) return res.status(400).json(refusal)
+
             let profileId = getUser.profile || req.profile?._id
 
             await revokeAllDevices(userId)
@@ -946,6 +1036,7 @@ exports.deleteAccount = async (req, res, next) => {
                 // refused while any row (a profile, a payout) still points at the user.
                 await prisma.$executeRaw`DELETE FROM users WHERE id = ${userId}`
             }
+            closeOldSockets(req.app?.get('io'), profileId)
 
             return res.status(200).json({ message: 'Account Deleted Successfully' })
         }

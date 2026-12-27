@@ -12,6 +12,7 @@ const {
 } = require("../utils/aiSettingsStore");
 const { completeClaude, jsonText, streamClaude } = require("../utils/claudeClient");
 const {
+  OFFERED_MODELS,
   geminiOutputCap,
   isCompleteJson,
   isConnectionError,
@@ -23,8 +24,10 @@ const {
   readErrorBody,
   readSse,
   relaxOpenAiBody,
+  remember,
   toGeminiContents,
   wait,
+  withoutKeys,
 } = require("../utils/aiProviderUtils");
 const { shrinkForAi } = require("../utils/imageVariants");
 
@@ -62,13 +65,15 @@ const parseProviderKeys = (value = "") =>
 // A key that just hit its limit goes to the back of the queue for a minute, so
 // the next request does not lose a round trip on it.
 const coolingKeys = new Map();
-const coolKey = (key) => coolingKeys.set(key, Date.now() + 60 * 1000);
+const coolKey = (key) => remember(coolingKeys, key, Date.now() + 60 * 1000);
 const keysByAvailability = (keys) => {
   const now = Date.now();
   const cooling = (key) => (coolingKeys.get(key) || 0) > now;
   return [...keys.filter((key) => !cooling(key)), ...keys.filter(cooling)];
 };
 const isRateLimitError = (status, data, error) => {
+  // The text of any other refusal can repeat what the person sent.
+  if (status && ![403, 429].includes(Number(status))) return false;
   const message = String(data?.error?.message || data?.message || error?.message || "").toLowerCase();
   return status === 429 ||
     /rate limit|rate_limit|too many requests|quota|resource exhausted/.test(message);
@@ -82,7 +87,6 @@ const logAiResponse = ({ provider, model, response, text, toolCalls = [] }) => {
     model,
     finishReason: choice?.finish_reason || null,
     textLength: String(text || "").length,
-    textPreview: String(text || "").slice(0, 500),
     toolCalls: toolCalls.map((call) => call?.function?.name || call?.name).filter(Boolean),
     usage: response?.usage
       ? {
@@ -96,6 +100,7 @@ const logAiResponse = ({ provider, model, response, text, toolCalls = [] }) => {
 
 const logAiRequest = ({ callId, transport, provider, model, userId, messages, json, temperature, maxTokens }) => {
   if (process.env.AI_CALL_LOGGING === "false") return;
+  // Lengths only: these are people's private messages.
   const lastMessage = messages?.[messages.length - 1];
   console.log("[AI] Request", {
     callId,
@@ -104,7 +109,7 @@ const logAiRequest = ({ callId, transport, provider, model, userId, messages, js
     model,
     userId,
     messageCount: Array.isArray(messages) ? messages.length : 0,
-    lastMessagePreview: messageText(lastMessage?.content).slice(0, 240),
+    lastMessageLength: messageText(lastMessage?.content).length,
     json,
     temperature,
     maxTokens,
@@ -120,7 +125,8 @@ const logAiCall = ({ callId, provider, model, userId, startedAt, text, error }) 
       model,
       userId,
       durationMs: Date.now() - startedAt,
-      error: publicErrorMessage(error),
+      status: error?.status || error?.response?.status,
+      error: errorDetail(error),
     });
     return;
   }
@@ -134,7 +140,8 @@ const logAiCall = ({ callId, provider, model, userId, startedAt, text, error }) 
   });
 };
 
-const publicErrorMessage = (error) => {
+/** What went wrong in the provider's own words, for the log only. */
+const errorDetail = (error) => {
   const fromApi =
     error?.response?.data?.error?.message ||
     error?.response?.data?.message ||
@@ -143,7 +150,39 @@ const publicErrorMessage = (error) => {
     typeof fromApi === "string"
       ? fromApi
       : error?.message || (fromApi ? JSON.stringify(fromApi) : "");
-  return String(raw || "AI request failed").slice(0, 400);
+  return withoutKeys(raw || "AI request failed");
+};
+
+/** An error whose text is written for the person who asked. */
+const askError = (status, message) => Object.assign(new Error(message), { status, expose: true });
+
+/**
+ * What the person who asked gets to see: `{ status, message }`. A provider's
+ * own text names the owner's account, its limits and its bills, so it stays in
+ * the log. Never 401 or 403: the apps take those for the end of the session.
+ * The website looks for "rate limit" and "timed out" before it asks again.
+ */
+const publicAiError = (error, { ownKey = false } = {}) => {
+  const status = Number(error?.status || error?.response?.status) || 0;
+  const said = errorDetail(error);
+  if (error?.expose) return { status: status || 400, message: error.message };
+  if (error?.refusal) return { status: 422, message: "The AI can't help with this request. Try asking in a different way." };
+  if (isRateLimitError(status, null, error)) {
+    return ownKey
+      ? { status: 429, message: "Your AI key has reached its rate limit. Try again in a minute." }
+      : { status: 429, message: "The AI has reached its rate limit. Try again in a minute." };
+  }
+  if ([408, 504].includes(status) || error?.code === "ECONNABORTED" || /timeout|timed out|too long to answer|stopped responding/i.test(said)) {
+    return { status: status === 504 ? 504 : 502, message: "The AI request timed out. Try again." };
+  }
+  if (status === 413 || (status === 400 && /context.?length|maximum context|too many tokens|prompt is too long|input token count/i.test(said))) {
+    return { status: 413, message: "This is too much for the AI at once. Send less text." };
+  }
+  if (ownKey) {
+    if (isAccountError(error)) return { status: 400, message: "Your AI key was not accepted, or its account has no credit. Check it in the AI settings." };
+    if (status === 404) return { status: 400, message: "This AI model is not available with your key. Pick another one in the AI settings." };
+  }
+  return { status: 502, message: "AI could not answer right now. Please try again." };
 };
 
 const openAiTextFromChoice = (choice) => {
@@ -187,9 +226,22 @@ const toOpenAiMessages = (system, messages = []) => {
   return out;
 };
 
+// Cuts the part about the JSON shape out of the prompt: from the first opening
+// sentence to the first closing one after it. Looked for one after the other,
+// because one pattern for both starts again at every opening sentence, which
+// takes hours for a prompt that is made of them.
+const JSON_SHAPE_START = /Always return ONLY strict JSON with this shape:/i;
+const JSON_SHAPE_END = /Use an empty actions array for questions and normal responses\.\s*/i;
+const withoutJsonShape = (system) => {
+  const start = system.search(JSON_SHAPE_START);
+  if (start < 0) return system;
+  const rest = system.slice(start);
+  const end = JSON_SHAPE_END.exec(rest);
+  return end ? system.slice(0, start) + rest.slice(end.index + end[0].length) : system;
+};
+
 const toGroqSystem = (system = "") =>
-  `${String(system)
-    .replace(/Always return ONLY strict JSON with this shape:[\s\S]*?Use an empty actions array for questions and normal responses\.\s*/i, "")
+  `${withoutJsonShape(String(system))
     .trim()}\nUse the registered functions for app actions. Never call a function named "json"; return a concise JSON response only when no function is needed.`;
 
 const OLLAMA_SYSTEM_CHARS = 5000;
@@ -262,10 +314,11 @@ const buildOpenAiBody = ({
 };
 
 // Options a model is known to refuse, so only the first request pays for
-// finding out.
+// finding out. Learned with the server's key only, here and below: what happens
+// to a request with somebody's own key must not change the answers for others.
 const openAiQuirks = new Map();
 
-const postOpenAi = async ({ endpoint, apiKey, body, providerLabel, signal }) => {
+const postOpenAi = async ({ endpoint, apiKey, ownKey, body, providerLabel, signal }) => {
   const stream = Boolean(body.stream);
   const quirkKey = `${endpoint}|${body.model}`;
   const known = openAiQuirks.get(quirkKey);
@@ -302,9 +355,9 @@ const postOpenAi = async ({ endpoint, apiKey, body, providerLabel, signal }) => 
       `${providerLabel} failed with HTTP ${response.status}`;
     if (response.status === 400 && relaxed < 4 && relaxOpenAiBody(body, message)) {
       relaxed += 1;
-      if (/temperature|max_tokens/i.test(message)) {
+      if (!ownKey && /temperature|max_tokens/i.test(message)) {
         const messagesSoFar = openAiQuirks.get(quirkKey)?.messages || [];
-        openAiQuirks.set(quirkKey, {
+        remember(openAiQuirks, quirkKey, {
           until: Date.now() + MODEL_QUIRK_TTL_MS,
           messages: [...new Set([...messagesSoFar, message])].slice(-4),
         });
@@ -329,6 +382,7 @@ const extractOpenAiText = (data) =>
 
 const completeOpenAiWithKey = async ({
   apiKey,
+  ownKey,
   endpoint = OPENAI_URL,
   providerLabel = "ChatGPT",
   useTools = false,
@@ -339,6 +393,7 @@ const completeOpenAiWithKey = async ({
   const response = await postOpenAi({
     endpoint,
     apiKey,
+    ownKey,
     providerLabel,
     signal,
     body: buildOpenAiBody({ ...request, providerLabel, useTools }),
@@ -842,7 +897,7 @@ const THINKING_CONFIGS = [
 // fallback at once, and `thinkingStep` is the setting above that works.
 const geminiModelNotes = new Map();
 const noteGeminiModel = (model, note) =>
-  geminiModelNotes.set(model, {
+  remember(geminiModelNotes, model, {
     ...geminiModelNotes.get(model),
     ...note,
     until: Date.now() + MODEL_QUIRK_TTL_MS,
@@ -887,7 +942,7 @@ const buildGeminiBody = ({
  * used to fail a whole reply: settings the model refuses, a retired model, a
  * key over its quota, a briefly overloaded model and a dropped connection.
  */
-const postGemini = async ({ apiKey, model, body, json, stream = false, signal }) => {
+const postGemini = async ({ apiKey, ownKey, model, body, json, stream = false, signal }) => {
   const keys = keysByAvailability(parseGeminiKeys(apiKey));
   if (!keys.length) {
     const error = new Error(
@@ -938,7 +993,7 @@ const postGemini = async ({ apiKey, model, body, json, stream = false, signal })
     if (isThinkingConfigError(status, data) && generationConfig.thinkingConfig) {
       const step = THINKING_CONFIGS.indexOf(generationConfig.thinkingConfig) + 1;
       useThinkingStep(step);
-      noteGeminiModel(activeModel, { thinkingStep: step });
+      if (!ownKey) noteGeminiModel(activeModel, { thinkingStep: step });
       continue;
     }
     // Some models reject a response schema or custom safety thresholds; retry
@@ -953,7 +1008,7 @@ const postGemini = async ({ apiKey, model, body, json, stream = false, signal })
     }
     if (isRetiredGeminiModel(status, data) && activeModel !== GEMINI_FALLBACK_MODEL) {
       console.warn(`[ai] Gemini model ${activeModel} unavailable; using ${GEMINI_FALLBACK_MODEL}`);
-      noteGeminiModel(activeModel, { retired: true });
+      if (!ownKey) noteGeminiModel(activeModel, { retired: true });
       activeModel = GEMINI_FALLBACK_MODEL;
       continue;
     }
@@ -983,6 +1038,7 @@ const postGemini = async ({ apiKey, model, body, json, stream = false, signal })
 
 const completeGemini = async ({
   apiKey,
+  ownKey,
   model,
   json,
   useTools = false,
@@ -995,6 +1051,7 @@ const completeGemini = async ({
 }) => {
   const { response, model: activeModel } = await postGemini({
     apiKey,
+    ownKey,
     model,
     json,
     signal,
@@ -1047,11 +1104,20 @@ const providerDownUntil = new Map();
 // Remembered per key: a new key saved by the admin is used at once.
 const accountOf = ({ provider, apiKey }) => `${provider}:${apiKey}`;
 const isProviderDown = (candidate) => (providerDownUntil.get(accountOf(candidate)) || 0) > Date.now();
-const isAccountError = (error) =>
-  [401, 402, 403].includes(Number(error?.status || error?.response?.status)) ||
-  /api key not valid|incorrect api key|credits? (are|is) depleted|credit balance|billing/i.test(
-    String(error?.message || ""),
-  );
+// By the status. The text only counts where it is the provider's own: that of a
+// refused request can repeat what the person sent, and one person must not be
+// able to switch a provider off for everybody. Groq names its billing page in
+// every "too fast for a minute" answer.
+const isAccountError = (error) => {
+  const status = Number(error?.status || error?.response?.status) || 0;
+  const said = String(error?.message || "");
+  if (status === 403) return !/violat|guideline|safety|policy/i.test(said);
+  if ([401, 402].includes(status)) return true;
+  if (status === 400) return /^(Claude: )?(api key (not valid|expired)|incorrect api key|your credit balance)/i.test(said);
+  // "Retry in 17s" is a limit per minute, not an empty account.
+  if ((status && status !== 429) || /(try again|retry) in/i.test(said)) return false;
+  return /credits? (are|is) depleted|credit balance|exceeded your current quota/i.test(said);
+};
 
 const hasImages = (messages) =>
   (messages || []).some(
@@ -1065,6 +1131,21 @@ const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b";
 const AI_PHOTO_SIDE = 1024;
 const DATA_IMAGE = /^data:image\/[^;,]+;base64,/i;
 
+// One after the other, for everybody together: imageVariants works on two
+// pictures at a time for the whole site, and the AI must leave one place free.
+const MAX_WAITING_PICTURES = 60;
+let waitingPictures = 0;
+let pictureTurn = Promise.resolve();
+const shrinkInTurn = (buffer) => {
+  if (waitingPictures >= MAX_WAITING_PICTURES) throw askError(503, "AI is busy with other pictures right now. Try again in a minute.");
+  waitingPictures += 1;
+  const small = pictureTurn.then(() => shrinkForAi(buffer, AI_PHOTO_SIDE));
+  pictureTurn = small.catch(() => null).then(() => {
+    waitingPictures -= 1;
+  });
+  return small;
+};
+
 /** Photos straight from a phone are several MB: more than Groq accepts. */
 const shrinkMessageImages = (messages) =>
   Promise.all(
@@ -1074,7 +1155,7 @@ const shrinkMessageImages = (messages) =>
         message.content.map(async (part) => {
           const url = part?.type === "image_url" ? String(part.image_url?.url || "") : "";
           if (!DATA_IMAGE.test(url)) return part;
-          const small = await shrinkForAi(Buffer.from(url.slice(url.indexOf(",") + 1), "base64"), AI_PHOTO_SIDE);
+          const small = await shrinkInTurn(Buffer.from(url.slice(url.indexOf(",") + 1), "base64"));
           return small && small.buffer.length * 1.34 < url.length
             ? { ...part, image_url: { url: `data:${small.mimeType};base64,${small.buffer.toString("base64")}` } }
             : part;
@@ -1088,11 +1169,10 @@ const shrinkMessageImages = (messages) =>
 const providerCandidates = async ({ provider, model, apiKey, messages }) => {
   const pictures = hasImages(messages);
   const modelFor = (name, usual) => (name === "groq" && pictures ? GROQ_VISION_MODEL : usual);
-  const chosen = { provider, model: modelFor(provider, model), apiKey };
   // Someone using their own key asked for exactly that provider.
-  if (apiKey) return [chosen];
+  if (apiKey) return [{ provider, model: modelFor(provider, model), apiKey, ownKey: true }];
   const status = await publicAiStatus();
-  chosen.apiKey = await getProviderKey(provider);
+  const chosen = { provider, model: modelFor(provider, model), apiKey: await getProviderKey(provider) };
   const others = [];
   for (const name of FALLBACK_PROVIDERS) {
     if (name === provider || status.enabled?.[name] === false) continue;
@@ -1126,12 +1206,12 @@ const runWithFallback = async (candidates, run, { signal, canRetry = () => true 
       if (signal?.aborted || error?.refusal) throw error;
       firstError = firstError || error;
       if (candidates.length > 1 && isAccountError(error)) {
-        providerDownUntil.set(accountOf(candidate), Date.now() + PROVIDER_DOWN_MS);
+        remember(providerDownUntil, accountOf(candidate), Date.now() + PROVIDER_DOWN_MS);
       }
       if (!canRetry()) throw error;
       if (candidate !== candidates[candidates.length - 1]) {
         console.warn(
-          `[ai] ${candidate.provider} failed (${publicErrorMessage(error).slice(0, 120)}); trying another provider`,
+          `[ai] ${candidate.provider} failed (${errorDetail(error).slice(0, 120)}); trying another provider`,
         );
       }
     }
@@ -1168,14 +1248,21 @@ const streamWith = (candidate, request, { useTools = false } = {}) => {
 };
 
 exports.getAiProviders = async (req, res) => {
-  const status = await publicAiStatus();
+  let status;
+  try {
+    status = await publicAiStatus();
+  } catch (error) {
+    console.error("[ai] settings could not be read:", error?.message || error);
+    return res.status(503).json({ message: "AI is not available right now. Please try again." });
+  }
   let models = [];
   try {
     models = await listCursorModels();
   } catch (_) {
     models = [];
   }
-  if (status.configured?.cursor) {
+  // Every one of these is a paid cloud machine: only when people will need it.
+  if (status.configured?.cursor && status.enabled?.cursor !== false && status.defaultProvider === "cursor") {
     warmupCursorAgent().catch(() => {});
   }
   return res.status(200).json({
@@ -1196,25 +1283,101 @@ exports.getAiProviders = async (req, res) => {
   });
 };
 
+// The longest prompt of the apps is about 16,000 characters, a long chat to
+// catch up on about 10,000, and they send one picture at a time.
+const MAX_SYSTEM_CHARS = 60000;
+const MAX_TEXT_CHARS = 100000;
+const MAX_MESSAGES = 200;
+const MAX_PICTURES = 10;
+const MAX_ANSWER_TOKENS = 4096;
+const MAX_KEY_CHARS = 2000;
+const MAX_OWN_KEYS = 5;
+const WEB_IMAGE = /^https:\/\/[^\s]{1,2000}$/i;
+
+const readPart = (part) => {
+  if (typeof part === "string") return { type: "text", text: part };
+  if (part?.type === "text" && typeof part.text === "string") return { type: "text", text: part.text };
+  const url = part?.type === "image_url" ? part.image_url?.url : null;
+  if (typeof url !== "string" || !(DATA_IMAGE.test(url) || WEB_IMAGE.test(url))) return null;
+  return { type: "image_url", image_url: { url } };
+};
+
+const readMessages = (value) => {
+  const list = Array.isArray(value) ? value : [];
+  if (list.length > MAX_MESSAGES) throw askError(400, "This chat is too long for the AI. Start a new one.");
+  let characters = 0;
+  let pictures = 0;
+  const messages = list
+    .filter((message) => message && typeof message === "object")
+    .map(({ role, content }) => {
+      const parts = Array.isArray(content) ? content.map(readPart).filter(Boolean) : null;
+      const text = parts ? "" : ["string", "number"].includes(typeof content) ? String(content) : "";
+      characters += parts ? messageText(parts).length : text.length;
+      pictures += parts ? parts.filter((part) => part.type === "image_url").length : 0;
+      return { role: role === "assistant" ? "assistant" : "user", content: parts || text };
+    });
+  if (characters > MAX_TEXT_CHARS) throw askError(413, "This is too much text for the AI at once. Send less text.");
+  if (pictures > MAX_PICTURES) throw askError(400, `The AI can look at ${MAX_PICTURES} pictures at a time. Send fewer.`);
+  return messages;
+};
+
+/** The person's own keys, a few separated by commas. */
+const readOwnKeys = (value) => {
+  if (typeof value !== "string") return "";
+  if (value.length > MAX_KEY_CHARS) throw askError(400, "This AI key is not valid.");
+  return parseProviderKeys(value).slice(0, MAX_OWN_KEYS).join(",");
+};
+
+/** The request of /complete and /complete-stream, checked. */
+const readAiRequest = (body) => {
+  const system = typeof body?.system === "string" ? body.system : "";
+  if (system.length > MAX_SYSTEM_CHARS) throw askError(413, "This is too much text for the AI at once. Send less text.");
+  const temperature = Number(body?.temperature ?? 0.7);
+  const maxTokens = Math.round(Number(body?.maxTokens));
+  return {
+    provider: String(body?.provider || "").slice(0, 20).toLowerCase(),
+    model: typeof body?.model === "string" ? body.model.trim().slice(0, 100) : "",
+    apiKey: readOwnKeys(body?.apiKey),
+    system,
+    messages: readMessages(body?.messages),
+    json: Boolean(body?.json),
+    temperature: Number.isFinite(temperature) ? Math.min(2, Math.max(0, temperature)) : 0.7,
+    maxTokens: maxTokens > 0 ? Math.min(maxTokens, MAX_ANSWER_TOKENS) : 1024,
+    // Server tool list stays on by default (older mobile builds rely on it);
+    // clients that plan from their own action catalog send useTools:false.
+    useTools: body?.useTools !== false,
+  };
+};
+
+/**
+ * The model that answers a request with the server's key: the one asked for
+ * when it is offered or configured, else the one the admin configured.
+ */
+const allowedModel = async ({ provider, model, apiKey }) => {
+  // Ollama runs on the developer's own PC and costs nothing.
+  if (apiKey || provider === "ollama" || OFFERED_MODELS[provider]?.includes(model)) return model;
+  return (await publicAiStatus()).models?.[provider] || model;
+};
+
 exports.completeAiChat = async (req, res) => {
   const callId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const startedAt = Date.now();
   let provider = "";
   let model = "";
   let userId = "";
+  let ownKey = false;
+  // Nobody waits for the answer any more: stop asking for it.
+  const abort = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) abort.abort();
+  };
+  res.on("close", onClose);
   try {
-    provider = String(req.body?.provider || "").toLowerCase();
-    model = String(req.body?.model || "").trim();
-    const system = String(req.body?.system || "");
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
-    const json = Boolean(req.body?.json);
-    const temperature = Number.isFinite(Number(req.body?.temperature))
-      ? Number(req.body.temperature)
-      : 0.7;
-    const maxTokens = Number(req.body?.maxTokens) || 1024;
-    // Server tool list stays on by default (older mobile builds rely on it);
-    // clients that plan from their own action catalog send useTools:false.
-    const useTools = req.body?.useTools !== false;
+    const asked = readAiRequest(req.body);
+    const { system, messages, json, temperature, maxTokens, useTools, apiKey } = asked;
+    provider = asked.provider;
+    model = asked.model;
+    ownKey = Boolean(apiKey);
     userId = String(req.profile?._id || req.profile?.user?._id || "");
     logAiRequest({
       callId,
@@ -1258,12 +1421,8 @@ exports.completeAiChat = async (req, res) => {
     if (!model) {
       return res.status(400).json({ message: "Model is required" });
     }
-    const candidates = await providerCandidates({
-      provider,
-      model,
-      apiKey: String(req.body?.apiKey || "").trim(),
-      messages,
-    });
+    model = await allowedModel({ provider, model, apiKey });
+    const candidates = await providerCandidates({ provider, model, apiKey, messages });
     if (!candidates.length) {
       return res.status(400).json({
         message: `No API key configured for ${provider}. Add it in Connect Admin → Settings → AI.`,
@@ -1276,19 +1435,23 @@ exports.completeAiChat = async (req, res) => {
       json,
       temperature,
       maxTokens,
+      signal: abort.signal,
     };
-    const result = await runWithFallback(candidates, (candidate) =>
-      completeWith(candidate, request, { useTools }),
+    const result = await runWithFallback(
+      candidates,
+      (candidate) => completeWith(candidate, request, { useTools }),
+      { signal: abort.signal },
     );
 
     logAiCall({ callId, ...result, userId, startedAt });
     return res.status(200).json(result);
   } catch (error) {
     logAiCall({ callId, provider, model, userId, startedAt, error });
-    const status = error.status || error.response?.status || 502;
-    return res.status(status).json({
-      message: publicErrorMessage(error),
-    });
+    if (res.headersSent || abort.signal.aborted) return undefined;
+    const { status, message } = publicAiError(error, { ownKey });
+    return res.status(status).json({ message });
+  } finally {
+    res.off("close", onClose);
   }
 };
 
@@ -1450,6 +1613,7 @@ const closeSse = (res, payload) => {
 const streamOpenAiWithKey = async (options) => {
   const {
     apiKey,
+    ownKey,
     onDelta,
     signal,
     endpoint = OPENAI_URL,
@@ -1461,6 +1625,7 @@ const streamOpenAiWithKey = async (options) => {
   const response = await postOpenAi({
     endpoint,
     apiKey,
+    ownKey,
     providerLabel,
     signal,
     body: buildOpenAiBody({ ...request, providerLabel, useTools, stream: true }),
@@ -1523,7 +1688,7 @@ const streamOpenAiWithKey = async (options) => {
       // Some Groq models occasionally close an SSE response after emitting
       // only metadata. Retry once without streaming so the normal response
       // parser can recover a text reply or complete tool call.
-      return completeOpenAiWithKey({ ...request, apiKey, endpoint, providerLabel, useTools, signal });
+      return completeOpenAiWithKey({ ...request, apiKey, ownKey, endpoint, providerLabel, useTools, signal });
     }
     throw new Error(`${providerLabel} returned an empty reply`);
   }
@@ -1534,6 +1699,7 @@ const streamOpenAi = (options) => withOpenAiKeys(options, streamOpenAiWithKey);
 
 const streamGeminiProvider = async ({
   apiKey,
+  ownKey,
   model,
   json,
   onDelta,
@@ -1543,6 +1709,7 @@ const streamGeminiProvider = async ({
 }) => {
   const { response } = await postGemini({
     apiKey,
+    ownKey,
     model,
     json,
     signal,
@@ -1584,19 +1751,15 @@ exports.streamAiChat = async (req, res) => {
   };
   res.on("close", onClose);
 
+  let provider = "";
+  let model = "";
+  let ownKey = false;
   try {
-    const provider = String(req.body?.provider || "").toLowerCase();
-    const model = String(req.body?.model || "").trim();
-    const system = String(req.body?.system || "");
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
-    const json = Boolean(req.body?.json);
-    const temperature = Number.isFinite(Number(req.body?.temperature))
-      ? Number(req.body.temperature)
-      : 0.7;
-    const maxTokens = Number(req.body?.maxTokens) || 1024;
-    // Server tool list stays on by default (older mobile builds rely on it);
-    // clients that plan from their own action catalog send useTools:false.
-    const useTools = req.body?.useTools !== false;
+    const asked = readAiRequest(req.body);
+    const { system, messages, json, temperature, maxTokens, useTools, apiKey } = asked;
+    provider = asked.provider;
+    model = asked.model;
+    ownKey = Boolean(apiKey);
     const userId = String(req.profile?._id || req.profile?.user?._id || "");
     logAiRequest({
       callId,
@@ -1645,12 +1808,8 @@ exports.streamAiChat = async (req, res) => {
     if (!model) {
       return res.status(400).json({ message: "Model is required" });
     }
-    const candidates = await providerCandidates({
-      provider,
-      model,
-      apiKey: String(req.body?.apiKey || "").trim(),
-      messages,
-    });
+    model = await allowedModel({ provider, model, apiKey });
+    const candidates = await providerCandidates({ provider, model, apiKey, messages });
     if (!candidates.length) {
       return res.status(400).json({
         message: `No API key configured for ${provider}. Add it in Connect Admin → Settings → AI.`,
@@ -1679,17 +1838,14 @@ exports.streamAiChat = async (req, res) => {
   } catch (error) {
     logAiCall({
       callId,
-      provider: String(req.body?.provider || "").toLowerCase(),
-      model: String(req.body?.model || "").trim(),
+      provider,
+      model,
       userId: String(req.profile?._id || req.profile?.user?._id || ""),
       startedAt,
       error,
     });
-    const message = publicErrorMessage(error);
-    if (!res.headersSent) {
-      const status = error.status || error.response?.status || 502;
-      return res.status(status).json({ message });
-    }
+    const { status, message } = publicAiError(error, { ownKey });
+    if (!res.headersSent) return res.status(status).json({ message });
     closeSse(res, { error: message, done: true });
   } finally {
     res.off("close", onClose);
@@ -1698,7 +1854,8 @@ exports.streamAiChat = async (req, res) => {
 
 exports.warmupAiChat = async (req, res) => {
   try {
-    const model = String(req.body?.model || "").trim();
+    if (!(await isProviderEnabled("cursor"))) return res.status(200).json({ started: false });
+    const model = typeof req.body?.model === "string" ? req.body.model.trim().slice(0, 100) : "";
     const result = await warmupCursorAgent({ model });
     return res.status(200).json(result);
   } catch (error) {

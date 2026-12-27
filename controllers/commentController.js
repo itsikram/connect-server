@@ -4,7 +4,14 @@ const checkIsActive = require('../utils/checkIsActive')
 const { sendPushToProfile } = require('../utils/pushNotifications')
 const { getPostId, postLink } = require('../utils/getPostId')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
-const { profileArgs, shapeComment, shapeReply } = require('../services/contentShape')
+const { ownMediaUrl } = require('../utils/googleDrive')
+const { isBlockedBetween } = require('../utils/blocks')
+const { createLimit } = require('../utils/limits')
+const { profileArgs, shapeComment, shapeReply, commentFiles, COMMENT_FILE, canOpen, openComment, openReply, isStorableText, TOO_LONG } = require('../services/contentShape')
+
+// The author hears once about somebody's like. Taking it back and giving it
+// again stays quiet for an hour.
+const mayNotify = createLimit({ windowMs: 60 * 60 * 1000, max: 1 })
 
 // author: profilePic, user, fullName, displayName (+ user firstName, surname)
 const commentAuthor = profileArgs(['profilePic', 'fullName', 'displayName'], ['firstName', 'surname'])
@@ -96,8 +103,16 @@ exports.postAddComment = async (req, res, next) => {
 
         let io = req.app.get('io')
 
+        if (!isStorableText(body)) return res.status(400).json({ message: TOO_LONG })
+        if (attachment) {
+            attachment = await ownMediaUrl(attachment, req)
+            if (!attachment) return res.status(400).json({ message: 'The photo did not finish uploading. Please add it again.' })
+        }
+
         if (watch && isValidId(watch) && isValidId(profile)) {
             watch = String(watch)
+            // What this person may not open answers like a missing one.
+            if (!(await canOpen('watch', watch, req.profile))) return res.status(404).json({ message: 'Video not found' })
             let savedCommentData = await prisma.comment.create({
                 data: {
                     attachment,
@@ -161,6 +176,7 @@ exports.postAddComment = async (req, res, next) => {
             return res.json({message: 'Post Comment Failed'}).status(400)
         }
         post = String(post)
+        if (!(await canOpen('post', post, req.profile))) return res.status(404).json({ message: 'Post not found' })
 
         let savedCommentData = await prisma.comment.create({
             data: {
@@ -234,8 +250,9 @@ exports.updateComment = async(req,res,next) => {
 
     let {commentId, body} = req.body
     try {
+        if (!isStorableText(body)) return res.status(400).json({ message: TOO_LONG })
 
-        const { count } = isValidId(commentId)
+        const { count } = await openComment(commentId, req.profile)
             ? await prisma.comment.updateMany({ where: { id: String(commentId), author: toId(req.profile._id) }, data: { body } })
             : { count: 0 }
         if (count) {
@@ -252,7 +269,8 @@ exports.updateComment = async(req,res,next) => {
 exports.updateCommentReply = async (req, res, next) => {
     const { replyId, body } = req.body
     try {
-        const { count } = isValidId(replyId)
+        if (!isStorableText(body)) return res.status(400).json({ message: TOO_LONG })
+        const { count } = await openReply(replyId, req.profile)
             ? await prisma.cmntReply.updateMany({ where: { id: String(replyId), author: toId(req.profile._id) }, data: { body } })
             : { count: 0 }
 
@@ -272,8 +290,8 @@ exports.storyAddComment = async (req, res, next) => {
 
         let io = req.app.get('io')
 
-        if (!isValidId(storyId)) throw new Error('Invalid story id')
-        storyId = String(storyId)
+        if (!isStorableText(body)) return res.status(400).json({ message: TOO_LONG })
+        if (!(await canOpen('story', storyId, req.profile))) return res.status(404).json({ message: 'Story not found' })
 
         let savedCommentData = await prisma.comment.create({
             data: {
@@ -354,13 +372,18 @@ exports.addCommentReact = async (req, res, next) => {
         if (!reactorId || !commentId) {
             return res.status(400).json({ message: 'commentId is required' })
         }
+        if (!(await openComment(commentId, req.profile))) {
+            return res.status(404).json({ message: 'Comment not found' })
+        }
         let updatedComment = await addReactor('comment', commentId, reactorId)
         if (updatedComment) {
-            // Notify the comment author (if not self)
+            // Notify the comment author (if not self). On somebody else's post
+            // the two may have blocked each other.
             try {
                 const comment = await loadWithAuthor('comment', String(commentId));
                 const myProfile = req.profile;
-                if (comment && comment.author && String(comment.author._id) !== String(myProfile._id)) {
+                if (comment && comment.author && String(comment.author._id) !== String(myProfile._id)
+                    && !(await isBlockedBetween(comment.author._id, reactorId)) && mayNotify(`${reactorId}:${comment._id}`)) {
                     const io = req.app.get('io');
                     const parent = await resolveCommentParent(comment.watch || comment.story || comment.post);
                     const notification = {
@@ -428,10 +451,11 @@ exports.postCommentReply = async (req, res, next) => {
         if (!commentId || !authorId) {
             return res.status(400).json({ message: 'commentId and authorId are required' });
         }
+        if (!isStorableText(replyMsg)) return res.status(400).json({ message: TOO_LONG })
 
-        let updateComment = isValidId(commentId)
-            ? await prisma.comment.findUnique({ where: { id: String(commentId) } })
-            : null
+        let updateComment = await openComment(commentId, req.profile)
+        if (!updateComment) return res.status(404).json({ message: 'Comment not found' })
+        commentId = updateComment.id
 
         if (updateComment) {
             const newReply = await prisma.cmntReply.create({
@@ -488,7 +512,8 @@ exports.postCommentReply = async (req, res, next) => {
                 // Also notify the original comment author (if different from replier)
                 try {
                     const parentComment = await loadWithAuthor('comment', updateComment.id);
-                    if (parentComment && String(parentComment.author._id) !== String(myProfileId)) {
+                    if (parentComment && String(parentComment.author._id) !== String(myProfileId)
+                        && !(await isBlockedBetween(parentComment.author._id, myProfileId))) {
                         const notifForCommentAuthor = {
                             receiverId: parentComment.author._id,
                             text: `${myProfile.fullName} replied to your comment`,
@@ -552,7 +577,7 @@ exports.removeCommentReply = async (req, res, next) => {
         const { count } = await prisma.cmntReply.deleteMany({ where: { id: reply.id } })
 
         if (count) {
-            await deleteCloudinaryResources([reply.attachment])
+            await deleteCloudinaryResources(commentFiles([reply]))
 
             const parentComment = await prisma.comment.findUnique({ where: { id: reply.parent }, select: { id: true } })
 
@@ -571,6 +596,7 @@ exports.addReplyReact = async (req, res, next) => {
     let replyId = req.body.replyId
     let myId = toId(req.profile._id)
     try {
+        if (!(await openReply(replyId, req.profile))) return res.status(404).json({ message: 'Reply not found' })
         let addedReact = await addReactor('cmntReply', replyId, myId)
 
         if(addedReact) {
@@ -611,14 +637,13 @@ exports.postDeleteComment = async (req, res, next) => {
         }
 
         // The comment points at its parent, so removing it also removes it from the post / watch / story.
-        const replies = await prisma.cmntReply.findMany({ where: { parent: comment.id }, select: { attachment: true } })
+        const replies = await prisma.cmntReply.findMany({ where: { parent: comment.id }, select: COMMENT_FILE })
         const [, deleted] = await prisma.$transaction([
             prisma.cmntReply.deleteMany({ where: { parent: comment.id } }),
             prisma.comment.deleteMany({ where: { id: comment.id } }),
         ])
         if (deleted.count) {
-            await deleteCloudinaryResources([comment.attachment])
-            await deleteCloudinaryResources(replies.map((reply) => reply.attachment))
+            await deleteCloudinaryResources(commentFiles([comment, ...replies]))
 
             return res.status(200).json({ message: 'Comment Deleted Successfully' })
         }

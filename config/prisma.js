@@ -150,7 +150,12 @@ const isPresenceOnlyWrite = (model, operation, args) =>
 // `omit: { lastLocation: false }`). That covers full rows and profiles loaded
 // as a relation (a post's author, a connect, ...). Who may be sent a position
 // is decided in utils/locationPrivacy.js.
-const DEFAULT_OMIT = { profile: { lastLocation: true } };
+//
+// The same goes for password hashes and reset links, so that a whole User or
+// Admin row in an answer never carries them. Code that checks a password reads
+// it with `omit: { password: false }` (WITH_PASSWORD in utils/sessionToken.js).
+const LOGIN_SECRETS = { password: true, resetPasswordToken: true, resetPasswordExpire: true };
+const DEFAULT_OMIT = { profile: { lastLocation: true }, user: LOGIN_SECRETS, admin: LOGIN_SECRETS };
 
 const base = new PrismaClient({
   log: process.env.NODE_ENV === "production" ? ["error"] : ["warn", "error"],
@@ -165,6 +170,19 @@ const changedNothing = (operation, result) =>
   result?.count === 0;
 
 const prisma = base.$extends({
+  client: {
+    /**
+     * One raw write (Prisma.sql`...`) that touches only the tables of these
+     * `models`: unlike after $executeRaw, what is cached of others stays.
+     */
+    async $executeOnly(models, sql) {
+      try {
+        return await base.$executeRaw(sql);
+      } finally {
+        invalidateModels(models);
+      }
+    },
+  },
   query: {
     $allModels: {
       async $allOperations({ model, operation, args, query }) {

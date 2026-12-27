@@ -21,6 +21,7 @@ const stub = (relPath, exports) => {
 const prefs = new Map();
 stub('../utils/db', {
     populated: (row) => row,
+    isValidId: (id) => /^[\w-]{1,40}$/.test(id),
     prisma: {
         profile: { findUnique: async ({ where }) => ({ id: where.id, fullName: `User ${where.id}`, profilePic: '' }) },
         block: { count: async () => 0 },

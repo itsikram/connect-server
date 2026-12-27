@@ -8,6 +8,7 @@
 // through the peer socket adapter (utils/peerSocketAdapter.js).
 
 const crypto = require("crypto");
+const { sameSecret } = require("../../utils/syncSecret");
 
 const INTERNAL_PATH = "/__internal/ludo";
 const FORWARD_TIMEOUT_MS = 6000;
@@ -87,8 +88,7 @@ function createCluster(host, { path = INTERNAL_PATH } = {}) {
   const attachRoute = (app) => {
     if (!app || peerUrls().length === 0) return;
     app.post(path, async (req, res) => {
-      const secret = getSecret();
-      if (!secret || req.get("x-connect-internal-secret") !== secret) {
+      if (!sameSecret(req.get("x-connect-internal-secret"), getSecret())) {
         return res.status(403).json({ ok: false, error: "forbidden" });
       }
       const { action, profileId, payload, ctx } = req.body || {};

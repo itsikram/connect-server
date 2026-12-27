@@ -4,6 +4,7 @@
 const axios = require("axios");
 const { getProviderKey, isProviderEnabled } = require("../../utils/aiSettingsStore");
 const { getStudioKey, resolveModels } = require("../../utils/aiStudioStore");
+const { publicGet } = require("../../utils/publicFetch");
 const { generateGeminiImage } = require("../aiStudio/geminiImage");
 const { ASPECT_RATIOS } = require("./options");
 
@@ -12,8 +13,9 @@ const MAX_BYTES = 40 * 1024 * 1024;
 const OPENAI_IMAGE_MODEL = process.env.OPENAI_IMAGE_MODEL || "gpt-image-1";
 const OPENAI_SIZES = { "4:5": "1024x1536", "9:16": "1024x1536", "16:9": "1536x1024", "1:1": "1024x1024" };
 
-const download = async (url) => {
-  const response = await axios.get(url, {
+/** The picture at an address from a picture service's answer. */
+const download = async (url, get = publicGet) => {
+  const response = await get(url, {
     responseType: "arraybuffer",
     timeout: TIMEOUT_MS,
     maxContentLength: MAX_BYTES,
@@ -63,7 +65,11 @@ const fromOwnService = async ({ prompt, aspectRatio }) => {
   );
   const url = response.data?.url || response.data?.imageUrl || response.data?.data?.url || "";
   if (response.status >= 400 || !url) throw new Error("The configured picture service did not return a picture");
-  return { ...(await download(url)), model: "" };
+  // The admin's own service may run on this server; an address it names on
+  // another host gets no such trust.
+  const { origin } = new URL(String(process.env.AI_IMAGE_GENERATION_URL).trim());
+  const sameService = String(url).startsWith(`${origin}/`);
+  return { ...(await download(url, sameService ? axios.get : undefined)), model: "" };
 };
 
 // The free service gives one picture every 45 seconds, so requests take turns.

@@ -17,6 +17,7 @@ const {
   rulesFor,
   turnOrderFor,
 } = require("./engine");
+const { createGameRules } = require("./guard");
 
 const DEFAULT_TIMINGS = {
   stepMs: 150, // per square a token moves; clients animate at this pace
@@ -64,6 +65,7 @@ function createLudoHost(options = {}) {
   const timings = { ...DEFAULT_TIMINGS, ...(options.timings || {}) };
   const now = options.now || (() => Date.now());
   const randomDie = options.randomDie || (() => crypto.randomInt(1, 7));
+  const gameRules = createGameRules({ store, now });
 
   const games = new Map(); // gameId -> game
   const hydrating = new Map(); // gameId -> Promise<game|null>
@@ -508,7 +510,9 @@ function createLudoHost(options = {}) {
       .then(() => store.loadGame(id))
       .then((row) => {
         if (games.has(id)) return games.get(id);
-        if (!row) return null;
+        // MySQL finds the row for an id in other letter case too: that would
+        // be a second copy of the game.
+        if (!row || str(row.gameId) !== id) return null;
         const g = fromRecord(row);
         games.set(id, g);
         log("game-restored", { gameId: id, status: g.status });
@@ -820,8 +824,11 @@ function createLudoHost(options = {}) {
     if (!isHumanId(pid)) return null;
     const invite = inviteFor(g, pid, slotIndex, reinvite);
     g.invites.set(pid, invite);
-    emitTo(userRoom(pid), "ludo:invite", { ...invite, serverTs: now() });
+    // One that may not ring still appears in the person's list.
+    const rings = gameRules.mayRing(g.hostId, pid, g.gameId);
+    if (rings) emitTo(userRoom(pid), "ludo:invite", { ...invite, serverTs: now() });
     hooks.onInvitesChanged?.(pid);
+    if (!rings) return invite;
     if (store?.notifyInvite) {
       const host = g.seats[0] || {};
       store
@@ -971,10 +978,11 @@ function createLudoHost(options = {}) {
         return fail("too_many_games", "You have too many open games. Finish or delete some first.");
       }
 
-      const requested = Array.isArray(payload.seats) ? payload.seats : [];
-      const inviteIds = requested
-        .map((seat) => (seat?.kind === "invite" ? str(seat.profileId) : ""))
-        .filter((id) => isHumanId(id) && id !== pid);
+      const requested = Array.isArray(payload.seats) ? payload.seats.slice(0, count - 1) : [];
+      const isInvitee = (id) => isHumanId(id) && id !== pid && gameRules.isPerson(id);
+      const inviteIds = requested.map((seat) => (seat?.kind === "invite" ? str(seat.profileId) : "")).filter(isInvitee);
+      const refused = await gameRules.refuseInvites(pid, inviteIds);
+      if (refused) return refused;
       const profiles = await loadProfiles([pid, ...inviteIds]);
       if (games.has(gameId)) return fail("exists", "Game already exists.");
 
@@ -1003,7 +1011,7 @@ function createLudoHost(options = {}) {
           seat.name = cleanText(want.name) || colorNameFor(index, count);
           seat.avatar = cleanUrl(want.avatar) || null;
           seat.cover = cleanUrl(want.cover) || null;
-        } else if (want.kind === "invite" && isHumanId(target) && target !== pid && !invitedAlready.has(target)) {
+        } else if (want.kind === "invite" && isInvitee(target) && !invitedAlready.has(target)) {
           invitedAlready.add(target);
           const who = identity(profiles.get(target), want);
           seat.invited = { profileId: target, name: who.name || "Invited player", avatar: who.avatar, cover: who.cover };
@@ -1067,8 +1075,11 @@ function createLudoHost(options = {}) {
           clearInvite(g, pid);
           return fail("full", "This match is already full.");
         }
-        const profiles = await loadProfiles([pid]);
+        const seated = g.seats.filter((seat) => seat.kind === "human").map((seat) => seat.profileId);
+        const [profiles, refused] = await Promise.all([loadProfiles([pid]), gameRules.refuseBlocked(pid, seated)]);
+        if (refused) return refused;
         if (g.removed) return fail("not_found", "This game no longer exists.");
+        if (isMember(g, pid)) return ok(g, { seat: seatIndexOf(g, pid) }); // tapped twice
         if (g.seats[index].kind !== "open") return fail("full", "That seat was just taken.");
         const who = identity(profiles.get(pid), payload.connect || {});
         g.seats[index] = {
@@ -1105,6 +1116,8 @@ function createLudoHost(options = {}) {
       return withGame(payload.gameId, async (g) => {
         if (pid !== g.hostId) return fail("host_only", "Only the host can invite players.");
         if (!isHumanId(target) || target === pid) return fail("bad_request", "Pick a connect to invite.");
+        const refused = await gameRules.refuseInvites(pid, [target]);
+        if (refused) return refused;
         const seated = seatIndexOf(g, target);
         if (seated >= 0) {
           if (isOnline(g, target)) return fail("already_joined", "That player is already in the game.");
@@ -1120,6 +1133,7 @@ function createLudoHost(options = {}) {
         if (index < 0) return fail("full", "Every seat is taken.");
         const profiles = await loadProfiles([target]);
         if (g.removed) return fail("not_found", "This game no longer exists.");
+        if (g.seats[index].kind !== "open") return fail("full", "That seat was just taken.");
         const previous = g.seats[index].invited?.profileId;
         if (previous && str(previous) !== target) clearInvite(g, previous);
         g.seats.forEach((seat) => {
@@ -1137,11 +1151,13 @@ function createLudoHost(options = {}) {
     // Re-invite: nudge every absent player back, and repeat pending invites.
     async reinvite(profileId, payload = {}) {
       const pid = str(profileId);
-      return withGame(payload.gameId, (g) => {
+      return withGame(payload.gameId, async (g) => {
         if (pid !== g.hostId) return fail("host_only", "Only the host can re-invite players.");
+        const personOn = (seat) => str(seat.kind === "human" ? seat.profileId : seat.invited?.profileId);
+        const blocked = await gameRules.blockedAmong(pid, g.seats.slice(1).map(personOn));
         let sent = 0;
         g.seats.forEach((seat, index) => {
-          if (index === 0) return;
+          if (index === 0 || blocked.includes(personOn(seat))) return;
           if (seat.kind === "human" && !isOnline(g, seat.profileId)) {
             if (sendInvite(g, seat.profileId, index, true)) sent += 1;
           } else if (seat.kind === "open" && seat.invited) {
@@ -1351,7 +1367,8 @@ function createLudoHost(options = {}) {
     const fn = actions[action];
     if (!fn) return fail("unknown_action");
     try {
-      return await fn(str(profileId), payload || {}, ctx || {});
+      const run = () => fn(str(profileId), payload || {}, ctx || {});
+      return await (action === "create" ? gameRules.startGame(str(profileId), run) : run());
     } catch (error) {
       log("action-error", { action, message: error?.message, stack: error?.stack });
       return fail("server_error", "Something went wrong. Try again.");

@@ -1,9 +1,10 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { spawn } = require("child_process");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
 const { youtubeVideoId, youtubeWatchUrl } = require("../utils/youtubeLink");
+const { startYtDlp } = require("./ytDlpProcess");
+const { MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_MS, tell } = require("./downloadFile");
 
 const FFMPEG_DIR = path.dirname(ffmpegInstaller.path);
 const LOCAL_BIN_DIR = path.join(__dirname, "..", "bin");
@@ -33,13 +34,6 @@ const ESSENTIAL_COOKIE_NAMES = [
 
 const nodeMajor =
   parseInt(String(process.versions.node || "0").split(".")[0], 10) || 0;
-
-let youtubedl = null;
-try {
-  youtubedl = require("youtube-dl-exec");
-} catch (_) {
-  youtubedl = null;
-}
 
 let cookiesFilePath = null;
 let cookieValidation = null;
@@ -219,8 +213,15 @@ const getStandaloneBinaryPath = () => {
   if (fs.existsSync(LOCAL_YT_DLP)) {
     return LOCAL_YT_DLP;
   }
+  try {
+    // youtube-dl-exec downloads its own yt-dlp binary on install.
+    const { YOUTUBE_DL_PATH } = require("youtube-dl-exec/src/constants");
+    if (YOUTUBE_DL_PATH && fs.existsSync(YOUTUBE_DL_PATH)) return YOUTUBE_DL_PATH;
+  } catch (_) {}
   return null;
 };
+
+const ROOM_FOR_PICTURE = Math.floor(MAX_DOWNLOAD_BYTES * 0.9);
 
 /**
  * Prefer adaptive streams (android/ios often have no progressive MP4),
@@ -231,7 +232,9 @@ const buildFormat = (height, mode = "preferred", audioOnly = false) => {
     return "bestaudio/best";
   }
   if (mode === "any" || mode === "loose") {
-    return "bv*+ba/b";
+    // The best picture that fits under --max-filesize, as far as sizes are known
+    const fits = `[filesize<?${ROOM_FOR_PICTURE}][filesize_approx<?${ROOM_FOR_PICTURE}]`;
+    return `bv*${fits}+ba/bv*[height<=720]+ba/bv*+ba/b`;
   }
   if (mode === "progressive") {
     return height
@@ -315,7 +318,7 @@ const isRetryableDownloadError = (message) => {
 /** The plain address of the video; throws when the link is not about one. */
 const normalizeYouTubeUrl = (rawUrl) => {
   const id = youtubeVideoId(rawUrl);
-  if (!id) throw new Error("This is not a link to a YouTube video.");
+  if (!id) throw tell("This is not a link to a YouTube video.");
   return youtubeWatchUrl(id);
 };
 
@@ -355,6 +358,11 @@ const buildSpawnArgs = (
     "--socket-timeout",
     "30",
     "--force-ipv4",
+    "--max-filesize",
+    String(MAX_DOWNLOAD_BYTES),
+    // A live broadcast has no end; yt-dlp then stops with code 101.
+    "--break-match-filters",
+    "!is_live",
     ...getJsRuntimeArgs(),
   ];
 
@@ -392,17 +400,20 @@ const buildSpawnArgs = (
   return args;
 };
 
-const isStandaloneAvailable = () => {
-  const bin = getStandaloneBinaryPath();
-  return Boolean(bin && fs.existsSync(bin));
-};
-
-const isYtDlpAvailable = async () =>
-  isStandaloneAvailable() || Boolean(youtubedl);
+const isYtDlpAvailable = async () => Boolean(getStandaloneBinaryPath());
 
 const getBundledYtDlpPath = () => getStandaloneBinaryPath();
 
 const hasCookies = () => Boolean(initCookiesFromEnv());
+
+// Picture and sound come as two files, "<id>.f137.mp4" and "<id>.f140.m4a", and
+// become "<id>.mp4". When the picture is over --max-filesize, yt-dlp leaves it
+// out and ends without an error: what is left is not the video.
+const isPart = (file) => /\.f[^.]+\.[a-z0-9]+$/i.test(file);
+const PART_ONLY = "This video is too large to save here.";
+/** yt-dlp ended well (code 0) but made no whole file: was something too big? */
+const wasTooLarge = (outputDir, prefix) =>
+  fs.existsSync(outputDir) && fs.readdirSync(outputDir).filter((f) => f.startsWith(prefix) && isPart(f)).length < 2;
 
 const findDownloadedFile = (outputDir, prefix) => {
   if (!fs.existsSync(outputDir)) return null;
@@ -410,7 +421,7 @@ const findDownloadedFile = (outputDir, prefix) => {
     .readdirSync(outputDir)
     .filter(
       (f) =>
-        f.startsWith(prefix) && !f.endsWith(".part") && !f.endsWith(".ytdl"),
+        f.startsWith(prefix) && !f.endsWith(".part") && !f.endsWith(".ytdl") && !isPart(f),
     )
     .filter((f) => /\.(mp4|mkv|webm|m4a|opus|mp3)$/i.test(f))
     .map((f) => ({
@@ -484,7 +495,8 @@ const resolveOutput = ({ outputDir, outputPrefix, stderr, stdout }) => {
     .filter(Boolean)
     .pop();
 
-  for (const candidate of [fromStderr, fromDir].filter(Boolean)) {
+  const folder = path.resolve(outputDir);
+  for (const candidate of [fromStderr, fromDir].filter((file) => file && !isPart(file) && path.dirname(path.resolve(file)) === folder)) {
     if (fs.existsSync(candidate) && fs.statSync(candidate).size > 0) {
       const fromName = titleFromFilename(
         path.basename(candidate),
@@ -502,6 +514,8 @@ const resolveOutput = ({ outputDir, outputPrefix, stderr, stdout }) => {
   return null;
 };
 
+const MAX_OUTPUT = 200000; // characters kept of what yt-dlp prints
+
 const downloadWithStandalone = ({
   url,
   outputDir,
@@ -512,6 +526,7 @@ const downloadWithStandalone = ({
   formatMode,
   useCookies,
   audioOnly,
+  timeoutMs,
 }) =>
   new Promise((resolve, reject) => {
     const bin = getStandaloneBinaryPath();
@@ -536,22 +551,16 @@ const downloadWithStandalone = ({
     console.log(
       `[yt-download] spawn client=${playerClient} cookies=${useCookies} format=${formatMode} -> ${outputPath}`,
     );
-    const proc = spawn(bin, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH || ""}`,
-      },
-    });
+    const proc = startYtDlp(bin, args, { timeoutMs });
     let stdout = "";
     let stderr = "";
 
     proc.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
+      stdout = (stdout + chunk).slice(-MAX_OUTPUT);
     });
     proc.stderr.on("data", (chunk) => {
       const text = chunk.toString();
-      stderr += text;
+      stderr = (stderr + text).slice(-MAX_OUTPUT);
       text.split("\n").forEach((line) => {
         if (
           /javascript runtime|ejs|no video formats|sign in|ERROR:|Destination:|Merging|Downloading/i.test(
@@ -569,6 +578,8 @@ const downloadWithStandalone = ({
 
     proc.on("error", reject);
     proc.on("close", (code) => {
+      if (proc.timedOut) return reject(tell("This video takes too long to download."));
+      if (code === 101) return reject(tell("Live broadcasts can be saved once they are over."));
       const resolved = resolveOutput({
         outputDir,
         outputPrefix,
@@ -587,125 +598,11 @@ const downloadWithStandalone = ({
       console.warn(
         `[yt-download] missing file after exit ${code}. stderrTail=${stderr.trim().slice(-400)}`,
       );
+      if (code === 0 && wasTooLarge(outputDir, outputPrefix)) return reject(tell(PART_ONLY));
       reject(
         new Error(extractYtDlpError(stderr, code, outputDir, outputPrefix)),
       );
     });
-  });
-
-const downloadWithExec = ({
-  url,
-  outputDir,
-  outputPrefix,
-  height,
-  onProgress,
-  playerClient,
-  formatMode,
-  useCookies,
-  audioOnly,
-}) =>
-  new Promise((resolve, reject) => {
-    if (!youtubedl) {
-      reject(new Error("youtube-dl-exec not installed"));
-      return;
-    }
-
-    fs.mkdirSync(outputDir, { recursive: true });
-    const outputPath = path.join(
-      path.resolve(outputDir),
-      `${outputPrefix}.%(ext)s`,
-    );
-    const flags = {
-      noPlaylist: true,
-      noSimulate: true,
-      ffmpegLocation: resolveFfmpegLocation(),
-      retries: 5,
-      fragmentRetries: 5,
-      forceIpv4: true,
-      extractorArgs: buildExtractorArgs(playerClient),
-      output: outputPath,
-      newline: true,
-      print: "before_dl:%(title)s",
-    };
-    if (audioOnly) {
-      flags.format = buildFormat(height, formatMode, true);
-      flags.extractAudio = true;
-      flags.audioFormat = "mp3";
-      flags.audioQuality = 0;
-    } else {
-      if (formatMode !== "omit") {
-        flags.format = buildFormat(height, formatMode);
-      }
-      flags.mergeOutputFormat = "mp4";
-    }
-    if (useCookies) {
-      const cookies = initCookiesFromEnv();
-      if (cookies) flags.cookies = cookies;
-    }
-
-    const jsArgs = getJsRuntimeArgs();
-    for (let i = 0; i < jsArgs.length; i += 2) {
-      if (jsArgs[i] === "--js-runtimes") flags.jsRuntimes = jsArgs[i + 1];
-      if (jsArgs[i] === "--remote-components")
-        flags.remoteComponents = jsArgs[i + 1];
-    }
-
-    const subprocess = youtubedl.exec(normalizeYouTubeUrl(url), flags);
-    let stdout = "";
-    let stderr = "";
-
-    if (subprocess.stdout) {
-      subprocess.stdout.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
-    }
-    if (subprocess.stderr) {
-      subprocess.stderr.on("data", (chunk) => {
-        const text = chunk.toString();
-        stderr += text;
-        text.split("\n").forEach((line) => {
-          if (
-            /javascript runtime|ejs|no video formats|sign in|ERROR:|Destination:|Merging/i.test(
-              line,
-            )
-          ) {
-            console.warn("[yt-download]", line.trim().slice(0, 240));
-          }
-          const match = line.match(/(\d+(?:\.\d+)?)%/);
-          if (match && typeof onProgress === "function") {
-            onProgress(Math.min(95, Math.round(parseFloat(match[1]))));
-          }
-        });
-      });
-    }
-
-    const finish = () =>
-      resolveOutput({ outputDir, outputPrefix, stderr, stdout });
-
-    subprocess
-      .then(() => {
-        const ok = finish();
-        if (ok) {
-          resolve(ok);
-          return;
-        }
-        reject(
-          new Error(extractYtDlpError(stderr, 0, outputDir, outputPrefix)),
-        );
-      })
-      .catch((err) => {
-        const ok = finish();
-        if (ok) {
-          resolve(ok);
-          return;
-        }
-        reject(
-          new Error(
-            err?.message ||
-              extractYtDlpError(stderr, 1, outputDir, outputPrefix),
-          ),
-        );
-      });
   });
 
 const cleanupPartial = (outputDir, outputPrefix) => {
@@ -731,6 +628,7 @@ const downloadWithYtDlp = async ({
 }) => {
   let lastError = null;
   const cleanUrl = normalizeYouTubeUrl(url);
+  const deadline = Date.now() + MAX_DOWNLOAD_MS; // for all attempts together
 
   console.log(
     `[yt-download] JS runtime args: ${getJsRuntimeArgs().join(" ") || "none"}`,
@@ -760,10 +658,7 @@ const downloadWithYtDlp = async ({
         formatMode: attempt.formatMode,
         useCookies: attempt.useCookies,
       };
-      const result = await (isStandaloneAvailable()
-        ? downloadWithStandalone(opts)
-        : downloadWithExec(opts));
-      return result;
+      return await downloadWithStandalone({ ...opts, timeoutMs: Math.max(1000, deadline - Date.now()) });
     } catch (err) {
       lastError = err;
       console.warn(
@@ -771,7 +666,7 @@ const downloadWithYtDlp = async ({
         err.message?.slice(0, 220),
       );
       cleanupPartial(outputDir, outputPrefix);
-      if (!isRetryableDownloadError(err.message)) {
+      if (err.forPerson || !isRetryableDownloadError(err.message)) {
         throw err;
       }
     }
@@ -792,6 +687,7 @@ const downloadWithYtDlp = async ({
 module.exports = {
   isYtDlpAvailable,
   downloadWithYtDlp,
+  cleanupPartial,
   getBundledYtDlpPath,
   getStandaloneBinaryPath,
   hasCookies,
@@ -800,4 +696,7 @@ module.exports = {
   formatBotBlockError,
   validateNetscapeCookies,
   normalizeYouTubeUrl,
+  isPart,
+  wasTooLarge,
+  PART_ONLY,
 };

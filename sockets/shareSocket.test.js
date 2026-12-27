@@ -4,6 +4,7 @@ process.env.SHARE_NEARBY_DEBOUNCE_MS = '20';
 process.env.SHARE_RELAY_WAIT_MS = '6000';
 process.env.SHARE_RELAY_BUFFER_BYTES = String(3 * 1024 * 1024);
 process.env.SHARE_OFFER_TTL_MS = '5000';
+process.env.SHARE_RECHECK_MS = '1';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,6 +21,8 @@ const stub = (relPath, exports) => {
 // a <-> b are connects; c is a stranger; d blocked a.
 const CONNECTS = new Set(['a:b', 'b:a']);
 const BLOCKS = [{ profile: 'd', blocked: 'a' }];
+let blocksFail = false; // the database can't tell
+const mayFail = () => { if (blocksFail) throw new Error('the database is away'); };
 stub('../utils/db', {
     prisma: {
         profileConnect: {
@@ -29,9 +32,9 @@ stub('../utils/db', {
                 .map((pair) => ({ connect: pair.split(':')[1] })),
         },
         block: {
-            count: async ({ where }) => where.OR
+            count: async ({ where }) => mayFail() || where.OR
                 .filter((row) => BLOCKS.some((b) => b.profile === row.profile && b.blocked === row.blocked)).length,
-            findMany: async ({ where }) => BLOCKS.filter((b) => where.OR
+            findMany: async ({ where }) => mayFail() || BLOCKS.filter((b) => where.OR
                 .some((row) => (row.profile && b.profile === row.profile) || (row.blocked && b.blocked === row.blocked))),
         },
         profile: {
@@ -119,6 +122,12 @@ test('subnets, addresses and lan details are checked', () => {
     const v6 = { handshake: { headers: { 'x-forwarded-for': '2001:db8:aa:bb:1:2:3:4' } } };
     const v6b = { handshake: { headers: { 'x-forwarded-for': '2001:db8:aa:bb:9:9:9:9' } } };
     assert.equal(shareSocket.networkKeyOf(v6), shareSocket.networkKeyOf(v6b));
+    // The address the last proxy saw counts, not one the client wrote before it.
+    const key = (headers, address) => shareSocket.networkKeyOf({ handshake: { headers, address } });
+    assert.equal(key({ 'x-forwarded-for': '198.51.100.1, 203.0.113.5' }), 'v4:203.0.113.5');
+    assert.equal(key({ 'x-forwarded-for': '203.0.113.5, 10.0.0.3, ::1' }), 'v4:203.0.113.5');
+    assert.equal(key({ 'x-forwarded-for': '198.51.100.1', 'cf-connecting-ip': '203.0.113.5' }), 'v4:203.0.113.5');
+    assert.equal(key({}, '::ffff:127.0.0.1'), 'v4:127.0.0.1');
 });
 
 test('nearby: same network shows people, strangers elsewhere and blocks stay hidden', async () => {
@@ -181,8 +190,36 @@ test('lan offers can be verified by the receiver only', async () => {
     assert.equal(verified.ok, true);
     assert.equal(verified.from.profileId, 'a');
     assert.equal(verified.from.deviceName, 'Pixel');
-    assert.equal((await ask(c, 'share:verify', { tid: 'lanTransfer1' })).ok, false);
+    assert.deepEqual(verified.files, [{ name: 'a.jpg', size: 10, mime: 'image/jpeg' }]);
+    assert.equal((await ask(b, 'share:verify', { tid: 'lanTransfer1' })).ok, true, 'asked again: the first answer was lost');
+    assert.equal((await ask(b, 'share:verify', { tid: 'lanTransfer1' })).ok, false, 'good for one transfer');
+    await ask(a, 'share:offer', { tid: 'lanTransfer1', to: 'b', via: 'lan', files: verified.files });
+    assert.equal((await ask(b, 'share:verify', { tid: 'lanTransfer1' })).ok, true);
+    shareSocket.announcements.get('lanTransfer1').at -= 11 * 1000;
+    assert.equal((await ask(b, 'share:verify', { tid: 'lanTransfer1' })).ok, false, 'and only for a moment');
     assert.equal((await ask(b, 'share:verify', { tid: 'unknownTid1' })).ok, false);
+
+    // Somebody else asks: no answer, and the receiver still gets theirs.
+    const files = [{ name: 'b.jpg', size: 20, mime: 'image/jpeg' }];
+    await ask(a, 'share:offer', { tid: 'lanTransfer2', to: 'b', via: 'lan', files });
+    assert.equal((await ask(c, 'share:verify', { tid: 'lanTransfer2' })).ok, false);
+    assert.equal((await ask(c, 'share:offer', { tid: 'lanTransfer2', to: 'b', via: 'lan', files })).code, 'invalid');
+    assert.equal((await ask(b, 'share:verify', { tid: 'lanTransfer2' })).from.profileId, 'a');
+
+    // A block between the offer and the question.
+    await ask(a, 'share:offer', { tid: 'lanTransfer3', to: 'b', via: 'lan', files });
+    BLOCKS.push({ profile: 'b', blocked: 'a' });
+    assert.equal((await ask(b, 'share:verify', { tid: 'lanTransfer3' })).ok, false);
+    assert.equal((await ask(a, 'share:offer', { tid: 'lanTransfer4', to: 'b', via: 'lan', files })).code, 'unavailable');
+    BLOCKS.pop();
+    blocksFail = true;
+    assert.equal((await ask(a, 'share:offer', { tid: 'lanTransfer4', to: 'b', via: 'lan', files })).code, 'unavailable');
+    blocksFail = false;
+
+    // Announcements are kept in memory: 60 in ten minutes.
+    const more = await Promise.all(Array.from({ length: 70 }, (_, n) => ask(c, 'share:offer', { tid: `manyTransfer${n}`, to: 'b', via: 'lan', files })));
+    assert.equal(more.filter((answer) => answer.ok).length, 59); // the refused one above counts
+    assert.equal(more.at(-1).code, 'busy');
     const lookup = await ask(c, 'share:lookup', { profileId: 'a' });
     assert.equal(lookup.card.name, 'User a');
     await close(a, b, c);
@@ -290,5 +327,69 @@ test('live: decline, offline, cancel and expiry', async () => {
     const expired = once(a, 'share:closed', 10000);
     await ask(a, 'share:offer', { tid: 'liveTransfer5', to: 'b', via: 'live', files });
     assert.equal((await expired).reason, 'expired');
+    await close(a, b);
+});
+
+test('nobody is listed while the blocks can not be read', async () => {
+    const a = await connect('a');
+    const c = await connect('c');
+    blocksFail = true;
+    assert.deepEqual(await ask(c, 'share:hello', { lan: lan('192.168.1.12') }), { ok: false, code: 'unavailable' });
+    blocksFail = false;
+    const list = once(a, 'share:nearby');
+    await ask(a, 'share:hello', { lan: lan('192.168.1.10') });
+    assert.deepEqual((await list).devices, []);
+    const back = once(a, 'share:nearby', 2000, (data) => data.devices.length === 1);
+    await ask(c, 'share:hello', { lan: lan('192.168.1.12') });
+    await back;
+    await close(a, c);
+});
+
+test('live: offers at the same time count each other, and a block ends a transfer', async () => {
+    const a = await connect('a');
+    const b = await connect('b');
+    const files = [{ name: 'x.pdf', size: 5000, mime: 'application/pdf' }];
+    const offers = await Promise.all(Array.from({ length: 8 }, (_, n) => ask(a, 'share:offer', { tid: `sameTime${n}`, to: 'b', via: 'live', files })));
+    assert.deepEqual(offers.map((offer) => offer.code || 'ok').sort(), ['busy', 'busy', 'busy', 'busy', 'busy', 'ok', 'ok', 'ok']);
+    assert.equal(shareSocket.transfers.size, 3);
+    const [first, second, third] = [...shareSocket.transfers.keys()];
+    a.emit('share:cancel', { tid: third });
+
+    assert.equal((await ask(b, 'share:answer', { tid: first, accept: true })).ok, true);
+    assert.equal((await relay('PUT', 'a', `${first}/0/0`, Buffer.alloc(100, 1))).status, 200);
+    blocksFail = true; // a database that is away does not cut a transfer off
+    assert.equal((await relay('GET', 'b', `${first}/0/0`)).status, 200);
+    // Nor does it end an offer: it can be accepted a moment later.
+    assert.equal((await ask(b, 'share:answer', { tid: second, accept: true })).code, 'unavailable');
+    assert.equal(shareSocket.transfers.get(second)?.state, 'offered');
+    blocksFail = false;
+    BLOCKS.push({ profile: 'b', blocked: 'a' });
+    try {
+        const closed = once(a, 'share:closed', 2000, (data) => data.tid === first);
+        assert.equal((await relay('PUT', 'a', `${first}/0/1`, Buffer.alloc(100, 1))).status, 410);
+        await closed;
+        assert.equal((await ask(b, 'share:answer', { tid: second, accept: true })).code, 'gone');
+        assert.equal(shareSocket.transfers.size, 0);
+    } finally {
+        BLOCKS.pop();
+    }
+    await close(a, b);
+});
+
+test('live: few chunks wait at once, the others are told to come again', async () => {
+    const a = await connect('a');
+    const b = await connect('b');
+    const MiB = 1024 * 1024;
+    await ask(a, 'share:offer', { tid: 'waitingChunks', to: 'b', via: 'live', files: [{ name: 'v.mp4', size: 20 * MiB, mime: 'video/mp4' }] });
+    await ask(b, 'share:answer', { tid: 'waitingChunks', accept: true });
+    for (let seq = 0; seq < 3; seq += 1) assert.equal((await relay('PUT', 'a', `waitingChunks/0/${seq}`, Buffer.alloc(MiB))).status, 200);
+    const started = Date.now();
+    const statuses = [];
+    const puts = Array.from({ length: 7 }, (_, n) => relay('PUT', 'a', `waitingChunks/0/${n + 3}`, Buffer.alloc(MiB)).then((r) => statuses.push([r.status, Date.now() - started])));
+    await Promise.all(puts);
+    assert.ok(statuses.every(([status]) => status === 429));
+    assert.equal(statuses.filter(([, ms]) => ms < 5000).length, 3, 'three are refused at once');
+    a.emit('share:cancel', { tid: 'waitingChunks' });
+    await settle();
     await close(a, b);
 });

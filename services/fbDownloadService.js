@@ -15,9 +15,6 @@
  */
 const fs = require("fs");
 const path = require("path");
-const axios = require("axios");
-const { spawn } = require("child_process");
-const { pipeline } = require("stream/promises");
 const { v4: uuidv4 } = require("uuid");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
 
@@ -26,10 +23,16 @@ const {
   updateProgress,
   acquireDownloadSlot,
   releaseDownloadSlot,
+  beginJob,
+  endJob,
+  failureText,
   uploadDownloadedMedia,
   createWatchFromVideo,
 } = require("./ytDownloadService");
-const { getStandaloneBinaryPath } = require("./ytDlpRunner");
+const { startYtDlp } = require("./ytDlpProcess");
+const { tell, saveStream } = require("./downloadFile");
+const { publicGet } = require("../utils/publicFetch");
+const { getStandaloneBinaryPath, isPart, wasTooLarge, PART_ONLY } = require("./ytDlpRunner");
 const {
   getCobaltInstances,
   requestCobalt,
@@ -116,17 +119,6 @@ const captionFromYtDlpInfo = (info) => {
   return cleanCaption(title);
 };
 
-const resolveYtDlpBinary = () => {
-  const standalone = getStandaloneBinaryPath();
-  if (standalone) return standalone;
-  try {
-    // youtube-dl-exec downloads its own yt-dlp binary on install.
-    const { YOUTUBE_DL_PATH } = require("youtube-dl-exec/src/constants");
-    if (YOUTUBE_DL_PATH && fs.existsSync(YOUTUBE_DL_PATH)) return YOUTUBE_DL_PATH;
-  } catch (_) {}
-  return null;
-};
-
 const ffmpegDir = () => {
   const candidates = [process.env.FFMPEG_PATH, "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", ffmpegInstaller.path].filter(Boolean);
   for (const c of candidates) {
@@ -135,44 +127,39 @@ const ffmpegDir = () => {
   return path.dirname(ffmpegInstaller.path);
 };
 
-const runYtDlp = (args, { timeoutMs, onLine } = {}) =>
+const MAX_OUTPUT = 20 * 1024 * 1024;
+
+const runYtDlp = (args, { timeoutMs = YTDLP_TIMEOUT_MS, onLine } = {}) =>
   new Promise((resolve, reject) => {
-    const bin = resolveYtDlpBinary();
+    const bin = getStandaloneBinaryPath();
     if (!bin) {
       reject(new Error("yt-dlp is not available on this server"));
       return;
     }
-    const child = spawn(bin, args, { windowsHide: true });
+    const child = startYtDlp(bin, args, { timeoutMs });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(new Error("yt-dlp timed out"));
-    }, timeoutMs || YTDLP_TIMEOUT_MS);
-    const handle = (chunk, isErr) => {
-      const text = chunk.toString();
-      if (isErr) stderr += text;
-      else stdout += text;
-      if (onLine) text.split(/\r?\n|\r/).forEach((line) => line && onLine(line));
+    const lines = (chunk) => {
+      if (onLine) chunk.toString().split(/\r?\n|\r/).forEach((line) => line && onLine(line));
     };
-    child.stdout.on("data", (c) => handle(c, false));
-    child.stderr.on("data", (c) => handle(c, true));
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+    child.stdout.on("data", (chunk) => {
+      stdout = (stdout + chunk).slice(-MAX_OUTPUT);
+      lines(chunk);
     });
+    child.stderr.on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-MAX_OUTPUT);
+      lines(chunk);
+    });
+    child.on("error", reject);
     child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0) {
-        resolve({ stdout, stderr });
-        return;
-      }
+      if (child.timedOut) return reject(new Error("yt-dlp timed out"));
+      if (code === 0) return resolve({ stdout, stderr });
       const errLine =
         stderr
           .split(/\r?\n/)
           .reverse()
           .find((l) => /ERROR:/.test(l)) || `yt-dlp exited with code ${code}`;
-      reject(new Error(errLine.replace(/^.*?ERROR:\s*/, "").trim()));
+      return reject(new Error(errLine.replace(/^.*?ERROR:\s*/, "").trim()));
     });
   });
 
@@ -189,7 +176,7 @@ const commonYtDlpArgs = () => [
 const fetchFacebookInfo = async (pageUrl) => {
   const url = normalizeFacebookUrl(pageUrl);
   if (!url) throw new Error("Not a Facebook link");
-  const { stdout } = await runYtDlp([...commonYtDlpArgs(), "-J", url], { timeoutMs: INFO_TIMEOUT_MS });
+  const { stdout } = await runYtDlp([...commonYtDlpArgs(), "-J", "--", url], { timeoutMs: INFO_TIMEOUT_MS });
   const info = JSON.parse(stdout);
   const progressive = (info.formats || []).filter(
     (f) => f.url && f.vcodec !== "none" && f.acodec !== "none" && /^https:/.test(f.url),
@@ -208,10 +195,9 @@ const fetchFacebookInfo = async (pageUrl) => {
 
 /** 1. Direct fbcdn MP4 that the logged-in page exposed. */
 const downloadDirect = async ({ mediaUrl, destPath, onProgress }) => {
-  const res = await axios.get(mediaUrl, {
+  const res = await publicGet(mediaUrl, {
     responseType: "stream",
     timeout: 60000,
-    maxRedirects: 5,
     headers: {
       "User-Agent": BROWSER_UA,
       Accept: "*/*",
@@ -219,7 +205,6 @@ const downloadDirect = async ({ mediaUrl, destPath, onProgress }) => {
       Origin: "https://www.facebook.com",
     },
     validateStatus: () => true,
-    maxContentLength: MAX_BYTES,
   });
   if (res.status >= 400) {
     res.data.destroy?.();
@@ -239,14 +224,10 @@ const downloadDirect = async ({ mediaUrl, destPath, onProgress }) => {
     res.data.destroy?.();
     throw new Error("Video is too large");
   }
-  let loaded = 0;
-  res.data.on("data", (chunk) => {
-    loaded += chunk.length;
-    if (loaded > MAX_BYTES) res.data.destroy(new Error("Video is too large"));
-    if (total) onProgress?.(10 + Math.round((loaded / total) * 80));
+  const size = await saveStream(res.data, destPath, {
+    maxBytes: MAX_BYTES,
+    onBytes: (loaded) => total && onProgress?.(10 + Math.round((loaded / total) * 80)),
   });
-  await pipeline(res.data, fs.createWriteStream(destPath));
-  const size = fs.statSync(destPath).size;
   if (size < 10 * 1024) throw new Error(`Downloaded file is too small (${size} bytes)`);
   return destPath;
 };
@@ -261,6 +242,10 @@ const downloadWithYtDlpFacebook = async ({ pageUrl, outputPrefix, onProgress }) 
       ...commonYtDlpArgs(),
       "--no-simulate",
       "--newline",
+      "--max-filesize",
+      String(MAX_BYTES),
+      "--break-match-filters", // a live broadcast has no end
+      "!is_live",
       "--ffmpeg-location",
       ffmpegDir(),
       // Progressive hd/sd first (one file with sound), else DASH video + audio merged.
@@ -274,6 +259,7 @@ const downloadWithYtDlpFacebook = async ({ pageUrl, outputPrefix, onProgress }) 
       "after_move:FBFILE %(filepath)s",
       "-o",
       output,
+      "--",
       normalizeFacebookUrl(pageUrl),
     ],
     {
@@ -290,11 +276,12 @@ const downloadWithYtDlpFacebook = async ({ pageUrl, outputPrefix, onProgress }) 
   );
   const fileLine = stdout.split(/\r?\n/).find((l) => l.startsWith("FBFILE "));
   let filePath = fileLine ? fileLine.slice(7).trim() : null;
-  if (!filePath || !fs.existsSync(filePath)) {
-    const found = fs.readdirSync(DOWNLOAD_DIR).find((f) => f.startsWith(`${outputPrefix}_ytdlp.`) && !/\.part$/.test(f));
+  if (filePath && isPart(filePath)) filePath = null;
+  if (!filePath || path.dirname(path.resolve(filePath)) !== path.resolve(DOWNLOAD_DIR) || !fs.existsSync(filePath)) {
+    const found = fs.readdirSync(DOWNLOAD_DIR).find((f) => f.startsWith(`${outputPrefix}_ytdlp.`) && !/\.part$/.test(f) && !isPart(f));
     filePath = found ? path.join(DOWNLOAD_DIR, found) : null;
   }
-  if (!filePath) throw new Error("yt-dlp finished but no file was found");
+  if (!filePath) throw wasTooLarge(DOWNLOAD_DIR, `${outputPrefix}_ytdlp.`) ? tell(PART_ONLY) : new Error("yt-dlp finished but no file was found");
   return { filePath, meta };
 };
 
@@ -304,7 +291,7 @@ const downloadWithCobaltFacebook = async ({ pageUrl, destPath, onProgress }) => 
   for (const instance of getCobaltInstances()) {
     try {
       const { mediaUrl } = await requestCobalt(instance, normalizeFacebookUrl(pageUrl), 1080, {});
-      await downloadFileFromUrl(mediaUrl, destPath, onProgress);
+      await downloadFileFromUrl(mediaUrl, destPath, onProgress, instance);
       return destPath;
     } catch (err) {
       lastError = err;
@@ -377,7 +364,7 @@ const runFacebookJob = async ({ progressId, baseUrl, pageUrl, videoUrl, caption,
 
     if (!filePath) {
       console.warn("[fb-download] all sources failed:", failures.join(" | "));
-      throw new Error(
+      throw tell(
         "Could not download this Facebook video. Play it on Facebook first, then try again. " +
           "Private videos can only be saved while they are open in the app.",
       );
@@ -388,7 +375,7 @@ const runFacebookJob = async ({ progressId, baseUrl, pageUrl, videoUrl, caption,
     const shouldPostWatch = Boolean(profileId) && postAsWatch;
 
     report({ stage: "uploading", pct: 94, title: finalTitle, download_title: finalTitle });
-    const upload = await uploadDownloadedMedia(filePath, shouldPostWatch ? "watch-videos" : "fb-downloads", false, baseUrl);
+    const upload = await uploadDownloadedMedia(filePath, shouldPostWatch ? "watch-videos" : "fb-downloads", false, baseUrl, profileId);
     if (!upload?.secure_url) throw new Error("Failed to upload the video to media storage");
 
     let watchPosted = false;
@@ -401,12 +388,9 @@ const runFacebookJob = async ({ progressId, baseUrl, pageUrl, videoUrl, caption,
         watchId = String(watch.id || watch._id);
       } catch (err) {
         console.error("[fb-download] Watch post failed:", err);
-        report({ stage: "watch_post_failed", pct: 99, watch_error: err.message || "Could not post to Watch" });
+        report({ stage: "watch_post_failed", pct: 99, watch_error: "Could not post to Watch" });
       }
     }
-
-    removeQuietly(filePath);
-    filePath = null;
 
     updateProgress(progressId, {
       stage: "completed",
@@ -424,14 +408,15 @@ const runFacebookJob = async ({ progressId, baseUrl, pageUrl, videoUrl, caption,
     });
   } catch (error) {
     console.error("[fb-download] job failed:", error.message);
-    removeQuietly(filePath);
-    updateProgress(progressId, { stage: "failed", status: "failed", error: error.message || "Download failed" });
+    updateProgress(progressId, { stage: "failed", status: "failed", error: failureText(error) });
   } finally {
     releaseDownloadSlot();
+    endJob(profileId, progressId);
   }
 };
 
 const startFacebookDownloadJob = (options) => {
+  beginJob(options.profileId);
   const progressId = uuidv4().replace(/-/g, "");
   updateProgress(progressId, { stage: "starting", status: "running", pct: 0, source: "facebook" });
   setImmediate(() => runFacebookJob({ progressId, ...options }));

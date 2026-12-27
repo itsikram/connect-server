@@ -1,10 +1,10 @@
-const jwt = require('jsonwebtoken');
-const { loadAuthProfile } = require('./isAuth');
-const { jwtVerifyKey } = require('../utils/jwtKey');
+const { profileForToken } = require('./isAuth');
 
-const SECRET_KEY = process.env.JWT_SECRET_KEY;
-
-/** Sets req.profile when a valid token is present; does not reject missing/invalid tokens. */
+/**
+ * Sets req.profile when a valid token is present; does not reject missing or
+ * invalid tokens. Any other fault is one: a route that needs the person would
+ * answer 401, and the apps sign out on that.
+ */
 const optionalAuth = async (req, res, next) => {
     try {
         const token = req.headers.authorization;
@@ -12,13 +12,12 @@ const optionalAuth = async (req, res, next) => {
             return next();
         }
 
-        const { user_id } = jwt.verify(token, jwtVerifyKey(SECRET_KEY));
-        const profileData = await loadAuthProfile(user_id);
+        const profileData = await profileForToken(token);
         if (profileData) {
             req.profile = profileData;
         }
-    } catch (_) {
-        // Ignore invalid/expired tokens for optional auth
+    } catch (error) {
+        if (!/^(JsonWebToken|TokenExpired|NotBefore)Error$/.test(error?.name)) return next(error);
     }
     next();
 };

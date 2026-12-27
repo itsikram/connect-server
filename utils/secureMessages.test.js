@@ -56,6 +56,14 @@ const model = (name) => ({
 
 const fakePrisma = {
   $executeRawUnsafe: async () => 0,
+  // The one statement that opens a message
+  $executeOnly: async (models, { values: [openedAt, payload, expiresAt, id] }) => {
+    assert.deepEqual(models, ["SecureMessage"]);
+    const row = tables.secureMessage.get(id);
+    if (!row || row.openedAt) return 0;
+    Object.assign(row, { openedAt, payload, expiresAt });
+    return 1;
+  },
   message: model("message"),
   secureMessage: model("secureMessage"),
 };
@@ -64,7 +72,7 @@ const stub = (relative, exports) => {
   require.cache[file] = { id: file, filename: file, loaded: true, exports };
 };
 stub("./db", { prisma: fakePrisma, isValidId: (v) => /^[0-9a-f]{24}$/.test(String(v || "")) });
-stub("./cloudinaryCleanup", { deleteCloudinaryResources: async (urls) => deletedAssets.push(...urls.flat()) });
+stub("./cloudinaryCleanup", { deleteCloudinaryResources: async (files) => deletedAssets.push(...files.map((file) => file.url)) });
 
 const secure = require("./secureMessages");
 

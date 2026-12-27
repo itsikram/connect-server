@@ -91,11 +91,15 @@ before(async () => {
   const app = express();
   app.get("/:account/:fileId/:name?", createAudioOnlyHandler({ getStream }));
   server = http.createServer(app).listen(0, "127.0.0.1");
+  // On a slow computer ffmpeg holds up this process for longer than an idle
+  // connection stays open; the next request would meet a closed one.
+  server.keepAliveTimeout = 5 * 60 * 1000;
   await new Promise((resolve) => server.once("listening", resolve));
   base = `http://127.0.0.1:${server.address().port}`;
 });
 
 after(() => {
+  server?.closeAllConnections();
   server?.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });

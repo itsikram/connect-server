@@ -3,6 +3,20 @@ const { prisma, isValidId } = require("../utils/db");
 const SUBSCRIPTION_STATUSES = new Set(["none", "active", "expired", "cancelled"]);
 const SUBSCRIPTION_TIERS = new Set(["plus_basic", "plus_pro"]);
 
+/**
+ * Adds days to the running subscription, or starts one now. One statement, so
+ * that two approvals at the same moment both count. Returns the number of
+ * changed users (0: no such user).
+ */
+const extendSubscription = (db, userId, tier, days) => {
+  const now = new Date();
+  return db.$executeRaw`
+    UPDATE users
+    SET subscriptionStatus = 'active', subscriptionTier = ${tier},
+        subscriptionExpiresAt = DATE_ADD(GREATEST(COALESCE(subscriptionExpiresAt, ${now}), ${now}), INTERVAL ${days} DAY), updatedAt = ${now}
+    WHERE id = ${userId}`;
+};
+
 const serializeUser = (user) => ({
   _id: user._id,
   firstName: user.firstName,
@@ -66,24 +80,9 @@ const grantSubscription = async (req, res) => {
   }
 
   try {
-    const user = isValidId(req.params.id)
-      ? await prisma.user.findUnique({ where: { id: req.params.id } })
-      : null;
-    if (!user) return res.status(404).json({ success: false, message: "User not found" });
-
-    const now = new Date();
-    const currentExpiry = user.subscriptionExpiresAt instanceof Date && user.subscriptionExpiresAt > now
-      ? user.subscriptionExpiresAt
-      : now;
-
-    const updated = await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        subscriptionStatus: "active",
-        subscriptionTier: tier,
-        subscriptionExpiresAt: new Date(currentExpiry.getTime() + days * 24 * 60 * 60 * 1000),
-      },
-    });
+    const found = isValidId(req.params.id) && await extendSubscription(prisma, req.params.id, tier, days);
+    const updated = found ? await prisma.user.findUnique({ where: { id: req.params.id } }) : null;
+    if (!updated) return res.status(404).json({ success: false, message: "User not found" });
 
     return res.json({
       success: true,
@@ -114,4 +113,4 @@ const revokeSubscription = async (req, res) => {
   }
 };
 
-module.exports = { listSubscriptions, grantSubscription, revokeSubscription };
+module.exports = { listSubscriptions, grantSubscription, revokeSubscription, extendSubscription };

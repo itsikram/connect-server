@@ -1,7 +1,8 @@
 const jwt = require("jsonwebtoken");
 const { prisma } = require("../utils/db");
 const { jwtVerifyKey } = require("../utils/jwtKey");
-const { renewSession } = require("../utils/sessionToken");
+const { renewSession, WITH_PASSWORD } = require("../utils/sessionToken");
+const { signFaceDevice } = require("../utils/signIns");
 
 // What the account switcher shows for one signed-in account. Each account is
 // asked about with its own token, so no account can read another's.
@@ -42,10 +43,11 @@ exports.renewSession = async (req, res, next) => {
     const decoded = jwt.verify(req.headers.authorization, jwtVerifyKey());
     // Not from req.profile: that copy may be 30 s old, and this has to see a
     // password changed a moment ago.
-    const user = await prisma.user.findUnique({ where: { id: String(decoded.user_id) } });
+    const user = await prisma.user.findUnique({ where: { id: String(decoded.user_id) }, ...WITH_PASSWORD });
     return res.status(200).json({
       account: await accountOf(req.profile),
       accessToken: user ? renewSession(decoded, user) : null,
+      faceDevice: signFaceDevice(user),
     });
   } catch (error) {
     return next(error);

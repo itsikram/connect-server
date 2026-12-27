@@ -1,5 +1,6 @@
 const { prisma } = require('../utils/db')
 const { ensureOfficialAccount } = require('../utils/connectOfficialAccount')
+const { canOpen, openComment, openReply } = require('../services/contentShape')
 
 const REPORT_REASONS = [
     'Spam',
@@ -40,7 +41,10 @@ exports.reportPost = async (req, res, next) => {
             return res.status(400).json({ message: reasonError })
         }
 
-        const post = await prisma.post.findUnique({ where: { id: String(postId) }, select: { id: true, author: true } })
+        // A post this person may not open answers like a missing one.
+        const post = await canOpen('post', postId, req.profile)
+            ? await prisma.post.findUnique({ where: { id: postId }, select: { id: true, author: true } })
+            : null
         if (!post) {
             return res.status(404).json({ message: 'Post not found' })
         }
@@ -49,12 +53,13 @@ exports.reportPost = async (req, res, next) => {
             return res.status(400).json({ message: 'You cannot report your own post' })
         }
 
+        // One per person and post, also after an admin has closed it: enough
+        // reports push a post down for everybody (services/feed/viewerContext.js).
         const existing = await prisma.report.findFirst({
             where: {
                 type: 'post',
-                targetPost: String(postId),
+                targetPost: post.id,
                 reportedBy: String(reporterId),
-                status: 'open',
             },
         })
         if (existing) {
@@ -64,7 +69,7 @@ exports.reportPost = async (req, res, next) => {
         const report = await prisma.report.create({
             data: {
                 type: 'post',
-                targetPost: String(postId),
+                targetPost: post.id,
                 reportedBy: String(reporterId),
                 reason,
                 details,
@@ -147,6 +152,24 @@ const CONTENT_KINDS = {
     ai: 'AI answer',
 }
 
+// Reports about one person that wait for the admins. Somebody who is harassed
+// may report several messages, but nobody fills the list on their own.
+const MAX_OPEN_ABOUT_ONE = 20
+
+/**
+ * Who wrote what is reported. Null when it does not exist or this person cannot
+ * see it, so a report is never about something made up. A message counts when
+ * `claimed` sent it to them.
+ */
+const authorOf = async (kind, id, claimed, me) => {
+    if (kind === 'message') {
+        return (await prisma.message.findFirst({ where: { id, senderId: claimed, receiverId: String(me._id) }, select: { senderId: true } }))?.senderId || null
+    }
+    if (kind === 'comment') return (await openComment(id, me) || await openReply(id, me))?.author || null
+    if (!(await canOpen(kind, id, me))) return null
+    return (await prisma[kind].findUnique({ where: { id }, select: { author: true } }))?.author || null
+}
+
 exports.reportContent = async (req, res, next) => {
     try {
         const reporterId = String(req.profile._id)
@@ -162,12 +185,18 @@ exports.reportContent = async (req, res, next) => {
             return res.status(400).json({ message: reasonError })
         }
 
+        const id = String(contentId || '').replace(/[^\w-]/g, '').slice(0, 64)
         // Nobody wrote an AI answer: those reports belong to Connect itself.
-        const targetProfile = String(
+        let targetProfile = String(
             (kind === 'ai' ? (await ensureOfficialAccount())?.id : req.body.profileId) || '',
         )
         if (!targetProfile) {
             return res.status(400).json({ message: 'Profile is required' })
+        }
+        if (id && kind !== 'ai') {
+            // The one who wrote it, whoever the report names
+            targetProfile = await authorOf(kind, id, targetProfile, req.profile)
+            if (!targetProfile) return res.status(404).json({ message: `${label} not found` })
         }
         if (targetProfile === reporterId) {
             return res.status(400).json({ message: `You cannot report your own ${label.toLowerCase()}` })
@@ -176,18 +205,10 @@ exports.reportContent = async (req, res, next) => {
             return res.status(404).json({ message: 'Profile not found' })
         }
 
-        const id = String(contentId || '').replace(/[^\w-]/g, '').slice(0, 64)
         const heading = `${label}${id ? ` ${id}` : ''}`
-        const existing = id && await prisma.report.findFirst({
-            where: {
-                type: 'profile',
-                targetProfile,
-                reportedBy: reporterId,
-                status: 'open',
-                details: { startsWith: `${heading}:` },
-            },
-        })
-        if (existing) {
+        const mine = { type: 'profile', targetProfile, reportedBy: reporterId, status: 'open' }
+        const existing = await prisma.report.findFirst({ where: { ...mine, details: { startsWith: `${heading}:` } } })
+        if (existing || (await prisma.report.count({ where: mine })) >= MAX_OPEN_ABOUT_ONE) {
             return res.status(409).json({ message: `You already reported this ${label.toLowerCase()}` })
         }
 

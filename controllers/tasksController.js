@@ -1,4 +1,8 @@
 const { prisma } = require('../utils/db');
+const { isText, isRealDate, badRequest } = require('../utils/toolInput');
+
+const MAX_TASKS = 5000; // normal use is some dozens
+const MAX_TEXT = 500; // the column
 
 const DEFAULT_NOTIFICATION_SENT = { before30: false, before15: false, atTime: false };
 const shapeTask = (task) => (task ? {
@@ -16,7 +20,6 @@ const isValidTimezone = (value) => {
         return false;
     }
 };
-const isValidTaskTime = (value) => value instanceof Date && !Number.isNaN(value.getTime());
 
 // Get all tasks for authenticated user
 exports.getAllTasks = async (req, res, next) => {
@@ -31,7 +34,8 @@ exports.getAllTasks = async (req, res, next) => {
 
         const tasks = (await prisma.task.findMany({
             where: { user: String(profileId) },
-            orderBy: { createdAt: 'desc' }
+            orderBy: { createdAt: 'desc' },
+            take: MAX_TASKS
         })).map(shapeTask);
 
         return res.status(200).json({
@@ -42,8 +46,7 @@ exports.getAllTasks = async (req, res, next) => {
         console.error('Error getting tasks:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -61,6 +64,7 @@ exports.createTask = async (req, res, next) => {
             });
         }
 
+        if (text && !isText(text, MAX_TEXT)) return badRequest(res, `A task can have at most ${MAX_TEXT} characters`);
         if (!text || !text.trim()) {
             return res.status(400).json({
                 success: false,
@@ -68,7 +72,7 @@ exports.createTask = async (req, res, next) => {
             });
         }
         const parsedTaskTime = taskTime ? new Date(taskTime) : null;
-        if (taskTime !== undefined && taskTime !== null && !isValidTaskTime(parsedTaskTime)) {
+        if (taskTime !== undefined && taskTime !== null && !isRealDate(parsedTaskTime)) {
             return res.status(400).json({ success: false, message: 'Task time must be a valid date and time' });
         }
         if (reminderTime !== undefined && reminderTime !== null && !isValidReminderTime(reminderTime)) {
@@ -79,6 +83,10 @@ exports.createTask = async (req, res, next) => {
         }
         if (reminderTime && !reminderTimezone) {
             return res.status(400).json({ success: false, message: 'Reminder timezone is required' });
+        }
+
+        if (await prisma.task.count({ where: { user: String(profileId) } }) >= MAX_TASKS) {
+            return badRequest(res, 'Your task list is full. Please delete some old tasks first');
         }
 
         const savedTask = shapeTask(await prisma.task.create({
@@ -102,8 +110,7 @@ exports.createTask = async (req, res, next) => {
         console.error('Error creating task:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -121,8 +128,9 @@ exports.updateTask = async (req, res, next) => {
                 message: 'Authentication required'
             });
         }
+        if (text !== undefined && !isText(text, MAX_TEXT)) return badRequest(res, `A task can have at most ${MAX_TEXT} characters`);
         const parsedTaskTime = taskTime ? new Date(taskTime) : null;
-        if (taskTime !== undefined && taskTime !== null && !isValidTaskTime(parsedTaskTime)) {
+        if (taskTime !== undefined && taskTime !== null && !isRealDate(parsedTaskTime)) {
             return res.status(400).json({ success: false, message: 'Task time must be a valid date and time' });
         }
         if (reminderTime !== undefined && reminderTime !== null && !isValidReminderTime(reminderTime)) {
@@ -174,8 +182,7 @@ exports.updateTask = async (req, res, next) => {
         console.error('Error updating task:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -212,8 +219,7 @@ exports.deleteTask = async (req, res, next) => {
         console.error('Error deleting task:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -241,8 +247,7 @@ exports.deleteCompletedTasks = async (req, res, next) => {
         console.error('Error deleting completed tasks:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };

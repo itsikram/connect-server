@@ -12,7 +12,8 @@
  */
 
 const HEAD_BYTES = 256 * 1024
-const MAX_MOOV_BYTES = 48 * 1024 * 1024
+const MAX_MOOV_BYTES = 16 * 1024 * 1024 // some nine hours of video
+const MAX_BOXES = 5000 // side by side; real files have a few dozen
 const MAX_TOP_LEVEL_BOXES = 16
 // Reading on through this much picture costs less than asking for a new part.
 const MAX_GAP_BYTES = 8 * 1024 * 1024
@@ -37,7 +38,7 @@ const boxes = (buf, start = 0, end = buf.length) => {
         } else if (size === 0) {
             size = end - pos
         }
-        if (size < header || pos + size > end) no('damaged file index')
+        if (size < header || pos + size > end || found.length >= MAX_BOXES) no('damaged file index')
         found.push({ type: buf.toString('latin1', pos + 4, pos + 8), start: pos, body: pos + header, end: pos + size })
         pos += size
     }

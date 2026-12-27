@@ -1,4 +1,5 @@
 const { prisma } = require('../utils/db');
+const { isText } = require('../utils/toolInput');
 
 // Get timer session for authenticated user
 exports.getTimerSession = async (req, res, next) => {
@@ -28,8 +29,7 @@ exports.getTimerSession = async (req, res, next) => {
         console.error('Error getting timer session:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -60,7 +60,7 @@ exports.updateTimerSession = async (req, res, next) => {
             data: {
                 // Only increment for focus sessions
                 ...(sessionType === 'focus' ? { completedSessions: { increment: 1 } } : {}),
-                lastSessionType: sessionType || 'focus',
+                lastSessionType: isText(sessionType, 16) && sessionType ? sessionType : 'focus',
                 lastSessionDate: new Date()
             }
         });
@@ -74,8 +74,7 @@ exports.updateTimerSession = async (req, res, next) => {
         console.error('Error updating timer session:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };

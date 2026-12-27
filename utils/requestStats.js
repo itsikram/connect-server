@@ -29,7 +29,7 @@ function requestStatsMiddleware(req, res, next) {
       );
     }
     if (total >= SLOW_MS) {
-      console.log(`[query-stats] ${req.method} ${req.originalUrl} ${total.toFixed(0)}ms, ${stats.queries} queries, db ${stats.dbMs.toFixed(0)}ms`);
+      console.log(`[query-stats] ${req.method} ${String(req.originalUrl).split("?")[0]} ${total.toFixed(0)}ms, ${stats.queries} queries, db ${stats.dbMs.toFixed(0)}ms`);
     }
     return writeHead.apply(this, args);
   };

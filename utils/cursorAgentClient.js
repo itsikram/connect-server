@@ -258,8 +258,10 @@ const extractRunText = (run = {}) => {
   const text = String(
     run.result || run.text || run.output || run.message || "",
   ).trim();
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  return String(fenced?.[1] || text).trim();
+  const open = /```(?:json)?/i.exec(text);
+  const start = open ? open.index + open[0].length : 0;
+  const end = open ? text.indexOf("```", start) : -1;
+  return (end > start ? text.slice(start, end).trim() : "") || text;
 };
 
 const parseSseBlock = (block = "") => {
@@ -650,93 +652,58 @@ exports.listCursorModels = async () => {
   return (modelsCache.items || FALLBACK_CURSOR_MODELS).map(toPublicModel);
 };
 
-const sessionStoreKey = (userId, modelId) =>
-  `${String(userId || "").trim()}::${String(modelId || "default")}`;
+// An agent knows everything that was said to it, so it stays with one person and
+// one chat. Without a person there is no session: that agent is used once.
+const sessionStoreKey = (userId, modelId) => {
+  const uid = String(userId || "").trim();
+  return uid ? `${uid}::${String(modelId || "default")}` : "";
+};
 
-const rememberSession = (key, agentId, turns = 1) => {
+/** The start of a message; the apps cut longer ones off in the chat so far. */
+const messageMark = (message) => messageText(message?.content).trim().slice(0, 100);
+
+/** Does the chat so far contain the last message this agent has answered? */
+const isSameChat = (session, messages = []) =>
+  Boolean(session.lastAsked) &&
+  messages.slice(0, -1).some((message) => message.role !== "assistant" && messageMark(message) === session.lastAsked);
+
+const rememberSession = (key, agentId, turns, messages = []) => {
   if (!key || !agentId) return;
   agentSessions.set(key, {
     agentId,
     turns,
+    lastAsked: messageMark(messages[messages.length - 1]),
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
 };
 
-const getLiveSession = (key) => {
-  if (!key) return null;
-  const session = agentSessions.get(key);
-  if (!session) return null;
-  if (session.expiresAt < Date.now()) {
+/** Agents nobody writes to any more are put away, with what was said to them. */
+const archiveOldSessions = (apiKey) => {
+  for (const [key, session] of [...agentSessions.entries()]) {
+    if (session.expiresAt >= Date.now()) continue;
     agentSessions.delete(key);
-    return null;
+    archiveAgent(apiKey, session.agentId);
   }
-  return session;
 };
 
 const forgetSession = (key) => {
   if (key) agentSessions.delete(key);
 };
 
-const claimedAgentIds = () => {
-  const ids = new Set();
-  for (const session of agentSessions.values()) {
-    if (session?.agentId) ids.add(session.agentId);
-  }
-  for (const warm of warmByModel.values()) {
-    if (warm?.agentId) ids.add(warm.agentId);
-  }
-  return ids;
-};
-
 const warmByModel = new Map();
 
-const findReusableChatAgent = async (apiKey) => {
-  try {
-    const response = await cursorRequest({
-      apiKey,
-      method: "get",
-      url: `${CURSOR_API_BASE}/agents?limit=10&includeArchived=false`,
-      timeout: 2500,
-    });
-    if (response.status >= 400) return null;
-    const items = Array.isArray(response.data?.items) ? response.data.items : [];
-    const claimed = claimedAgentIds();
-    return (
-      items.find((item) => {
-        const status = String(item?.status || "").toUpperCase();
-        return (
-          item?.id &&
-          !claimed.has(item.id) &&
-          item.name === WARM_AGENT_NAME &&
-          (status === "ACTIVE" || status === "IDLE")
-        );
-      }) || null
-    );
-  } catch (_) {
-    return null;
-  }
-};
-
+// Agents that were made for the next chat and have not heard anything yet. Only
+// ones this server just made: an agent found at Cursor may know somebody's chat.
 const ensureWarmAgent = async (model, apiKey) => {
   const existing = warmByModel.get(model.id);
   if (existing?.agentId && (existing.expiresAt || 0) > Date.now()) {
     return existing;
   }
   if (existing?.creating) return existing.creating;
+  if (existing?.agentId) archiveAgent(apiKey, existing.agentId);
 
   const creating = (async () => {
     try {
-      const listed = await findReusableChatAgent(apiKey);
-      if (listed?.id) {
-        const record = {
-          agentId: listed.id,
-          ready: true,
-          expiresAt: Date.now() + SESSION_TTL_MS,
-        };
-        warmByModel.set(model.id, record);
-        return record;
-      }
-
       const created = await createAgent({
         apiKey,
         promptText: WARM_PROMPT,
@@ -765,7 +732,9 @@ const ensureWarmAgent = async (model, apiKey) => {
         })
         .catch(() => {
           const current = warmByModel.get(model.id);
-          if (current?.agentId === agentId) warmByModel.delete(model.id);
+          if (current?.agentId !== agentId) return;
+          warmByModel.delete(model.id);
+          archiveAgent(apiKey, agentId);
         });
       warmByModel.set(model.id, record);
       return record;
@@ -788,7 +757,9 @@ const claimWarmAgent = async (model, apiKey) => {
   const record = existing.creating
     ? await existing.creating.catch(() => null)
     : existing;
-  if (!record?.agentId) return null;
+  // Several people can wait for the same agent: it is for the first one only.
+  if (!record?.agentId || record.claimed || record.expiresAt < Date.now()) return null;
+  record.claimed = true;
   if (warmByModel.get(model.id)?.agentId === record.agentId) {
     warmByModel.delete(model.id);
   }
@@ -937,12 +908,17 @@ exports.completeCursorAgent = async ({
 
   const resolvedModel = resolveCursorModel(model, catalogNow(apiKey));
   const sessionKey = sessionStoreKey(userId, resolvedModel.id);
+  const keepAgent = (agentId, turns) => {
+    if (sessionKey) rememberSession(sessionKey, agentId, turns, messages);
+    else archiveAgent(apiKey, agentId);
+  };
 
   return withUserLock(sessionKey, async () => {
-    const live = getLiveSession(sessionKey);
+    archiveOldSessions(apiKey);
+    const live = agentSessions.get(sessionKey);
 
     const liveTurns = Number(live?.turns) || 1;
-    if (live && liveTurns < MAX_SESSION_TURNS) {
+    if (live && liveTurns < MAX_SESSION_TURNS && isSameChat(live, messages)) {
       const follow = await followUpRun({
         apiKey,
         agentId: live.agentId,
@@ -952,7 +928,7 @@ exports.completeCursorAgent = async ({
       if (follow.status < 400) {
         const runId = runIdFrom(follow.data || {});
         if (runId) {
-          rememberSession(sessionKey, live.agentId, liveTurns + 1);
+          rememberSession(sessionKey, live.agentId, liveTurns + 1, messages);
           try {
             return await waitForRunResult({
               apiKey,
@@ -962,8 +938,7 @@ exports.completeCursorAgent = async ({
               onDelta,
             });
           } catch (_) {
-            forgetSession(sessionKey);
-            archiveAgent(apiKey, live.agentId);
+            // The agent is put away below, and a new one answers.
           }
         }
       }
@@ -979,26 +954,29 @@ exports.completeCursorAgent = async ({
       const follow = await followUpRun({
         apiKey,
         agentId: claimed.agentId,
-        promptText: buildAgentPrompt(system, messages, json, true),
+        // It has heard nothing yet, so it needs the instructions as well.
+        promptText: buildAgentPrompt(system, messages, json, false),
         model: resolvedModel,
       });
       if (follow.status < 400) {
         const runId = runIdFrom(follow.data || {});
         if (runId) {
-          rememberSession(sessionKey, claimed.agentId, 2);
           try {
-            return await waitForRunResult({
+            const text = await waitForRunResult({
               apiKey,
               agentId: claimed.agentId,
               runId,
               json,
               onDelta,
             });
+            keepAgent(claimed.agentId, 2);
+            return text;
           } catch (_) {
-            forgetSession(sessionKey);
+            // Same as above.
           }
         }
       }
+      archiveAgent(apiKey, claimed.agentId);
     }
 
     const created = await createAgent({
@@ -1013,14 +991,20 @@ exports.completeCursorAgent = async ({
       throw error;
     }
 
-    const { agentId, text } = await waitCreatedRun({
-      apiKey,
-      created,
-      json,
-      onDelta,
-    });
-    rememberSession(sessionKey, agentId, 1);
-    return text;
+    try {
+      const { agentId, text } = await waitCreatedRun({
+        apiKey,
+        created,
+        json,
+        onDelta,
+      });
+      keepAgent(agentId, 1);
+      return text;
+    } catch (error) {
+      const agentId = agentIdFrom(created.data || {});
+      if (agentId) archiveAgent(apiKey, agentId);
+      throw error;
+    }
   });
 };
 

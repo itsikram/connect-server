@@ -1,6 +1,6 @@
 const { prisma, isValidId } = require('../utils/db');
 const recommendations = require('../services/recommendationService');
-const { audienceLists, audienceWhere, publicWhere } = require('../services/contentShape');
+const { audienceLists, audienceWhere, publicWhere, visibleWhere, hideClosedParents } = require('../services/contentShape');
 const feedService = require('../services/feed/feedService');
 const watchFeedService = require('../services/feed/watchFeedService');
 const feedback = require('../services/feed/feedbackStore');
@@ -9,8 +9,9 @@ const { loadTaste, forgetTaste } = require('../services/feed/viewerContext');
 const { topicList, topicLabel } = require('../services/feed/topics');
 const { withoutOfficial } = require('../utils/officialConnect');
 
-const pageOf = (query) => Math.max(Number(query.page) || 1, 1);
-const limitOf = (query) => Math.min(Math.max(Number(query.limit) || 10, 1), 40);
+// Whole numbers only: every page is kept in memory for a moment under its number
+const pageOf = (query) => Math.min(Math.max(parseInt(query.page, 10) || 1, 1), 100000);
+const limitOf = (query) => Math.min(Math.max(parseInt(query.limit, 10) || 10, 1), 40);
 const visitOf = (query) => {
     const visit = typeof query.visit === 'string' ? query.visit : '';
     return /^[A-Za-z0-9_-]{6,24}$/.test(visit) ? visit : undefined;
@@ -28,7 +29,8 @@ const plainFeedPage = async (req, lists) => {
         fallbackFilter: publicWhere(lists),
         context: { profileId: req.profile._id, connects: await withoutOfficial(lists.connects) },
     });
-    return { posts: result.items, hasMore: result.hasMore, coldStart: false, fallback: true };
+    const posts = await hideClosedParents(result.items, await visibleWhere(req.profile, lists));
+    return { posts, hasMore: result.hasMore, coldStart: false, fallback: true };
 };
 
 // At most one log line a minute, however many requests fail.
@@ -123,7 +125,7 @@ exports.postFeedback = async (req, res, next) => {
         const me = String(req.profile._id);
         const action = String(req.body?.action || '');
         const isSnooze = action === 'snooze' || action === 'unsnooze';
-        if (!isSnooze && !(action in POST_ACTIONS)) {
+        if (!isSnooze && !Object.hasOwn(POST_ACTIONS, action)) {
             return res.status(400).json({ message: 'Unknown feed action' });
         }
 

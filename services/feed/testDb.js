@@ -120,10 +120,11 @@ const useDb = (data = {}) => {
     const profiles = rowsOf('profiles');
     const reacts = rowsOf('reacts');
     const shares = rowsOf('shares');
+    const posts = rowsOf('posts');
     const fullPost = (post) => ({
         ...post,
         authorDoc: withId(profiles.find((profile) => profile.id === post.author) || null),
-        parentPostDoc: null,
+        parentPostDoc: withId(posts.find((other) => other.id === post.parentPost) || null),
         reacts: reacts.filter((row) => row.post === post.id).map((row) => ({ id: row.id, profile: row.profile, type: row.type })),
         shares: shares.filter((row) => row.post === post.id).map((row) => ({ id: row.id, profile: row.profile })),
         mentions: [],
@@ -145,7 +146,7 @@ const useDb = (data = {}) => {
     };
     const tables = {
         profile: table(profiles),
-        post: table(rowsOf('posts'), { decorate: fullPost }),
+        post: table(posts, { decorate: fullPost }),
         postReact: table(reacts),
         comment: table(rowsOf('comments')),
         postShare: table(shares),

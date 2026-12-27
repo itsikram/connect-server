@@ -1,4 +1,6 @@
 const { prisma } = require('../utils/db');
+const { isBlockedBetween } = require('../utils/blocks');
+const { createLimit } = require('../utils/limits');
 
 // Walkie-talkie: push-to-talk voice between two connects.
 //
@@ -57,6 +59,7 @@ const { prisma } = require('../utils/db');
 const FLOOR_MAX_MS = Number(process.env.WALKIE_FLOOR_MAX_MS) || 60000;
 const INVITE_REPEAT_MS = Number(process.env.WALKIE_INVITE_REPEAT_MS) || 15000;
 const PUSH_REPEAT_MS = Number(process.env.WALKIE_PUSH_REPEAT_MS) || 60000;
+const RINGS_PER_MINUTE = Number(process.env.WALKIE_RINGS_PER_MINUTE) || 10;
 const MAX_ID_LENGTH = 64;
 const MAX_SIGNAL_BYTES = 16 * 1024;
 const MAX_AUDIO_CHARS = 12 * 1024; // ~120 ms of 16 kHz mu-law, base64
@@ -67,6 +70,11 @@ const EARLY_MAX_AGE_MS = Number(process.env.WALKIE_EARLY_MAX_AGE_MS) || 20000;
 // channel -> { id, pair: [a, b], members: Map<socketId, profileId>, holder, holderTimer, lastInvite, lastPush,
 //              relayOnly: Set<socketId>, left: Set<profileId>, early: [{ from, profileId, seq, data, at }] }
 const channels = new Map();
+
+// INVITE_REPEAT_MS counts within one session. These go on when somebody closes
+// and opens the channel again and again: at one person, and at all together.
+const ringsAtOne = createLimit({ windowMs: 60 * 1000, max: RINGS_PER_MINUTE });
+const ringsAtAll = createLimit({ windowMs: 60 * 1000, max: 3 * RINGS_PER_MINUTE });
 
 const joinStore = () => require('../utils/walkieJoinStore');
 // Looking at Connect on some device: the invite reaches them there, no push.
@@ -105,25 +113,17 @@ function iceServers() {
     return list;
 }
 
-async function areConnects(me, peer) {
-    try {
-        const [connects, blocks] = await Promise.all([
-            prisma.profileConnect.count({ where: { profile: String(me), connect: String(peer) } }),
-            // Blocking someone keeps the connection, but must close the line.
-            prisma.block.count({
-                where: {
-                    OR: [
-                        { profile: String(me), blocked: String(peer) },
-                        { profile: String(peer), blocked: String(me) },
-                    ],
-                },
-            }),
-        ]);
-        return connects > 0 && blocks === 0;
-    } catch (_) {
-        return false;
-    }
+/** Throws when the database can't tell. */
+async function mayTalk(me, peer) {
+    const [connects, blocked] = await Promise.all([
+        prisma.profileConnect.count({ where: { profile: String(me), connect: String(peer) } }),
+        // Blocking someone keeps the connection, but must close the line.
+        isBlockedBetween(me, peer),
+    ]);
+    return connects > 0 && !blocked;
 }
+
+const areConnects = (me, peer) => mayTalk(me, peer).catch(() => false);
 
 async function profileCard(id) {
     try {
@@ -202,6 +202,7 @@ async function invite(io, channel, from) {
     const now = Date.now();
     if (now - (channel.lastInvite || 0) < INVITE_REPEAT_MS) return;
     channel.lastInvite = now;
+    if (!ringsAtOne(`${from}:${peer}`) || !ringsAtAll(String(from))) return;
     const [card, autoJoin] = await Promise.all([profileCard(from), autoJoinFor(channel, peer, from)]);
     if (channels.get(channel.id) !== channel || peerPresent(channel, peer)) return;
     io.to(peer).emit('walkie:invite', {
@@ -243,6 +244,26 @@ function leave(io, socket, chose) {
     }
 }
 
+const NOT_CONNECTED = 'You can only use walkie-talkie with your connects.';
+
+/** Ends a session of two people who are no longer connects, or of whom one blocked the other. */
+function closeChannel(io, channel) {
+    if (channels.get(channel.id) !== channel) return;
+    channels.delete(channel.id);
+    if (channel.holderTimer) clearTimeout(channel.holderTimer);
+    const members = [...channel.members];
+    for (const [socketId, profileId] of members) {
+        const socket = io.sockets.sockets.get(socketId);
+        if (socket) socket.data.walkieChannel = null;
+        // The voice goes from device to device: each one drops its links to the others.
+        emitToMembers(io, channel, 'walkie:peer-left', { channel: channel.id, socketId, profileId }, socketId);
+        io.to(socketId).emit('walkie:error', { code: 'not_connected', message: NOT_CONNECTED });
+    }
+    for (const person of channel.pair) {
+        if (!peerPresent(channel, person)) io.to(person).emit('walkie:invite-cancel', { channel: channel.id, from: otherOf(channel, person) });
+    }
+}
+
 module.exports = function walkieSocket(io, socket, profileId) {
     const me = String(profileId);
     const fail = (code, message) => socket.emit('walkie:error', { code, message });
@@ -260,8 +281,8 @@ module.exports = function walkieSocket(io, socket, profileId) {
     for (const channel of channels.values()) {
         if (!channel.pair.includes(me) || !channel.members.size || peerPresent(channel, me)) continue;
         const from = otherOf(channel, me);
-        Promise.all([profileCard(from), autoJoinFor(channel, me, from)]).then(([card, autoJoin]) => {
-            if (channels.get(channel.id) !== channel || peerPresent(channel, me)) return;
+        Promise.all([profileCard(from), autoJoinFor(channel, me, from), areConnects(me, from)]).then(([card, autoJoin, allowed]) => {
+            if (!allowed || channels.get(channel.id) !== channel || peerPresent(channel, me)) return;
             socket.emit('walkie:invite', {
                 channel: channel.id, from, fromName: card?.fullName || 'Someone', fromProfilePic: card?.profilePic || '', autoJoin,
             });
@@ -279,7 +300,7 @@ module.exports = function walkieSocket(io, socket, profileId) {
         // channel as a ghost after a quick open and close.
         const attempt = nextAttempt();
         if (!(await areConnects(me, peer))) {
-            if (socket.data.walkieAttempt === attempt) fail('not_connected', 'You can only use walkie-talkie with your connects.');
+            if (socket.data.walkieAttempt === attempt) fail('not_connected', NOT_CONNECTED);
             return;
         }
         const isAuto = auto === true;
@@ -390,8 +411,15 @@ module.exports = function walkieSocket(io, socket, profileId) {
                 return;
             }
             setFloor(io, channel, socket.id);
-            // Nobody on the other side yet: knock again.
-            if (!peerPresent(channel, otherOf(channel, me))) invite(io, channel, me);
+            // The first words can't wait for the database, so the floor is given
+            // at once. When it can't tell, the next press asks again.
+            const peer = otherOf(channel, me);
+            mayTalk(me, peer).then((allowed) => {
+                if (!allowed) return closeChannel(io, channel);
+                // Nobody on the other side yet: knock again.
+                if (channels.get(channel.id) === channel && !peerPresent(channel, peer)) return invite(io, channel, me);
+                return undefined;
+            }).catch(() => {});
         } else if (channel.holder === socket.id) {
             setFloor(io, channel, null);
         }

@@ -1,15 +1,23 @@
 const router = require("express").Router();
 const isAuth = require("../middlewares/isAuth");
 const fitness = require("../controllers/fitnessController");
+const { rateLimit, byProfile } = require("../middlewares/rateLimit");
 const multer = require("multer");
 
 const imageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024 },
+  limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 10, fieldSize: 16 * 1024 },
   fileFilter: (_req, file, callback) => {
     callback(null, /^image\/(jpeg|png|webp|heic)$/i.test(file.mimetype));
   },
 });
+
+// Every answer costs money at the AI provider, and all people share its limit.
+// Normal use is a few questions and meals a day.
+const aiLimit = [
+  rateLimit({ windowMs: 60 * 1000, limits: [{ max: 20, key: byProfile }], message: "That was a lot at once." }),
+  rateLimit({ windowMs: 24 * 60 * 60 * 1000, limits: [{ max: 200, key: byProfile }], message: "You have used the fitness AI a lot today." }),
+];
 
 router.use(isAuth);
 router.get("/profile", fitness.getProfile);
@@ -17,12 +25,12 @@ router.put("/profile", fitness.saveProfile);
 router.post("/profile", fitness.saveProfile);
 router.delete("/reset", fitness.resetFitness);
 router.get("/dashboard", fitness.dashboard);
-router.post("/coach", fitness.coach);
-router.get("/recommendations", fitness.recommendations);
+router.post("/coach", aiLimit, fitness.coach);
+router.get("/recommendations", aiLimit, fitness.recommendations);
 router.get("/meals", fitness.listMeals);
 router.get("/meals/recent", fitness.recentMeals);
-router.post("/meals/analyze", imageUpload.single("image"), fitness.analyzeMeal);
-router.post("/analyze-food", imageUpload.single("image"), fitness.analyzeMeal);
+router.post("/meals/analyze", aiLimit, imageUpload.single("image"), fitness.analyzeMeal);
+router.post("/analyze-food", aiLimit, imageUpload.single("image"), fitness.analyzeMeal);
 router.post("/meals", fitness.createMeal);
 router.get("/meals/:id", fitness.getMeal);
 router.put("/meals/:id", fitness.updateMeal);

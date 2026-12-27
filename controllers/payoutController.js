@@ -1,6 +1,8 @@
 const { prisma, toId, isDuplicate } = require("../utils/db");
 
 const getUserId = (req) => toId(req.profile?.user?._id || req.profile?.user || req.profile?._id);
+const httpError = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+const isFilled = (value, max) => typeof value === "string" && value.trim() !== "" && value.trim().length <= max;
 const getSettings = async () => {
   const settings = await prisma.monetizationSettings.findUnique({ where: { singletonKey: "default" } });
   return {
@@ -15,6 +17,9 @@ exports.listPayoutRequests = async (req, res, next) => {
     const requests = await prisma.payoutRequest.findMany({
       where: { userId: getUserId(req) },
       orderBy: { createdAt: "desc" },
+      take: 200,
+      // Which administrator looked at it is not for the user.
+      omit: { auditLog: true, reviewedByAdminId: true },
     });
     return res.json({ success: true, requests });
   } catch (error) {
@@ -28,10 +33,8 @@ exports.createPayoutRequest = async (req, res, next) => {
   if (!["mobile_recharge", "bkash", "nagad"].includes(method)) {
     return res.status(400).json({ success: false, message: "Choose mobile recharge, bKash, or Nagad." });
   }
-  if (!Number.isInteger(amountCoins) || amountCoins < 1 ||
-      typeof payoutAddress !== "string" || !payoutAddress.trim() ||
-      typeof recipientName !== "string" || !recipientName.trim() ||
-      typeof phoneNumber !== "string" || !phoneNumber.trim()) {
+  if (!Number.isInteger(amountCoins) || amountCoins < 1 || amountCoins > 1000000000 ||
+      !isFilled(payoutAddress, 120) || !isFilled(recipientName, 120) || !isFilled(phoneNumber, 30)) {
     return res.status(400).json({ success: false, message: "Valid payout details and a whole coin amount are required." });
   }
 
@@ -41,21 +44,17 @@ exports.createPayoutRequest = async (req, res, next) => {
       return res.status(400).json({ success: false, message: `Minimum payout is ${settings.minimumCoins} coins.` });
     }
     const userId = getUserId(req);
-    const pending = await prisma.payoutRequest.count({ where: { userId, status: "pending" } });
-    if (pending >= 3) {
-      return res.status(429).json({ success: false, message: "You can have at most 3 pending payout requests." });
-    }
-    // Atomic reservation: only succeeds while withdrawable earnings cover the amount.
-    const reserved = await prisma.$executeRaw`
-      UPDATE users
-      SET payoutReservedCoins = payoutReservedCoins + ${amountCoins}, updatedAt = NOW(3)
-      WHERE id = ${userId} AND creatorEarningsCoins - payoutReservedCoins >= ${amountCoins}`;
-    if (!reserved) {
-      return res.status(400).json({ success: false, message: "You do not have enough withdrawable earnings." });
-    }
-
-    try {
-      const request = await prisma.payoutRequest.create({
+    const request = await prisma.$transaction(async (tx) => {
+      // Atomic reservation: only succeeds while withdrawable earnings cover the
+      // amount. It also makes a second request of this person wait here.
+      const reserved = await tx.$executeRaw`
+        UPDATE users
+        SET payoutReservedCoins = payoutReservedCoins + ${amountCoins}, updatedAt = ${new Date()}
+        WHERE id = ${userId} AND creatorEarningsCoins - payoutReservedCoins >= ${amountCoins}`;
+      if (!reserved) throw httpError(400, "You do not have enough withdrawable earnings.");
+      const pending = await tx.payoutRequest.count({ where: { userId, status: "pending" } });
+      if (pending >= 3) throw httpError(429, "You can have at most 3 pending payout requests.");
+      return tx.payoutRequest.create({
         data: {
           userId,
           method,
@@ -68,15 +67,10 @@ exports.createPayoutRequest = async (req, res, next) => {
           auditLog: [],
         },
       });
-      return res.status(201).json({ success: true, request });
-    } catch (error) {
-      await prisma.user.updateMany({
-        where: { id: userId },
-        data: { payoutReservedCoins: { decrement: amountCoins } },
-      });
-      throw error;
-    }
+    });
+    return res.status(201).json({ success: true, request });
   } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
     return next(error);
   }
 };

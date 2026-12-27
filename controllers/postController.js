@@ -1,8 +1,9 @@
-const { prisma, isValidId, toId, sameId } = require('../utils/db')
+const { prisma, isValidId, toId, sameId, jsonArray } = require('../utils/db')
 const { rankPosts } = require('../utils/feedRanking')
 const { invalidateFeed } = require('../services/feed/feedService')
 const { enqueueCategorization } = require('../services/contentCategorizationQueue')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
+const { ownMediaUrl } = require('../utils/googleDrive')
 const { readMediaUrl, readGallery, readAudience, isAudience, readText } = require('../utils/postInput')
 const {
     profileArgs,
@@ -12,20 +13,23 @@ const {
     shapeComment,
     audienceLists,
     audienceWhere,
-    publicWhere,
+    visibleWhere,
+    canOpen,
+    hideClosedParents,
+    TOO_LONG,
+    isStorableText,
     deleteCommentsWhere,
     removeContent,
 } = require('../services/contentShape')
 
-// Posts `viewer` may see under the feed's audience rules (public only when
-// signed out); authors always see their own, including Connects-only ones.
-const visibleWhere = async (viewer) => {
-    if (!viewer?._id) return publicWhere(await audienceLists())
-    const viewerId = toId(viewer._id)
-    return { OR: [{ author: viewerId }, audienceWhere(viewerId, await audienceLists(viewer))] }
-}
-
-const mentionTokenPattern = /@\[[^\]]+\]\(([a-f\d]{24})\)/gi
+// Names are at most 191 characters. Without the limit and without "[" inside a
+// name, a text of thousands of "@[" is searched again from every one of them.
+const mentionTokenPattern = /@\[[^\]\[]{1,200}\]\(([a-f\d]{24})\)/gi
+// Far more than anybody tags in one post
+const MAX_MENTIONS = 100
+const MAX_HASHTAGS = 100
+const MAX_GALLERY = 500
+const NOT_UPLOADED = 'The photo or video did not finish uploading. Please add it again.'
 const hashtagPattern = /(^|[^\p{L}\p{N}_])#([\p{L}\p{N}_]{1,50})/gu
 
 const extractPostTags = async (caption) => {
@@ -47,13 +51,26 @@ const extractPostTags = async (caption) => {
     const usernames = []
     const usernamePattern = /(^|[^\p{L}\p{N}_])@([a-zA-Z0-9_.-]{3,50})/gu
     let usernameMatch
-    while ((usernameMatch = usernamePattern.exec(text))) usernames.push(usernameMatch[2])
+    while ((usernameMatch = usernamePattern.exec(text)) && usernames.length < MAX_MENTIONS) usernames.push(usernameMatch[2])
     if (usernames.length) {
         const profiles = await prisma.profile.findMany({ where: { username: { in: usernames } }, select: { id: true } })
         profiles.forEach((profile) => mentionIds.add(String(profile.id)))
     }
 
-    return { hashtags: [...hashtags], mentions: [...mentionIds] }
+    return { hashtags: [...hashtags].slice(0, MAX_HASHTAGS), mentions: [...mentionIds].slice(0, MAX_MENTIONS) }
+}
+exports.extractPostTags = extractPostTags // for its test
+
+/**
+ * The post's pictures as they may be stored, or null when one of them is not a
+ * file of this app. What the post already has may stay: an edit screen sends it
+ * back as it was stored, also from before addresses were checked.
+ */
+const ownPictures = async (req, urls, stored = []) => {
+    if (urls.length > MAX_GALLERY) return null
+    const kept = new Set(stored)
+    const own = await Promise.all(urls.map((url) => (kept.has(url) ? url : ownMediaUrl(url, req))))
+    return own.every(Boolean) ? own : null
 }
 
 // Mentions live in a join table; keep only ids that point at a profile.
@@ -85,15 +102,22 @@ const fullPostInclude = (extra = {}) => postInclude({
     ...extra,
 })
 
-const findFullPost = async (id, extra) => shapePost(await prisma.post.findUnique({ where: { id }, include: fullPostInclude(extra) }))
+/** The whole post as `viewer` may see it. */
+const findFullPost = async (id, viewer, extra) => {
+    const post = shapePost(await prisma.post.findUnique({ where: { id }, include: fullPostInclude(extra) }))
+    return post && (await hideClosedParents([post], await visibleWhere(viewer)))[0]
+}
 
 
 exports.createPost = async (req, res, next) => {
     try {
         let profileId = toId(req.profile._id)
         const body = req.body || {}
+        if (!isStorableText(body.caption) || !isStorableText(body.location)) {
+            return res.status(400).json({ message: TOO_LONG })
+        }
         let caption = readText(body.caption)
-        let feelings = readText(body.feelings).trim()
+        let feelings = readText(body.feelings).trim().slice(0, 191)
         let location = readText(body.location).trim()
         // Anything but 1, 2 or 3 is saved as Only Me, never wider than asked.
         let audience = readAudience(body.audience)
@@ -108,20 +132,23 @@ exports.createPost = async (req, res, next) => {
         const sentSpinner = typeof body.photos === 'string' && /\/assets\/images\/loading\.gif$/.test(body.photos.trim())
         const photo = readMediaUrl(sentSpinner && gallery.length ? '' : body.photos)
         if (photo.invalid) {
-            return res.status(400).json({ message: 'The photo or video did not finish uploading. Please add it again.' })
+            return res.status(400).json({ message: NOT_UPLOADED })
         }
         let thumbnail_url = photo.url
         if (sentSpinner && !thumbnail_url && gallery.length) thumbnail_url = gallery.shift()
         if (!caption && !thumbnail_url && !gallery.length && !feelings && !location) {
             return res.status(400).json({ message: 'Write something or add a photo or video first.' })
         }
+        const pictures = await ownPictures(req, [...(thumbnail_url ? [thumbnail_url] : []), ...gallery])
+        if (!pictures) return res.status(400).json({ message: NOT_UPLOADED })
+        if (thumbnail_url) thumbnail_url = pictures.shift()
         const { hashtags, mentions } = await extractPostTags(caption)
 
         const savedData = await prisma.post.create({
             data: {
                 caption,
                 photos: thumbnail_url,
-                gallery,
+                gallery: pictures,
                 author: profileId,
                 feelings,
                 location,
@@ -134,7 +161,7 @@ exports.createPost = async (req, res, next) => {
         // Their next look at the feed ranks again, so the new post is in it.
         invalidateFeed(profileId)
 
-        const getPost = await findFullPost(savedData.id, { parent: false })
+        const getPost = await findFullPost(savedData.id, req.profile, { parent: false })
         res.status(200).json({
             message: 'Post Created Successfully',
             post: getPost
@@ -164,7 +191,7 @@ exports.deletePost = async (req, res, next) => {
             return res.status(403).json({ message: 'You can only delete your own posts' })
         }
 
-        const { comments, replies, commentIds } = await deleteCommentsWhere({ post: deletePost.id })
+        const { attachments, commentIds } = await deleteCommentsWhere({ post: deletePost.id })
         await removeContent('post', deletePost.id)
         await prisma.$transaction([
             prisma.cmntReply.deleteMany({ where: { parent: { in: commentIds } } }),
@@ -173,9 +200,8 @@ exports.deletePost = async (req, res, next) => {
         await deleteCloudinaryResources([
             deletePost.photos,
             ...(Array.isArray(deletePost.gallery) ? deletePost.gallery : []),
-            ...comments.map((comment) => comment.attachment),
-            ...replies.map((reply) => reply.attachment),
-        ])
+            ...attachments,
+        ], { owner: deletePost.author, since: deletePost.createdAt })
         return res.status(200).json({
             message: 'Post Deleted Successfully'
         })
@@ -189,8 +215,20 @@ exports.sharePost = async (req, res, next) => {
         let profileId = toId(req.profile._id)
         let postId = req.body.postId
         let caption = req.body.caption
-        let thePost = isValidId(postId) ? await prisma.post.findUnique({ where: { id: String(postId) } }) : null
-        if (!thePost) return res.status(400).json({ message: 'Post Shared Failed' })
+        if (!isStorableText(caption)) return res.status(400).json({ message: TOO_LONG })
+        // A post this person may not open answers like a missing one.
+        let thePost = await canOpen('post', postId, req.profile) ? await prisma.post.findUnique({ where: { id: postId } }) : null
+        if (!thePost) return res.status(404).json({ message: 'Post not found' })
+        // A share carries the text and pictures on to other people, so of
+        // somebody else's posts only those that everybody can see anyway.
+        if (!sameId(thePost.author, profileId)) {
+            const everybody = await visibleWhere()
+            if (!(await prisma.post.count({ where: { AND: [{ id: postId }, everybody] } }))) {
+                return res.status(403).json({ message: 'Only public posts can be shared.' })
+            }
+            // A share of a share: its pictures are only public while the original is
+            thePost = (await hideClosedParents([thePost], everybody))[0]
+        }
         const { hashtags, mentions } = await extractPostTags(caption)
 
         const savedPost = await prisma.post.create({
@@ -209,7 +247,7 @@ exports.sharePost = async (req, res, next) => {
 
         if (savedPost) {
             await prisma.postShare.create({ data: { post: thePost.id, profile: profileId } })
-            const getPost = await findFullPost(savedPost.id)
+            const getPost = await findFullPost(savedPost.id, req.profile)
             return res.status(200).json({ message: 'Post Shared Succesfully', post: getPost })
         }
 
@@ -233,13 +271,16 @@ exports.getMyPosts = async (req, res, next) => {
 
 
         if (!isValidId(profile_id)) return res.json().status(400)
+        const visible = await visibleWhere(req.profile)
         const posts = await prisma.post.findMany({
-            where: { AND: [{ author: toId(profile_id) }, await visibleWhere(req.profile)] },
+            where: { AND: [{ author: String(profile_id) }, visible] },
             include: fullPostInclude(),
             orderBy: { createdAt: 'desc' },
+            // The profile page has no pages: more than anybody wrote so far
+            take: 1000,
         })
 
-        res.status(200).json(posts.map(shapePost))
+        res.status(200).json(await hideClosedParents(posts.map(shapePost), visible))
 
     } catch (error) {
         next(error)
@@ -257,15 +298,15 @@ exports.getSinglePost = async (req, res, next) => {
         postId = String(postId)
 
         // A post the viewer may not see answers like a missing one.
-        const visible = await prisma.post.count({ where: { AND: [{ id: postId }, await visibleWhere(req.profile)] } })
-        const post = visible ? await findFullPost(postId, {
+        const post = await canOpen('post', postId, req.profile) ? await findFullPost(postId, req.profile, {
             viewers: { select: { id: true, fullName: true, displayName: true, profilePic: true, username: true, isActive: true } },
         }) : null
 
         if (!post) {
             return res.status(404).json({ message: 'Post not found' })
         }
-        return res.status(200).json(post)
+        // Who looked at it is not for visitors from outside
+        return res.status(200).json(req.profile?._id ? post : { ...post, viewers: [] })
 
     } catch (error) {
         next(error)
@@ -275,16 +316,30 @@ exports.getSinglePost = async (req, res, next) => {
 exports.updatePost = async (req, res, next) => {
     let { postId, caption, feelings, location, photos, audience, gallery } = req.body
     try {
-        const existing = isValidId(postId) ? await prisma.post.findUnique({ where: { id: String(postId) }, select: { id: true, author: true, photos: true } }) : null
+        const existing = isValidId(postId) ? await prisma.post.findUnique({ where: { id: String(postId) }, select: { id: true, author: true, photos: true, gallery: true, type: true, parentPost: true } }) : null
         if (!existing) {
             return res.status(404).json({ message: 'Post not found' })
         }
         if (!sameId(existing.author, req.profile._id)) {
             return res.status(403).json({ message: 'You can only edit your own posts' })
         }
+        if (![caption, feelings, location].every(isStorableText)) {
+            return res.status(400).json({ message: TOO_LONG })
+        }
+
+        // A share comes without its pictures while the original is closed to
+        // the sharer. The app's edit screen sends that back; they stay stored.
+        const noGallery = gallery !== undefined && readGallery(gallery)?.length === 0
+        const isShare = existing.parentPost || existing.type === 'shareWatch'
+        if (isShare && ((photos !== undefined && !photos) || noGallery)) {
+            const shown = await findFullPost(existing.id, req.profile)
+            if (existing.photos && !shown?.photos && !photos) photos = undefined
+            if (jsonArray(existing.gallery).length && !shown?.gallery?.length && noGallery) gallery = undefined
+        }
 
         let updateData = {}
         let mentions = null
+        const storedPictures = [existing.photos, ...jsonArray(existing.gallery)]
 
         if (caption !== undefined) {
             updateData.caption = caption
@@ -294,7 +349,7 @@ exports.updatePost = async (req, res, next) => {
         }
 
         if (feelings !== undefined) {
-            updateData.feelings = feelings
+            updateData.feelings = feelings && feelings.slice(0, 191)
         }
 
         if (location !== undefined) {
@@ -306,9 +361,13 @@ exports.updatePost = async (req, res, next) => {
             // An edit screen sends the picture back as it was stored; only a
             // changed value has to be a web address.
             if (photo.invalid && photos !== existing.photos) {
-                return res.status(400).json({ message: 'The photo or video did not finish uploading. Please add it again.' })
+                return res.status(400).json({ message: NOT_UPLOADED })
             }
-            if (!photo.invalid) updateData.photos = photo.url
+            if (!photo.invalid) {
+                const own = await ownPictures(req, photo.url ? [photo.url] : [], storedPictures)
+                if (!own) return res.status(400).json({ message: NOT_UPLOADED })
+                updateData.photos = own[0] || null
+            }
         }
 
         if (gallery !== undefined) {
@@ -317,7 +376,8 @@ exports.updatePost = async (req, res, next) => {
                 return res.status(400).json({ message: 'Gallery must be an array of image URLs' })
             }
 
-            updateData.gallery = gallery
+            updateData.gallery = await ownPictures(req, gallery, storedPictures)
+            if (!updateData.gallery) return res.status(400).json({ message: NOT_UPLOADED })
         }
 
         if (audience !== undefined) {
@@ -332,7 +392,7 @@ exports.updatePost = async (req, res, next) => {
         enqueueCategorization(existing.id, 'post')
         invalidateFeed(req.profile._id)
 
-        const populatedPost = await findFullPost(existing.id)
+        const populatedPost = await findFullPost(existing.id, req.profile)
 
         res.status(200).json({
             message: 'Post Updated Successfully',
@@ -371,7 +431,7 @@ exports.getNewsFeed = async (req, res, next) => {
             include: postInclude({
                 author: authorLite,
                 parent: authorLite,
-                parentSelect: ['caption', 'photos', 'type', 'createdAt'],
+                parentSelect: ['caption', 'photos', 'type', 'location', 'createdAt', 'parentPost'],
             }),
             orderBy: { createdAt: 'desc' },
             take: RANK_WINDOW,
@@ -382,7 +442,7 @@ exports.getNewsFeed = async (req, res, next) => {
             currentUserId: String(currentUserId),
         })
         const start = (pageNumber - 1) * limit
-        const pagePosts = ranked.slice(start, start + limit)
+        const pagePosts = await hideClosedParents(ranked.slice(start, start + limit), await visibleWhere(profile, lists))
 
         // populate comments (author + replies) for the page only, as before
         const pageIds = pagePosts.map((post) => post._id)

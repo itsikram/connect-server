@@ -21,7 +21,11 @@
 //       `messageIds` with every id marked in that conversation
 //   allMessagesSeen   { receiverId, senderIds, connectId, count, seenAt }
 //       to the reader's own devices after markAllSeen, to clear unread badges
+//
+// Someone who is blocked (either way) is not told: their messages stay "sent",
+// and reading an old one is only told to the reader's own devices.
 const { prisma, isValidId } = require("./db");
+const { blockedIds } = require("./chatRules");
 
 // Rows handled per query; the loops below page through larger backlogs.
 const BATCH_SIZE = 500;
@@ -89,7 +93,9 @@ async function markDelivered(io, { receiverId, messageIds } = {}) {
   const result = { count: 0, messageIds: [] };
   if (!isValidId(me)) return result;
 
+  const blocked = [...(await blockedIds(me))];
   const where = { receiverId: me, isSeen: false, isDelivered: false };
+  if (blocked.length) where.senderId = { notIn: blocked };
   if (messageIds !== undefined) {
     const ids = uniqueIds(messageIds).slice(0, BATCH_SIZE);
     if (!ids.length) return result;
@@ -228,11 +234,12 @@ async function markAllSeen(io, { receiverId, connectId } = {}) {
   result.seenAt = seenAt;
   if (!io || typeof io.to !== "function") return result;
 
+  const blocked = await blockedIds(me);
   for (const [senderId, entry] of conversations) {
     const room = entry.room || roomOf(senderId, me);
     // Same shape as POST /message/seen. Clients mark this message and every
     // earlier one from the same sender, so older clients stay in step too.
-    io.to([room, senderId, me]).emit("messageSeen", {
+    io.to(blocked.has(senderId) ? [me] : [room, senderId, me]).emit("messageSeen", {
       messageId: String(entry.latest.id),
       _id: String(entry.latest.id),
       room,

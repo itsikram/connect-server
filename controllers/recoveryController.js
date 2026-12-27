@@ -57,11 +57,18 @@ const {
 } = require("../utils/recoveryCalculations");
 const { detectCrisis, maxRisk } = require("../utils/recoveryCrisis");
 const { decryptJson, decryptText, encryptJson, encryptText } = require("../utils/recoveryCrypto");
+const { createLimit } = require("../utils/limits");
 
 // Recovery data is sensitive: handlers never log request bodies, notes or AI text.
 const AI_WINDOW_MS = 10 * 60 * 1000;
 const AI_CALLS_PER_WINDOW = 40;
 const SUMMARY_EVERY_MESSAGES = 12;
+// The most one person can store or read at once. Normal use is a few cravings
+// a day, a slip now and then and some dozens of messages on a bad day.
+const MAX_CRAVINGS = 20000;
+const MAX_LAPSES = 3000;
+const MAX_MESSAGES_A_DAY = 500;
+const MAX_EXPORT = 10000;
 const CRISIS_HELPLINE_KEYS = ["emergency", "kaan_pete_roi", "shastho_batayon"];
 
 // ---------------------------------------------------------------------------
@@ -520,6 +527,7 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
     aiCalls.set(key, recent);
     return allowed;
   };
+  const mayWrite = createLimit({ windowMs: DAY_MS, max: MAX_MESSAGES_A_DAY });
   const aiFor = (profile, userId) => (profile?.settings?.aiEnabled === false || !allowAi(userId) ? offlineAi : ai);
 
   const loadProfile = (userId) => RecoveryProfile.findOne({ user: userId }).lean();
@@ -874,6 +882,7 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
       let at = toDate(body.at) || now;
       if (at.getTime() > now.getTime() + 5 * 60 * 1000) at = now;
       if (at.getTime() < now.getTime() - 30 * DAY_MS) return badRequest(res, "This craving is too old to log");
+      if ((await RecoveryCraving.countDocuments({ user: userId })) >= MAX_CRAVINGS) return badRequest(res, "Your craving diary is full");
       const tracked = profile.substances.map((substance) => substance.key);
       const primary = (profile.substances.find((substance) => substance.primary) || profile.substances[0]).key;
       const outcome = ["resisted", "used", "unsure"].includes(body.outcome) ? body.outcome : "unsure";
@@ -900,7 +909,7 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
         throw error;
       }
       const pointsEarned = POINTS.sos_done + (outcome === "resisted" ? POINTS.craving_resisted : 0);
-      const recent = await RecoveryCraving.find({ user: userId, at: { $gte: new Date(now.getTime() - 60 * DAY_MS) } }).lean();
+      const recent = await RecoveryCraving.find({ user: userId, at: { $gte: new Date(now.getTime() - 60 * DAY_MS) } }).sort({ at: -1 }).limit(1000).lean();
       await RecoveryProfile.updateOne({ user: userId }, { $inc: { points: pointsEarned }, $set: { riskHours: riskHours(recent, profile.timezone) } });
       const newBadges = await grantBadges(userId, profile, earnedBadgeKeys({ ...(await counts(userId)) }), now);
       return res.json({ success: true, duplicate: false, craving: toClientCraving(created), pointsEarned, newBadges: badgeView(newBadges, lang) });
@@ -945,6 +954,7 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
           return badRequest(res, "Choose a new quit date within the next 30 days");
         }
       }
+      if ((await RecoveryLapse.countDocuments({ user: userId })) >= MAX_LAPSES) return badRequest(res, "Your list of slips is full");
       const context = clip(body.context, 1500);
       const trigger = TRIGGER_KEYS.includes(body.trigger) ? body.trigger : "";
       const amount = toNumber(body.amount, 0, 1000, 0);
@@ -1006,6 +1016,10 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
         });
       }
       const detected = detectCrisis(message);
+      // Somebody in danger always gets an answer.
+      if (!mayWrite(String(userId)) && detected.level !== "crisis") {
+        return res.status(429).json({ success: false, message: "You have written a lot today. Please go on tomorrow, or talk to somebody you trust." });
+      }
       const aiMode = detected.level === "crisis" ? "crisis" : mode;
       const [activity, history] = await Promise.all([loadActivity(userId, profile, now), loadHistory(userId, 10)]);
       const reply = await aiFor(profile, userId).coachReply({
@@ -1067,9 +1081,9 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
       const lang = resolveLang(req, profile);
       const [checkins, cravings, lapses, messages] = await Promise.all([
         RecoveryCheckIn.find({ user: userId }).sort({ day: -1 }).lean(),
-        RecoveryCraving.find({ user: userId }).sort({ at: -1 }).lean(),
+        RecoveryCraving.find({ user: userId }).sort({ at: -1 }).limit(MAX_EXPORT).lean(),
         RecoveryLapse.find({ user: userId }).sort({ at: -1 }).lean(),
-        RecoveryChatMessage.find({ user: userId }).sort({ createdAt: 1 }).lean(),
+        RecoveryChatMessage.find({ user: userId }).sort({ createdAt: -1 }).limit(MAX_EXPORT).lean(),
       ]);
       return res.json({
         success: true,
@@ -1078,7 +1092,7 @@ const createRecoveryController = ({ models = {}, ai = defaultAi, offlineAi = def
         checkins: checkins.map(toClientCheckin),
         cravings: cravings.map(toClientCraving),
         lapses: lapses.map(toClientLapse),
-        coachMessages: messages.map((message) => toClientMessage(message, lang)),
+        coachMessages: messages.reverse().map((message) => toClientMessage(message, lang)),
       });
     } catch (error) {
       return handleError(res, error);

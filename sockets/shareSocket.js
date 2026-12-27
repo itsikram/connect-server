@@ -1,4 +1,6 @@
 const { prisma } = require('../utils/db');
+const blocks = require('../utils/blocks');
+const { createLimit } = require('../utils/limits');
 
 // Connect Share: send files to someone nearby or, live, to a connect who is
 // online anywhere.
@@ -28,7 +30,8 @@ const { prisma } = require('../utils/db');
 //   share:progress { tid, bytes }     receiver's progress, passed on to the sender
 //   share:done    { tid }             receiver has every file
 //   share:cancel  { tid }
-//   share:verify  { tid }             ack { ok, from }  was this lan offer announced to me?
+//   share:verify  { tid }             ack { ok, from, files }  was this lan offer announced to me, and
+//                 with which files? Good for one answer.
 //   share:lookup  { profileId }       ack { ok, card }  profile for an NFC tap
 // Server -> client
 //   share:nearby   { devices: [{ deviceId, profileId, name, profilePic, username, verified,
@@ -49,10 +52,13 @@ const RELAY_WAIT_MS = Number(process.env.SHARE_RELAY_WAIT_MS) || 25000;
 const OFFER_TTL_MS = Number(process.env.SHARE_OFFER_TTL_MS) || 90000;
 const IDLE_MS = Number(process.env.SHARE_IDLE_MS) || 90000;
 const ANNOUNCE_TTL_MS = 10 * 60 * 1000;
+const ANSWERED_TTL_MS = 10 * 1000; // the apps ask once more when an answer was late or lost
 const RELATIONS_TTL_MS = 60 * 1000;
 const LIVE_MAX_BYTES = Number(process.env.SHARE_LIVE_MAX_BYTES) || 4 * 1024 ** 3;
 const LIVE_MAX_TRANSFERS = Number(process.env.SHARE_LIVE_MAX_TRANSFERS) || 40;
 const LIVE_MAX_PER_PROFILE = 3;
+const RELAY_MAX_WAITING = 4; // the app sends one chunk at a time
+const RECHECK_MS = Number(process.env.SHARE_RECHECK_MS) || 5000;
 const NEARBY_DEBOUNCE_MS = Number(process.env.SHARE_NEARBY_DEBOUNCE_MS) || 250;
 const VISIBILITY = new Set(['everyone', 'connects', 'hidden']);
 
@@ -63,8 +69,10 @@ const groups = new Map();
 const groupTimers = new Map();
 // tid -> live transfer
 const transfers = new Map();
-// tid -> { from, fromDevice, deviceName, to, at }  lan offers, for share:verify
+// tid -> { from, deviceName, to, files, at }  lan offers, for share:verify
 const announcements = new Map();
+// Each is kept until it is asked for or too old. One per transfer: few send 60 in ten minutes.
+const mayAnnounce = createLimit({ windowMs: ANNOUNCE_TTL_MS, max: 60 });
 
 const validId = (value) => (typeof value === 'string' || typeof value === 'number')
     && String(value).length > 0 && String(value).length <= MAX_ID_LENGTH;
@@ -87,7 +95,8 @@ function normalizeIp(raw) {
  */
 function networkKeyOf(socket) {
     const headers = socket.handshake?.headers || {};
-    const forwarded = String(headers['x-forwarded-for'] || '').split(',')[0];
+    // Each proxy adds the address it saw at the end; what stands before may be made up.
+    const forwarded = String(headers['x-forwarded-for'] || '').split(',').map(normalizeIp).filter(isPublicIp).at(-1);
     const ip = normalizeIp(headers['cf-connecting-ip'] || forwarded || socket.handshake?.address || '');
     if (!ip) return '';
     if (ip.includes(':')) {
@@ -117,6 +126,13 @@ function isPrivateIpv4(n) {
     const a = Math.floor(n / 2 ** 24);
     const b = Math.floor(n / 2 ** 16) % 256;
     return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+// An address on the internet, not one between our own proxies.
+function isPublicIp(ip) {
+    if (ip.includes(':')) return !/^(::1?$|f[cd]|fe[89ab])/.test(ip);
+    const n = ipv4ToInt(ip);
+    return n !== null && !isPrivateIpv4(n) && !/^(0|127|169\.254|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(ip);
 }
 
 function subnetOf(ip, prefix) {
@@ -168,62 +184,32 @@ async function profileCard(id) {
     }
 }
 
-// Who I am connected with and who I may not see (blocked either way).
+// Who I am connected with and who I may not see (blocked either way), or null
+// when the database can't tell.
 async function loadRelations(profileId) {
     const me = String(profileId);
     try {
-        const [connects, blocks] = await Promise.all([
+        const [connects, blocked] = await Promise.all([
             prisma.profileConnect.findMany({ where: { profile: me }, select: { connect: true } }),
-            prisma.block.findMany({
-                where: { OR: [{ profile: me }, { blocked: me }] },
-                select: { profile: true, blocked: true },
-            }),
+            blocks.blockedAround(me),
         ]);
-        const blocked = new Set();
-        for (const row of blocks || []) {
-            const other = String(row.profile) === me ? String(row.blocked) : String(row.profile);
-            blocked.add(other);
-        }
-        return { connects: new Set((connects || []).map((row) => String(row.connect))), blocked, at: Date.now() };
+        return { connects: new Set((connects || []).map((row) => String(row.connect))), blocked: new Set(blocked), at: Date.now() };
     } catch (_) {
-        return { connects: new Set(), blocked: new Set(), at: Date.now() };
+        return null;
     }
 }
 
-async function areConnects(me, peer) {
-    try {
-        const [connects, blocks] = await Promise.all([
-            prisma.profileConnect.count({ where: { profile: String(me), connect: String(peer) } }),
-            prisma.block.count({
-                where: {
-                    OR: [
-                        { profile: String(me), blocked: String(peer) },
-                        { profile: String(peer), blocked: String(me) },
-                    ],
-                },
-            }),
-        ]);
-        return connects > 0 && blocks === 0;
-    } catch (_) {
-        return false;
-    }
+/** Throws when the database can't tell. */
+async function maySend(me, peer) {
+    const [connects, blocked] = await Promise.all([
+        prisma.profileConnect.count({ where: { profile: String(me), connect: String(peer) } }),
+        blocks.isBlockedBetween(me, peer),
+    ]);
+    return connects > 0 && !blocked;
 }
 
-async function isBlockedBetween(me, peer) {
-    try {
-        const blocks = await prisma.block.count({
-            where: {
-                OR: [
-                    { profile: String(me), blocked: String(peer) },
-                    { profile: String(peer), blocked: String(me) },
-                ],
-            },
-        });
-        return blocks > 0;
-    } catch (_) {
-        return true;
-    }
-}
+const areConnects = (me, peer) => maySend(me, peer).catch(() => false);
+const isBlockedBetween = (me, peer) => blocks.isBlockedBetween(me, peer).catch(() => true);
 
 // ------------------------------------------------------------ nearby lists
 
@@ -379,6 +365,14 @@ function dropBefore(transfer, file, seq) {
     wake(transfer.roomWaiters);
 }
 
+/** A transfer can take an hour: it ends when the two are no longer connects or one blocks the other. */
+async function recheck(transfer) {
+    if (transfer.from === transfer.to || Date.now() - transfer.checkedAt < RECHECK_MS) return;
+    transfer.checkedAt = Date.now();
+    // It was allowed at the start, so a database that can't tell right now doesn't cut it off.
+    if (!(await maySend(transfer.from, transfer.to).catch(() => true))) transfer.close('cancelled');
+}
+
 function relayCheck(transfer, profileId, side, file, seq) {
     if (!transfer) return 410;
     if (String(profileId) !== (side === 'from' ? transfer.from : transfer.to)) return 403;
@@ -394,6 +388,8 @@ async function relayPut(tid, profileId, file, seq, buf) {
     const status = relayCheck(transfer, profileId, 'from', file, seq);
     if (status) return { status };
     if (!Buffer.isBuffer(buf) || !buf.length || buf.length > CHUNK_MAX) return { status: 400 };
+    await recheck(transfer);
+    if (transfer.closed) return { status: 410 };
     const key = chunkKey(file, seq);
     const old = transfer.chunks.get(key);
     if (old) {
@@ -402,6 +398,8 @@ async function relayPut(tid, profileId, file, seq, buf) {
     }
     const deadline = Date.now() + RELAY_WAIT_MS;
     while (transfer.chunks.size && transfer.buffered + buf.length > BUFFER_MAX) {
+        // Every waiting chunk is held in memory on top of the buffer.
+        if (transfer.roomWaiters.length >= RELAY_MAX_WAITING) return { status: 429 };
         const woke = await waitOn(transfer.roomWaiters, deadline - Date.now());
         if (transfer.closed) return { status: 410 };
         if (!woke && transfer.buffered + buf.length > BUFFER_MAX) return { status: 429 };
@@ -422,6 +420,8 @@ async function relayGet(tid, profileId, file, seq) {
     const transfer = transfers.get(String(tid));
     const status = relayCheck(transfer, profileId, 'to', file, seq);
     if (status) return { status };
+    await recheck(transfer);
+    if (transfer.closed) return { status: 410 };
     dropBefore(transfer, file, seq);
     transfer.lastActivity = Date.now();
     const key = chunkKey(file, seq);
@@ -452,8 +452,13 @@ module.exports = function shareSocket(io, socket, profileId) {
         const visibility = VISIBILITY.has(body?.visibility) ? body.visibility : 'everyone';
         const previous = devices.get(socket.id);
         const rel = previous && Date.now() - previous.rel.at < RELATIONS_TTL_MS ? previous.rel : await loadRelations(me);
+        // Without the blocks nobody can be told who may see this device: on no list then.
+        if (!rel) {
+            removeDevice(io, socket.id);
+            return done({ ok: false, code: 'unavailable' });
+        }
         const card = previous?.card || (await profileCard(me)) || { profileId: me, name: 'Connect user', profilePic: '' };
-        if (!socket.connected) return;
+        if (!socket.connected) return undefined;
         const netKey = networkKeyOf(socket);
         const device = {
             socketId: socket.id,
@@ -479,6 +484,7 @@ module.exports = function shareSocket(io, socket, profileId) {
         }
         done({ ok: true, deviceId: socket.id });
         refreshGroup(io, netKey);
+        return undefined;
     });
 
     socket.on('share:bye', () => removeDevice(io, socket.id));
@@ -502,23 +508,28 @@ module.exports = function shareSocket(io, socket, profileId) {
         const deviceName = devices.get(socket.id)?.deviceName || clean(body?.deviceName, MAX_DEVICE_NAME) || '';
 
         if (via === 'lan') {
+            if (!mayAnnounce(me)) return done({ ok: false, code: 'busy' });
             if (peer !== me && (await isBlockedBetween(me, peer))) return done({ ok: false, code: 'unavailable' });
-            announcements.set(tid, { from: me, fromDevice: socket.id, deviceName, to: peer, at: Date.now() });
+            // The sender may announce again; somebody else can't take the tid over.
+            const known = announcements.get(tid);
+            if (transfers.has(tid) || (known && known.from !== me)) return done({ ok: false, code: 'invalid' });
+            announcements.set(tid, { from: me, deviceName, to: peer, files, at: Date.now() });
             return done({ ok: true });
         }
 
-        if (transfers.has(tid) || announcements.has(tid)) return done({ ok: false, code: 'invalid' });
-        if (peer !== me && !(await areConnects(me, peer))) return done({ ok: false, code: 'not_connected' });
         if (total > LIVE_MAX_BYTES) return done({ ok: false, code: 'too_big' });
+        if (peer !== me && !(await areConnects(me, peer))) return done({ ok: false, code: 'not_connected' });
+        const card = (await profileCard(me)) || { profileId: me, name: 'Connect user', profilePic: '' };
+        // Nothing waits from here on: offers sent at the same time count each other.
+        if (transfers.has(tid) || announcements.has(tid)) return done({ ok: false, code: 'invalid' });
         let mine = 0;
         for (const transfer of transfers.values()) if (transfer.from === me) mine += 1;
         if (transfers.size >= LIVE_MAX_TRANSFERS || mine >= LIVE_MAX_PER_PROFILE) return done({ ok: false, code: 'busy' });
         const targets = [...roomSockets(io, peer)].filter((id) => id !== socket.id
             && (!validId(toDevice) || id === String(toDevice)));
         if (!targets.length) return done({ ok: false, code: 'offline' });
-        if (!socket.connected) return;
+        if (!socket.connected) return undefined;
 
-        const card = (await profileCard(me)) || { profileId: me, name: 'Connect user', profilePic: '' };
         const transfer = {
             tid,
             from: me,
@@ -529,12 +540,14 @@ module.exports = function shareSocket(io, socket, profileId) {
             total,
             state: 'offered',
             createdAt: Date.now(),
+            checkedAt: Date.now(),
             lastActivity: Date.now(),
             chunks: new Map(),
             buffered: 0,
             roomWaiters: [],
             chunkWaiters: new Map(),
             closed: null,
+            close: (reason) => closeTransfer(io, tid, reason),
         };
         transfer.offerTimer = setTimeout(() => {
             if (transfers.get(tid) === transfer && transfer.state === 'offered') closeTransfer(io, tid, 'expired');
@@ -543,10 +556,10 @@ module.exports = function shareSocket(io, socket, profileId) {
         transfers.set(tid, transfer);
         const incoming = { tid, via: 'live', from: { ...card, deviceName }, files, total, at: Date.now() };
         for (const id of targets) io.to(id).emit('share:incoming', incoming);
-        done({ ok: true });
+        return done({ ok: true });
     });
 
-    socket.on('share:answer', ({ tid, accept } = {}, ack) => {
+    socket.on('share:answer', async ({ tid, accept } = {}, ack) => {
         const done = reply(ack);
         const transfer = validTid(tid) ? transfers.get(tid) : null;
         if (!transfer || transfer.to !== me || socket.id === transfer.fromSocket) return done({ ok: false, code: 'gone' });
@@ -556,6 +569,18 @@ module.exports = function shareSocket(io, socket, profileId) {
             closeTransfer(io, tid, 'declined', me);
             return done({ ok: true });
         }
+        if (transfer.from !== me) {
+            // Without an answer from the database the offer stays open.
+            const allowed = await maySend(me, transfer.from).catch(() => null);
+            if (allowed === null) return done({ ok: false, code: 'unavailable' });
+            if (!allowed) {
+                transfer.close('cancelled');
+                return done({ ok: false, code: 'gone' });
+            }
+        }
+        // Another device may have answered, or the sender given up, during the check.
+        if (transfer.closed) return done({ ok: false, code: 'gone' });
+        if (transfer.state !== 'offered') return done({ ok: false, code: 'answered' });
         clearTimeout(transfer.offerTimer);
         transfer.state = 'accepted';
         transfer.toSocket = socket.id;
@@ -567,7 +592,7 @@ module.exports = function shareSocket(io, socket, profileId) {
                 io.to(id).emit('share:closed', { tid, reason: 'answered-elsewhere', by: me });
             }
         }
-        done({ ok: true });
+        return done({ ok: true });
     });
 
     socket.on('share:progress', ({ tid, bytes } = {}) => {
@@ -594,10 +619,16 @@ module.exports = function shareSocket(io, socket, profileId) {
     socket.on('share:verify', async ({ tid } = {}, ack) => {
         const done = reply(ack);
         const entry = validTid(tid) ? announcements.get(tid) : null;
-        if (!entry || entry.to !== me) return done({ ok: false });
-        const card = await profileCard(entry.from);
+        if (!entry || entry.to !== me || Date.now() - entry.at > ANNOUNCE_TTL_MS) return done({ ok: false });
+        const blocked = entry.from !== me && (await isBlockedBetween(me, entry.from));
+        const card = blocked ? null : await profileCard(entry.from);
         if (!card) return done({ ok: false });
-        done({ ok: true, from: { ...card, deviceName: entry.deviceName } });
+        // Good for one transfer: after the first answer there is one more, for a moment.
+        if (announcements.get(tid) !== entry) return done({ ok: false });
+        if (entry.answered) announcements.delete(tid);
+        entry.answered = true;
+        entry.at = Math.min(entry.at, Date.now() - ANNOUNCE_TTL_MS + ANSWERED_TTL_MS);
+        return done({ ok: true, from: { ...card, deviceName: entry.deviceName }, files: entry.files });
     });
 
     socket.on('disconnect', () => removeDevice(io, socket.id));

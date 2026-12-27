@@ -140,6 +140,39 @@ test("the next key is used when one is refused; other errors are readable", asyn
   await assert.rejects(claude.completeClaude({ ...ask, apiKey: "" }), /not configured/);
 });
 
+test("a list of keys is not tried without end", async () => {
+  fake.answer((call, res) => json(res, 401, failure("authentication_error", "invalid x-api-key")));
+  const many = Array.from({ length: 200 }, (_, index) => `many${index}`).join(",");
+  await assert.rejects(claude.completeClaude({ ...ask, apiKey: many, ownKey: true }), (error) => error.status === 401);
+  assert.equal(fake.calls.length, 5);
+});
+
+test("words of the person in a refusal are no sign of an empty account", async () => {
+  fake.answer((call, res) => json(res, 400, failure("invalid_request_error", 'messages.0: "credit balance billing" is not allowed')));
+  await assert.rejects(claude.completeClaude(ask), (error) => error.status === 400);
+});
+
+test("a model that an own key may not use stays there for the others", async () => {
+  fake.answer((call, res) => {
+    if (call.url.startsWith("/v1/models")) {
+      return json(res, 200, { data: [{ type: "model", id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5" }], has_more: false });
+    }
+    const refused = call.headers.authorization === "Bearer mine" && call.body.model === "claude-opus-5-6";
+    return refused ? json(res, 404, failure("not_found_error", "model: claude-opus-5-6")) : json(res, 200, message("ok"));
+  });
+  await claude.completeClaude({ ...ask, apiKey: "mine", ownKey: true });
+  assert.equal(fake.calls.at(-1).body.model, "claude-haiku-5-5");
+  await claude.completeClaude({ ...ask, apiKey: "server" });
+  assert.equal(fake.calls.at(-1).body.model, "claude-opus-5-6");
+});
+
+test("a very long answer without an end of its code fence is read in no time", () => {
+  const startedAt = Date.now();
+  claude.jsonText(`\`\`\`json\n${" ".repeat(200000)}x`);
+  assert.ok(Date.now() - startedAt < 1000);
+  assert.equal(claude.jsonText('```json\n{"a":1}\n``` \n'), '{"a":1}');
+});
+
 test("a model that is gone is replaced by the newest one of its family", async () => {
   fake.answer((call, res) => {
     if (call.url.startsWith("/v1/models")) {

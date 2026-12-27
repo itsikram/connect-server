@@ -11,6 +11,7 @@ const {
 } = require("../../utils/localization/translations");
 // Who may see whose position is decided in utils/locationPrivacy.js.
 const { locationHiddenIds, viewableLocationIds } = require("../../utils/locationPrivacy");
+const { blockedAround } = require("../../utils/blocks");
 
 /**
  * Calculate distance between two coordinates using Haversine formula
@@ -167,8 +168,9 @@ async function getConnectsLocations(
 
   // Fetch connects with their location data (the official account, everyone's
   // connect, is not a person to find on a map)
-  const connectIds = (userProfile.connects || []).map(toId).filter(Boolean);
   const ownId = toId(userProfile);
+  const apart = await blockedAround(ownId);
+  const connectIds = (userProfile.connects || []).map(toId).filter((id) => id && !apart.includes(id));
   const connectsData = !connectIds.length ? [] : populated(
     await prisma.profile.findMany({
       where: { id: { in: connectIds }, isOfficial: false },
@@ -178,8 +180,6 @@ async function getConnectsLocations(
         displayName: true,
         profilePic: true,
         lastLocation: true,
-        presentAddress: true,
-        permanentAddress: true,
         username: true,
         user: true,
         userDoc: { select: { id: true, firstName: true, surname: true } },
@@ -199,7 +199,7 @@ async function getConnectsLocations(
       },
     };
   }
-  // Sharing turned off, or a block between the two: listed without a position.
+  // Sharing turned off: listed without a position.
   const viewable = await viewableLocationIds(ownId, connectsData.map((connect) => connect.id));
   connectsData.forEach((connect) => {
     if (!viewable.has(String(connect.id))) connect.lastLocation = null;
@@ -252,7 +252,7 @@ async function getConnectsLocations(
           lang,
           connect.fullName || connect.displayName,
         ),
-        address: connect.presentAddress || connect.permanentAddress,
+        address: null, // where somebody lives is not part of this answer
         relationshipTypes,
       });
       continue;
@@ -298,7 +298,7 @@ async function getConnectsLocations(
         directionCode: directionCode,
         category: distanceCategory.category,
         message: distanceCategory.message,
-        address: connect.presentAddress || connect.permanentAddress,
+        address: null,
         hasLocation: true,
         timestamp: connect.lastLocation.timestamp,
         relationshipTypes,
@@ -342,9 +342,6 @@ async function getConnectsLocations(
       .forEach((connect, index) => {
         detailedMessage += `${index + 1}. ${connect.name}\n`;
         detailedMessage += `   ${connect.message}\n`;
-        if (connect.address) {
-          detailedMessage += `   Address: ${connect.address}\n`;
-        }
         detailedMessage += "\n";
       });
   }

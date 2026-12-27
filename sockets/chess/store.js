@@ -4,7 +4,7 @@
 // Prisma is loaded lazily: the game host also runs without a database (tests,
 // or while MySQL is down) and then simply keeps games in memory. Profile
 // lookups are the same ones Ludo uses.
-const { ready, isProfileId, loadProfiles } = require("../ludo/store");
+const { ready, isProfileId, isBlockedBetween, blockedAround, loadProfiles } = require("../ludo/store");
 
 let dbLib;
 const getDb = () => {
@@ -174,6 +174,8 @@ module.exports = {
   ready,
   ensureTable,
   isProfileId,
+  isBlockedBetween,
+  blockedAround,
   loadGame,
   saveGame,
   deleteGame,

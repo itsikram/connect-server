@@ -18,12 +18,12 @@ const { nearby } = require('../utils/nearbyPeople');
 const cache = require('../utils/cache');
 
 const byProfile = (req) => String(req.profile?.id || req.profile?._id || '');
-// An open app reports every few minutes; this only stops a script.
-const hereLimit = rateLimit({
-    windowMs: 60 * 1000,
-    limits: [{ max: 12, key: byProfile }],
-    message: 'Too many requests.',
-});
+// An open app reports every three minutes, at most once a minute. This leaves
+// room for a few devices, and stops a script that tries places one by one.
+const hereLimit = [
+    rateLimit({ windowMs: 60 * 1000, limits: [{ max: 6, key: byProfile }], message: 'Too many requests.' }),
+    rateLimit({ windowMs: 60 * 60 * 1000, limits: [{ max: 120, key: byProfile }], message: 'Too many requests.' }),
+];
 const writeLimit = rateLimit({
     windowMs: 60 * 1000,
     limits: [{ max: 30, key: byProfile }],

@@ -2,13 +2,35 @@
 // clients. Prisma and HTTP are stubbed, so no database or network is needed.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const dns = require("node:dns");
+const fs = require("node:fs");
+const { Readable, Writable } = require("node:stream");
 
 // ---- stubs (installed before the modules under test are loaded) ----
 const stub = (request, exports) => {
   const resolved = require.resolve(request);
   require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
 };
-stub("../config/prisma", { prisma: {}, connectMySQL: async () => true, isMySQLReady: () => true });
+const items = new Map();
+const prisma = {
+  aIStudioItem: {
+    findUnique: async ({ where }) => items.get(where.id) || null,
+    update: async ({ where, data }) => {
+      items.set(where.id, { ...items.get(where.id), ...data });
+      return items.get(where.id);
+    },
+  },
+};
+stub("../config/prisma", { prisma, connectMySQL: async () => true, isMySQLReady: () => true });
+const saved = [];
+stub("../utils/mediaStorage", {
+  storeMedia: async ({ filePath, buffer, sourceUrl, mimeType, name }) => {
+    const bytes = buffer || (filePath ? fs.readFileSync(filePath) : null);
+    saved.push({ filePath, sourceUrl, mimeType, name, size: bytes?.length });
+    return { secure_url: `https://media.example/${name}` };
+  },
+});
+stub("../utils/generateThumbnail", async () => null);
 
 let handler = async () => ({ status: 500, data: {} });
 const calls = [];
@@ -183,6 +205,68 @@ test("parseHeygenLink accepts ids, HeyGen pages and direct https files only", ()
   assert.equal(heygen.parseHeygenLink("https://127.0.0.1/clip.mp4"), null);
   assert.equal(heygen.parseHeygenLink("https://localhost/clip.mp4"), null);
   assert.equal(heygen.parseHeygenLink("not a link"), null);
+});
+
+/** The library item after importing the video behind `link`. */
+const importFrom = async (link, answer) => {
+  saved.length = 0;
+  items.set("i1", { id: "i1", kind: "video", status: "awaiting", script: "Hi", caption: "Hello", options: {} });
+  reset(async (config) => {
+    // What a connection does first: look the name up.
+    const lookup = config.httpsAgent?.options.lookup;
+    if (lookup) {
+      await new Promise((resolve, reject) =>
+        lookup(new URL(config.url).hostname, {}, (error) => (error ? reject(error) : resolve())));
+    }
+    return answer();
+  });
+  await studio.attachVideo(items.get("i1"), { link });
+  while (items.get("i1").status === "processing") await new Promise((resolve) => setTimeout(resolve, 5));
+  return items.get("i1");
+};
+const video = (size, headers = {}) => ({
+  status: 200,
+  headers: { "content-type": "video/mp4", ...headers },
+  data: Readable.from((function* bytes() {
+    for (let left = size; left > 0; left -= 1024 * 1024) yield Buffer.alloc(Math.min(left, 1024 * 1024));
+  })()),
+});
+
+test("a video link is copied over the disk, and nothing is left there", async (t) => {
+  t.mock.method(dns, "lookup", (name, options, done) => done(null, [{ address: "93.184.216.34", family: 4 }]));
+  const item = await importFrom("https://files.example.com/clip.mp4", () => video(3 * 1024 * 1024));
+  assert.equal(item.status, "ready");
+  assert.equal(item.videoUrl, "https://media.example/ai-studio-import.mp4");
+  assert.equal(saved[0].size, 3 * 1024 * 1024);
+  assert.equal(saved[0].sourceUrl, undefined);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(fs.existsSync(saved[0].filePath), false);
+});
+
+test("a video link never reaches this server's own network, and has a size", async (t) => {
+  let address = "10.0.0.5";
+  t.mock.method(dns, "lookup", (name, options, done) => done(null, [{ address, family: 4 }]));
+  const inside = await importFrom("https://intranet.example.com/clip.mp4", () => video(10));
+  assert.equal(inside.status, "failed");
+  assert.equal(saved.length, 0);
+
+  address = "93.184.216.34";
+  const huge = await importFrom("https://files.example.com/huge.mp4", () => video(10, { "content-length": String(600 * 1024 * 1024) }));
+  assert.match(huge.error, /larger than 500 MB/);
+  t.mock.method(fs, "createWriteStream", () => new Writable({ write: (chunk, encoding, done) => done() }));
+  const endless = await importFrom("https://files.example.com/endless.mp4", () => video(501 * 1024 * 1024));
+  assert.match(endless.error, /larger than 500 MB/);
+  const page = await importFrom("https://files.example.com/page.mp4", () => video(10, { "content-type": "text/html" }));
+  assert.match(page.error, /did not return a video/);
+  assert.equal(saved.length, 0);
+});
+
+test("a picture service cannot send this server to its own network", async () => {
+  const { download } = require("./socialPosts/pictures");
+  reset(async () => ({ status: 200, headers: { "content-type": "image/png" }, data: Buffer.from("png") }));
+  await assert.rejects(download("http://127.0.0.1:3306/a.png"), /cannot be used/);
+  assert.equal(calls.length, 0);
+  assert.equal((await download("https://93.184.216.34/a.png")).buffer.toString(), "png");
 });
 
 test("listVideos maps the HeyGen account videos", async () => {

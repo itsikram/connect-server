@@ -38,9 +38,24 @@ test('listeners still get their arguments, and off() and once() still work', () 
     assert.deepEqual(seen, [[1, 'two'], ['a']]);
 });
 
-test('a malformed presence event from an anonymous socket does no harm', async () => {
+test('an anonymous socket takes no part in presence', async () => {
     const socket = guardListeners(Object.assign(new EventEmitter(), { id: 's1', data: {}, join() {}, leave() {} }));
     presence.attachSocket({ to: () => ({ emit() {} }) }, socket, null);
-    const lines = await quiet(() => socket.emit('presence:unsubscribe', [{ toString: 1 }]));
-    assert.equal(lines.length, 1);
+    assert.deepEqual(socket.eventNames(), []);
+});
+
+test('a flood from one socket is dropped, its goodbye never is', () => {
+    let time = 100000;
+    const socket = guardListeners(new EventEmitter(), { now: () => time });
+    const seen = { move: 0, disconnect: 0 };
+    socket.on('move', () => { seen.move += 1; });
+    socket.on('disconnect', () => { seen.disconnect += 1; });
+    const warn = console.warn;
+    console.warn = () => {};
+    try { for (let i = 0; i < 3000; i += 1) socket.emit('move'); } finally { console.warn = warn; }
+    socket.emit('disconnect');
+    assert.deepEqual(seen, { move: 1000, disconnect: 1 });
+    time += 11000;
+    socket.emit('move');
+    assert.equal(seen.move, 1001);
 });

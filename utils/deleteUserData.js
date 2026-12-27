@@ -1,8 +1,9 @@
-const { Prisma, prisma, pluck } = require('./db')
-const { deleteCloudinaryResources } = require('./cloudinaryCleanup')
+const { Prisma, prisma, pluck, jsonArray } = require('./db')
+const { deleteFilesLater } = require('./cloudinaryCleanup')
 const { deleteSecureContent } = require('./secureMessages')
 const feedFeedback = require('../services/feed/feedbackStore')
 const watchViews = require('../services/feed/watchViews')
+const { COMMENT_FILE, commentFiles } = require('../services/contentShape')
 const officialConnect = require('./officialConnect')
 const chessStore = require('../sockets/chess/store')
 const carromStore = require('../sockets/carrom/store')
@@ -16,14 +17,12 @@ const deleteUserData = async (profileId) => {
     profileId = String(profileId)
     const sid = { select: { id: true } }
 
-    const [profile, stories, posts, watches, messages, comments, replies, settings] = await Promise.all([
+    const [profile, stories, posts, watches, messages, settings] = await Promise.all([
         prisma.profile.findUnique({ where: { id: profileId }, select: { id: true, user: true, profilePic: true, coverPic: true } }),
-        prisma.story.findMany({ where: { author: profileId }, select: { id: true, image: true, music: true } }),
-        prisma.post.findMany({ where: { author: profileId }, select: { id: true, photos: true } }),
-        prisma.watch.findMany({ where: { author: profileId }, select: { id: true, videoUrl: true, thumbnail: true } }),
-        prisma.message.findMany({ where: { OR: [{ senderId: profileId }, { receiverId: profileId }] }, select: { id: true, attachment: true } }),
-        prisma.comment.findMany({ where: { author: profileId }, select: { id: true, attachment: true } }),
-        prisma.cmntReply.findMany({ where: { author: profileId }, select: { id: true, attachment: true } }),
+        prisma.story.findMany({ where: { author: profileId }, select: { id: true, image: true, music: true, createdAt: true } }),
+        prisma.post.findMany({ where: { author: profileId }, select: { id: true, photos: true, gallery: true, createdAt: true } }),
+        prisma.watch.findMany({ where: { author: profileId }, select: { id: true, videoUrl: true, thumbnail: true, createdAt: true } }),
+        prisma.message.findMany({ where: { OR: [{ senderId: profileId }, { receiverId: profileId }] }, select: { id: true, attachment: true, senderId: true, timestamp: true } }),
         prisma.setting.findFirst({ where: { profile: profileId }, select: { id: true, chatBackground: true } }),
     ])
 
@@ -33,10 +32,16 @@ const deleteUserData = async (profileId) => {
     const postIds = pluck(posts, 'id')
     const watchIds = pluck(watches, 'id')
     const storyIds = pluck(stories, 'id')
-    const commentIds = (await prisma.comment.findMany({
+    // Also what others wrote under this person's posts, videos and stories.
+    const allComments = await prisma.comment.findMany({
         where: { OR: [{ author: profileId }, { post: { in: postIds } }, { watch: { in: watchIds } }, { story: { in: storyIds } }] },
-        ...sid,
-    })).map((c) => c.id)
+        select: { id: true, ...COMMENT_FILE },
+    })
+    const commentIds = pluck(allComments, 'id')
+    const allReplies = await prisma.cmntReply.findMany({
+        where: { OR: [{ author: profileId }, { parent: { in: commentIds } }, { post: { in: postIds } }] },
+        select: COMMENT_FILE,
+    })
 
     // The feed's table is created on first use; leave it out if that never
     // happened and it cannot be created now.
@@ -117,24 +122,28 @@ const deleteUserData = async (profileId) => {
         prisma.coinReward.deleteMany({ where: byUserId }),
         prisma.coachingPurchase.deleteMany({ where: byUserId }),
         prisma.payoutRequest.deleteMany({ where: byUserId }),
-        prisma.transaction.deleteMany({ where: byUserId }),
+        // An approved payment number stays, without the person's number and
+        // picture, or the same payment could be handed in again from a new account.
+        prisma.transaction.deleteMany({ where: { ...byUserId, status: { not: 'approved' } } }),
+        prisma.transaction.updateMany({ where: byUserId, data: { senderMsisdn: '', screenshotUrl: null } }),
         prisma.tip.deleteMany({ where: { OR: [{ senderId: { in: userIds } }, { creatorId: { in: userIds } }] } }),
 
         prisma.$executeRaw`DELETE FROM profiles WHERE id = ${profileId}`,
         ...(userIds.length ? [prisma.$executeRaw`DELETE FROM users WHERE id IN (${Prisma.join(userIds)})`] : []),
     ])
 
-    await deleteCloudinaryResources([
+    const files = (rows, ...fields) => rows.flatMap((row) => fields.map((field) => ({ url: row[field], since: row.createdAt })))
+    deleteFilesLater([
         profile?.profilePic,
         profile?.coverPic,
-        ...stories.flatMap((story) => [story.image, story.music]),
-        ...posts.map((post) => post.photos),
-        ...watches.flatMap((watch) => [watch.videoUrl, watch.thumbnail]),
-        ...messages.map((message) => message.attachment),
-        ...comments.map((comment) => comment.attachment),
-        ...replies.map((reply) => reply.attachment),
+        ...files(stories, 'image', 'music'),
+        ...files(posts, 'photos'),
+        ...posts.flatMap((post) => jsonArray(post.gallery).map((url) => ({ url, since: post.createdAt }))),
+        ...files(watches, 'videoUrl', 'thumbnail'),
+        ...messages.map((message) => ({ url: message.attachment, owner: message.senderId, since: message.timestamp })),
+        ...commentFiles([...allComments, ...allReplies]),
         settings?.chatBackground,
-    ])
+    ], { owner: profileId })
     // Encrypted secure-message content lives in its own table.
     await deleteSecureContent(messages.map((message) => message.id))
 }

@@ -9,7 +9,8 @@ const { io: ioClient } = require("socket.io-client");
 
 const HOST = "d".repeat(24);
 const GUEST = "e".repeat(24);
-const PORT_A = 5061 + Math.floor(Math.random() * 20) * 2;
+// Not from 5060 on: fetch refuses 5060 and 5061 (SIP) as "bad port".
+const PORT_A = 5101 + Math.floor(Math.random() * 20) * 2;
 const PORT_B = PORT_A + 1;
 const URL_A = `http://127.0.0.1:${PORT_A}`;
 const URL_B = `http://127.0.0.1:${PORT_B}`;

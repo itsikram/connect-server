@@ -32,6 +32,19 @@ function pickPortfolio(source) {
   return data;
 }
 
+// These values become links on the page; "javascript:" there would run with the
+// visitor's session (browsers ignore spaces and line breaks inside the word).
+const LINK_KEYS = /^(avatarUrl|cvUrl|website|link)$/;
+const isBadLink = (value) => {
+  const scheme = value.replace(/[\u0000-\u0020]/g, '').match(/^([a-z][a-z0-9+.-]*):/i)?.[1];
+  return Boolean(scheme) && !/^(https?|mailto|tel)$/i.test(scheme);
+};
+const hasBadLink = (value, key = '', social = false) => {
+  if (typeof value === 'string') return (social || LINK_KEYS.test(key)) && isBadLink(value);
+  if (!value || typeof value !== 'object') return false;
+  return Object.entries(value).some(([name, child]) => hasBadLink(child, name, social || name === 'social'));
+};
+
 const findPortfolio = () => prisma.portfolio.findFirst({ orderBy: { createdAt: 'asc' } });
 
 async function ensurePortfolio() {
@@ -58,6 +71,10 @@ exports.updatePortfolio = async (req, res, next) => {
       if (Object.prototype.hasOwnProperty.call(req.body, key)) {
         payload[key] = req.body[key];
       }
+    }
+
+    if (hasBadLink(payload)) {
+      return res.status(400).json({ message: 'Links must start with https://, http://, mailto: or /' });
     }
 
     let doc = await findPortfolio();

@@ -25,6 +25,19 @@ function getSmtpCredentials() {
   return { user, pass };
 }
 
+/**
+ * The sender name is what a person called themselves (profile, contact form).
+ * Quotes, brackets, @ and line breaks would let them put another address into
+ * the From line. Bangla names join letters with U+200C / U+200D: those stay.
+ */
+function cleanSenderName(name) {
+  const clean = String(name ?? '')
+    .replace(/["<>@\\\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]+/gu, ' ')
+    .replace(/ +/g, ' ')
+    .trim();
+  return [...clean].slice(0, 60).join('').trim();
+}
+
 function getFromAddress(senderName) {
   const fromName = senderName || process.env.SMTP_FROM_NAME || 'Connect';
   const fromAddress = (
@@ -218,11 +231,13 @@ async function sendViaResend({ email, subject, message, senderName, options }) {
  * @param {string} email - Recipient address
  * @param {string|null} subject - Email subject (optional)
  * @param {string} message - Plain-text body
- * @param {string} senderName - Display name used in From / default subject
+ * @param {string} sender - Display name used in From / default subject
  * @param {{ replyTo?: string, html?: string, throwOnError?: boolean }} [options]
  * @returns {Promise<{ success: boolean, messageId?: string, error?: any, provider?: string }>}
  */
-let sendEmailNotification = async (email, subject = null, message, senderName, options = {}) => {
+let sendEmailNotification = async (email, subject = null, message, sender, options = {}) => {
+  const senderName = cleanSenderName(sender);
+  subject = subject && String(subject).replace(/\s+/g, ' ').slice(0, 250);
   if (!email) {
     console.error('Error sending mail: missing recipient email');
     if (options.throwOnError) throw new Error('Missing recipient email');

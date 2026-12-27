@@ -11,6 +11,7 @@
 // Key: SECURE_MESSAGE_KEY (32 bytes as base64 or 64 hex chars). Without it a
 // key derived from the JWT secret is used, which every server already shares.
 const crypto = require("crypto");
+const { Prisma } = require("@prisma/client");
 const { prisma, isValidId } = require("./db");
 const { deleteCloudinaryResources } = require("./cloudinaryCleanup");
 
@@ -214,16 +215,15 @@ async function openSecureMessage({ messageId, profileId }) {
   // Text is wiped right away; a photo is kept briefly so it can load, then
   // the cleanup worker deletes it from storage.
   const keepAttachment = Boolean(content.attachment);
-  const { count } = await prisma.secureMessage.updateMany({
-    where: { id: message.id, openedAt: null },
-    data: {
-      openedAt,
-      payload: keepAttachment ? encryptJson({ attachment: content.attachment }) : "",
-      expiresAt: new Date(openedAt.getTime() + (keepAttachment ? OPENED_ATTACHMENT_GRACE_MS : 0)),
-    },
-  });
+  const payload = keepAttachment ? encryptJson({ attachment: content.attachment }) : "";
+  const expiresAt = new Date(openedAt.getTime() + (keepAttachment ? OPENED_ATTACHMENT_GRACE_MS : 0));
+  // One statement: updateMany first reads and then writes, so two devices
+  // that open the message at the same moment would both get it.
+  const opened = await prisma.$executeOnly(["SecureMessage"], Prisma.sql`
+    UPDATE securemessages SET openedAt = ${openedAt}, payload = ${payload}, expiresAt = ${expiresAt}
+    WHERE id = ${message.id} AND openedAt IS NULL`);
   // Another device of the receiver won the race.
-  if (!count) return { ok: false, status: 410, error: "Already opened", state: "opened" };
+  if (!opened) return { ok: false, status: 410, error: "Already opened", state: "opened" };
 
   await prisma.message.updateMany({ where: { id: message.id, isSeen: false }, data: { isSeen: true } }).catch(() => {});
   return {
@@ -234,11 +234,11 @@ async function openSecureMessage({ messageId, profileId }) {
   };
 }
 
+const SECURE_FILE = { id: true, payload: true, senderId: true, createdAt: true };
 const attachmentsOf = (rows) =>
   rows
-    .map((row) => decryptJson(row.payload))
-    .map((content) => content && content.attachment)
-    .filter(Boolean);
+    .map((row) => ({ url: decryptJson(row.payload)?.attachment, owner: row.senderId, since: row.createdAt }))
+    .filter((file) => file.url);
 
 /** Deletes the secure rows (and stored attachments) of deleted messages. */
 async function deleteSecureContent(messageIds) {
@@ -246,7 +246,7 @@ async function deleteSecureContent(messageIds) {
   if (ids.length === 0) return;
   try {
     await ensureTable();
-    const rows = await prisma.secureMessage.findMany({ where: { id: { in: ids } }, select: { id: true, payload: true } });
+    const rows = await prisma.secureMessage.findMany({ where: { id: { in: ids } }, select: SECURE_FILE });
     if (rows.length === 0) return;
     await prisma.secureMessage.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
     await deleteCloudinaryResources(attachmentsOf(rows));
@@ -261,7 +261,7 @@ async function purgeExpiredSecureMessages() {
     await ensureTable();
     const rows = await prisma.secureMessage.findMany({
       where: { payload: { not: "" }, expiresAt: { lt: new Date() } },
-      select: { id: true, payload: true },
+      select: SECURE_FILE,
       take: 200,
     });
     if (rows.length === 0) return 0;

@@ -28,6 +28,7 @@
 const { createChessHost } = require("./chess/host");
 const store = require("./chess/store");
 const { createCluster } = require("./ludo/cluster");
+const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("./ludo/guard");
 const { profileIdOf } = require("./socketAuth");
 
 const LOUD_EVENTS = new Set(["action-error", "hook-error", "save-failed", "restore-failed", "restore-move-failed"]);
@@ -37,8 +38,8 @@ const log = (event, data) => {
 
 const runtimes = new WeakMap(); // io -> { host, cluster }
 
-/** An id or a word somebody sent. Anything else is none: String({ toString: 1 }) throws and would stop the server. */
-const str = (value) => (typeof value === "string" || typeof value === "number" ? String(value) : "");
+const { mayOpen, mayAct } = createAskLimits();
+
 const room = (gameId) => `chess_${gameId}`;
 const userRoom = (profileId) => `user_${profileId}`;
 
@@ -79,7 +80,7 @@ const collectInvites = async (runtime, profileId) => {
       if (!previous || Number(invite.ts) > Number(previous.ts)) byGame.set(invite.gameId, invite);
     });
   });
-  return [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts));
+  return openInvites(store, profileId, [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts)));
 };
 
 const collectGames = async (runtime, profileId) => {
@@ -92,7 +93,7 @@ const collectGames = async (runtime, profileId) => {
   saved.forEach((game) => {
     if (!byGame.has(game.gameId)) byGame.set(game.gameId, { ...game, saved: true });
   });
-  return [...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  return lightGames([...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)));
 };
 
 const OPEN_BOARD = {
@@ -124,7 +125,7 @@ function chessSocket(io, socket, profileId) {
     const raw = str(profileId || profileIdOf(socket));
     return raw && raw !== "null" && raw !== "undefined" ? raw : "";
   })();
-  const joined = new Set(); // game rooms this socket is in
+  const { joined, enterRoom, exitRoom } = createWatchedRooms(socket, room); // the games this socket is in
   const ctx = { socketId: socket.id };
 
   if (pid) {
@@ -151,15 +152,6 @@ function chessSocket(io, socket, profileId) {
     }
   };
 
-  const enterRoom = (gameId) => {
-    socket.join(room(gameId));
-    joined.add(gameId);
-  };
-  const exitRoom = (gameId) => {
-    socket.leave(room(gameId));
-    joined.delete(gameId);
-  };
-
   const call = (action, gameId, payload) =>
     runtime.cluster.call(gameId, action, pid, { ...(payload || {}), gameId }, ctx);
 
@@ -172,8 +164,8 @@ function chessSocket(io, socket, profileId) {
   /** Registers a handler for `(payload, ack)`, where the payload may be left out. */
   const on = (event, handler) => {
     socket.on(event, (payload, ack) => {
-      if (typeof payload === "function") handler({}, payload);
-      else handler(payload && typeof payload === "object" ? payload : {}, ack);
+      if (typeof payload === "function") return handler({}, payload);
+      return handler(payload && typeof payload === "object" ? payload : {}, ack);
     });
   };
 
@@ -181,9 +173,10 @@ function chessSocket(io, socket, profileId) {
   // the game host; a game that doesn't exist releases the room again.
   Object.entries(OPEN_BOARD).forEach(([event, action]) => {
     on(event, async (payload, ack) => {
-      const gameId = str(payload.gameId);
-      if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+      const gameId = gameIdOf(payload.gameId);
+      if (!gameId) return reply(ack, NO_GAME);
       if (needsAuth(ack)) return undefined;
+      if (!mayOpen(pid)) return reply(ack, TOO_FAST);
       enterRoom(gameId);
       const result = await call(action, gameId, payload);
       if (!result?.ok) {
@@ -201,9 +194,10 @@ function chessSocket(io, socket, profileId) {
 
   Object.entries(SIMPLE).forEach(([event, action]) => {
     on(event, async (payload, ack) => {
-      const gameId = str(payload.gameId);
-      if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+      const gameId = gameIdOf(payload.gameId);
+      if (!gameId) return reply(ack, NO_GAME);
       if (needsAuth(ack)) return undefined;
+      if (!mayAct(pid)) return reply(ack, TOO_FAST);
       const result = await call(action, gameId, payload);
       if (!result?.ok) reportError(result, gameId);
       return reply(ack, result);
@@ -212,6 +206,10 @@ function chessSocket(io, socket, profileId) {
 
   on("chess:create", async (payload, ack) => {
     if (needsAuth(ack)) return;
+    if (!mayOpen(pid)) {
+      reply(ack, TOO_FAST);
+      return;
+    }
     const gameId = runtime.cluster.newLocalGameId();
     enterRoom(gameId);
     const result = await call("create", gameId, payload);
@@ -225,18 +223,20 @@ function chessSocket(io, socket, profileId) {
   });
 
   on("chess:leave", async (payload, ack) => {
-    const gameId = str(payload.gameId);
-    if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+    const gameId = gameIdOf(payload.gameId);
+    if (!gameId) return reply(ack, NO_GAME);
     if (needsAuth(ack)) return undefined;
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = await call("leave", gameId, payload);
     exitRoom(gameId);
     return reply(ack, result);
   });
 
   on("chess:board:closed", async (payload, ack) => {
-    const gameId = str(payload.gameId);
+    const gameId = gameIdOf(payload.gameId);
     if (!gameId) return reply(ack, { ok: false });
     exitRoom(gameId);
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = pid ? await call("away", gameId, payload) : { ok: true };
     return reply(ack, result);
   });
@@ -245,15 +245,19 @@ function chessSocket(io, socket, profileId) {
   // also the presence heartbeat that keeps the player's seat online.
   on("chess:ping", (payload, ack) => {
     reply(ack, { serverTs: Date.now() });
-    const gameId = str(payload.gameId);
-    if (pid && gameId) {
-      if (!joined.has(gameId)) enterRoom(gameId);
-      call("presence", gameId, {}).catch(() => {});
-    }
+    const gameId = gameIdOf(payload.gameId);
+    if (!pid || !gameId || !(joined.has(gameId) || mayOpen(pid))) return;
+    if (!joined.has(gameId)) enterRoom(gameId);
+    call("presence", gameId, {})
+      .then((result) => {
+        if (result?.error === "not_found") exitRoom(gameId);
+      })
+      .catch(() => {});
   });
 
   on("chess:games:get", async (_payload, ack) => {
     if (!pid) return reply(ack, { ok: false, games: [] });
+    if (!mayOpen(pid)) return reply(ack, { ...TOO_FAST, games: [] });
     const games = await collectGames(runtime, pid);
     socket.emit("chess:games", { games });
     return reply(ack, { ok: true, games });
@@ -261,6 +265,7 @@ function chessSocket(io, socket, profileId) {
 
   on("chess:invites:get", async (_payload, ack) => {
     if (!pid) return reply(ack, { ok: false, invites: [] });
+    if (!mayOpen(pid)) return reply(ack, { ...TOO_FAST, invites: [] });
     const invites = await collectInvites(runtime, pid);
     socket.emit("chess:invites", { invites });
     return reply(ack, { ok: true, invites });

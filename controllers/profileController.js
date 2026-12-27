@@ -1,15 +1,19 @@
 const { prisma, isValidId, toId } = require("../utils/db");
-const { audienceLists, audienceWhere, publicWhere } = require("../services/contentShape");
+const { visibleWhere, isStorableText, TOO_LONG } = require("../services/contentShape");
 const presence = require("../sockets/presence");
 const {
-  USER_PUBLIC_SELECT,
+  PRIVATE_OMIT,
   USER_OWN_SELECT,
   GRAPH_INCLUDE,
   shapeProfile,
+  forViewer,
   findProfileWithGraph,
   graphIds,
 } = require("../utils/profileGraph");
-const { asId, listHasId } = require("../utils/ids");
+const { listHasId } = require("../utils/ids");
+const { personId, blockReason, blockedIds } = require("../utils/chatRules");
+const { createLimit } = require("../utils/limits");
+const { ownMediaUrl } = require("../utils/googleDrive");
 const { saveNotification } = require("./notificationController");
 const { sendPushToProfile } = require("../utils/pushNotifications");
 const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
@@ -62,78 +66,116 @@ const loadPlainProfile = async (profileId) =>
     shapeProfile(
       await prisma.profile.findUnique({
         where: { id: String(profileId) },
+        omit: PRIVATE_OMIT,
         include: GRAPH_INCLUDE,
       }),
     ),
   );
 
-// Keep only real Profile columns from a client payload (Mongoose ignored the rest).
 const { Prisma } = require("@prisma/client");
-const PROFILE_WRITABLE = new Set(
-  Object.keys(Prisma.ProfileScalarFieldEnum).filter(
-    (key) => !["id", "user", "createdAt", "updatedAt", "isOfficial", "isVerified"].includes(key),
-  ),
-);
-const profileData = (body = {}) => {
+
+const isMongoId = (value) => MONGO_ID_RE.test(String(value || ""));
+
+// ── what people may change of their own profile ─────────────────────────
+// Every column has to be named here with its type and size: the settings pages,
+// the profile page, the app menu, the map and the AI agent of the website and
+// the app send these. Anything else in the request is ignored. Pictures, the
+// full name and columns the server keeps for itself are never taken from here.
+const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const refuse = (message) => Object.assign(new Error(message), { refused: true });
+
+const text = (label, max) => (value) => {
+  if (value === null) return undefined;
+  if (typeof value !== "string") throw refuse(`${label} must be text`);
+  if (value.length > max) throw refuse(`${label} must be ${max} characters or fewer`);
+  return value;
+};
+// Of places to work and schools people enter a few; the pages show two texts each.
+const entries = (label, detail) => (value) => {
+  if (value === null) return Prisma.DbNull;
+  if (!Array.isArray(value) || value.length > 50) throw refuse(`${label}: up to 50 can be saved`);
+  return value.filter(isPlainObject).map((item) =>
+    Object.fromEntries(["name", detail].map((key) => [key, text(label, 191)(item[key] ?? "")])));
+};
+const menuOrder = (value) => {
+  // The menu has a few dozen entries.
+  if (!Array.isArray(value) || value.length > 300 || value.some((item) => typeof item !== "string" || item.length > 100)) {
+    throw refuse("Invalid app menu order");
+  }
+  return [...new Set(value)];
+};
+const position = (value) => {
+  if (value === null) return Prisma.DbNull;
+  const latitude = Number(value?.latitude);
+  const longitude = Number(value?.longitude);
+  if (!isPlainObject(value) || value.latitude == null || value.longitude == null || !isValidLocation(latitude, longitude)) {
+    throw refuse("Invalid location");
+  }
+  const { timestamp } = value;
+  const known = Number.isFinite(timestamp) || (typeof timestamp === "string" && timestamp.length <= 40);
+  const stored = { latitude, longitude, timestamp: known ? timestamp : new Date().toISOString() };
+  for (const key of ["accuracy", "altitude", "heading", "speed"]) {
+    if (Number.isFinite(value[key])) stored[key] = value[key];
+  }
+  return stored;
+};
+
+// Profile.bio is VARCHAR(255): a longer value is a database error, not a save.
+const BIO_MAX_LENGTH = 255;
+const PROFILE_FIELDS = {
+  username: text("Username", 64),
+  nickname: text("Nickname", 64),
+  displayName: text("Display name", 191),
+  banglaName: text("Bengali name", 191),
+  bio: text("Bio", BIO_MAX_LENGTH),
+  presentAddress: text("Address", 500),
+  permanentAddress: text("Address", 500),
+  workPlaces: entries("Work", "designation"),
+  schools: entries("Education", "degree"),
+  appMenuOrder: menuOrder,
+  lastLocation: position,
+};
+
+/** The columns to save. Throws an error with `refused` and a text for the person when a value does not fit. */
+const profileData = (body) => {
   const data = {};
-  for (const [key, value] of Object.entries(body || {})) {
-    if (PROFILE_WRITABLE.has(key) && value !== undefined) data[key] = value;
+  for (const [key, read] of Object.entries(PROFILE_FIELDS)) {
+    if (!Object.prototype.hasOwnProperty.call(body, key) || body[key] === undefined) continue;
+    const value = read(body[key]);
+    if (value !== undefined) data[key] = value;
   }
   return data;
 };
 
-const isMongoId = (value) => MONGO_ID_RE.test(String(value || ""));
-
-// Profile.bio is VARCHAR(255): a longer value is a database error, not a save.
-const BIO_MAX_LENGTH = 255;
-const bioTooLong = (bio) => bio != null && String(bio).length > BIO_MAX_LENGTH;
-
-// Posts `viewer` may see under the feed's audience rules (public only when
-// signed out); authors always see their own, including Connects-only ones.
-const visiblePostsWhere = async (viewer) => {
-  if (!viewer?._id) return publicWhere(await audienceLists());
-  const viewerId = toId(viewer._id);
-  return { OR: [{ author: viewerId }, audienceWhere(viewerId, await audienceLists(viewer))] };
-};
-
-const isOwnProfileRequest = (req, profileId) => {
-  const ownId = req.profile?._id;
-  if (!ownId || !profileId) return false;
-  if (String(ownId) === String(profileId)) return true;
-  const ownUsername = req.profile?.username;
-  return Boolean(ownUsername && String(ownUsername) === String(profileId));
-};
+// A picture is stored only when it is a file of this app: everybody who sees
+// the profile opens the address. The clients send what the upload answered, or
+// the picture they already have.
+const NOT_UPLOADED = "The picture did not finish uploading. Please add it again.";
+const ownPicture = async (value, current, req) =>
+  typeof value === "string" && value === (current || "") ? value : ownMediaUrl(value, req);
 
 // Live socket presence first, then a fresh DB flag (see sockets/presence.js).
 const computeIsActive = (profile) =>
   Boolean(profile) && presence.statusFromProfile(profile).isActive;
 
-const loadProfileDocument = async (
-  profileId,
-  { lite = false, includePrivateUserFields = false, viewerId = null } = {},
-) => {
+const loadProfileDocument = async (profileId, { lite = false, viewerId = null } = {}) => {
   if (!profileId) return null;
 
   const where = isMongoId(profileId)
     ? { id: String(profileId) }
     : { username: String(profileId) };
 
-  const userSelect = includePrivateUserFields
-    ? USER_OWN_SELECT
-    : USER_PUBLIC_SELECT;
+  // forViewer() leaves the e-mail in when the row found is the viewer's own.
+  const row = lite
+    ? shapeProfile(
+        await prisma.profile.findFirst({
+          where,
+          select: { ...LITE_PROFILE_SELECT, userDoc: { select: USER_OWN_SELECT } },
+        }),
+      )
+    : await findProfileWithGraph(where, { userSelect: USER_OWN_SELECT, populateConnects: true });
 
-  if (lite) {
-    const row = await prisma.profile.findFirst({
-      where,
-      select: { ...LITE_PROFILE_SELECT, userDoc: { select: userSelect } },
-    });
-    return withVisibleLocations(viewerId, shapeProfile(row));
-  }
-
-  return withVisibleLocations(
-    viewerId,
-    await findProfileWithGraph(where, { userSelect, populateConnects: true }),
-  );
+  return withVisibleLocations(viewerId, forViewer(row, viewerId));
 };
 
 exports.prefileHasStory = async function (req, res, next) {
@@ -147,17 +189,16 @@ exports.prefileHasStory = async function (req, res, next) {
     }
     
     if (isValidId(profileId)) {
-      let hasStory = await prisma.story.findFirst({
+      // Only a story this person may open counts.
+      const hasStory = await prisma.story.findFirst({
         where: {
-          author: String(profileId),
-          createdAt: { gte: twentyFourHoursAgo },
+          AND: [
+            { author: profileId, createdAt: { gte: twentyFourHoursAgo } },
+            await visibleWhere(req.profile),
+          ],
         },
         select: { id: true },
       });
-      if (hasStory) {
-        const { hidden } = await audienceLists(req.profile);
-        if (hidden.includes(String(profileId))) hasStory = null;
-      }
       if (hasStory == null) {
         return res.status(200).json({ message: "Story Not Available", hasStory: "no" });
       } else {
@@ -168,7 +209,7 @@ exports.prefileHasStory = async function (req, res, next) {
     }
   } catch (error) {
     console.error("Error in prefileHasStory:", error);
-    return res.status(500).json({ message: "Internal server error", error: error.message });
+    return res.status(500).json({ message: "Internal server error" });
   }
 };
 exports.getProfileImages = async function (req, res, next) {
@@ -183,9 +224,10 @@ exports.getProfileImages = async function (req, res, next) {
           { author: String(profileId) },
           // Mongo's { $ne: "null" } also matched documents without photos.
           { OR: [{ photos: null }, { photos: { not: "null" } }] },
-          await visiblePostsWhere(req.profile),
+          await visibleWhere(req.profile),
         ],
       },
+      omit: { aiEmbedding: true, aiError: true },
       orderBy: { id: "asc" },
     });
 
@@ -272,16 +314,12 @@ exports.profileGet = async function (req, res, next) {
       return res.status(400).json({ message: "Profile ID is required" });
     }
 
-    const profileData = await loadProfileDocument(profileId, {
-      lite,
-      includePrivateUserFields: isOwnProfileRequest(req, profileId),
-      viewerId: req.profile?._id,
-    });
-    if (!profileData) {
+    const found = await loadProfileDocument(profileId, { lite, viewerId: req.profile?._id });
+    if (!found) {
       return res.status(404).json({ message: "Profile Not Found" });
     }
 
-    return res.status(200).json(profileData);
+    return res.status(200).json(found);
   } catch (error) {
     console.error("Error in profileGet:", error);
     return res.status(500).json({ message: "Internal server error" });
@@ -296,16 +334,12 @@ exports.profilePost = async (req, res, next) => {
     }
 
     const lite = Boolean(req.body.lite);
-    const profileData = await loadProfileDocument(profileId, {
-      lite,
-      includePrivateUserFields: isOwnProfileRequest(req, profileId),
-      viewerId: req.profile?._id,
-    });
-    if (!profileData) {
+    const found = await loadProfileDocument(profileId, { lite, viewerId: req.profile?._id });
+    if (!found) {
       return res.status(404).json({ message: "Profile Not Found" });
     }
 
-    return res.status(200).json(profileData);
+    return res.status(200).json(found);
   } catch (error) {
     next(error);
   }
@@ -313,7 +347,6 @@ exports.profilePost = async (req, res, next) => {
 exports.updateCoverPost = async (req, res, next) => {
   // Always the signed-in user's own profile; a profile id in the body is ignored.
   let profileId = req.profile._id;
-  let coverPicUrl = req.body.coverPicUrl;
   try {
     const previous = isValidId(profileId)
       ? await prisma.profile.findUnique({ where: { id: String(profileId) }, select: { id: true, coverPic: true } })
@@ -321,9 +354,11 @@ exports.updateCoverPost = async (req, res, next) => {
     if (!previous) {
       return res.status(404).json({ message: "Profile not found" });
     }
+    const coverPicUrl = await ownPicture(req.body.coverPicUrl, previous.coverPic, req);
+    if (coverPicUrl === null) return res.status(400).json({ message: NOT_UPLOADED });
     await prisma.profile.update({ where: { id: previous.id }, data: { coverPic: coverPicUrl } });
     if (previous.coverPic && previous.coverPic !== coverPicUrl) {
-      await deleteCloudinaryResources([previous.coverPic]);
+      await deleteCloudinaryResources([previous.coverPic], { owner: previous.id });
     }
     // The web stores this answer as the signed-in profile, so send the updated
     // one in the same shape updateProfile returns.
@@ -339,11 +374,16 @@ exports.updateCoverPost = async (req, res, next) => {
 
 exports.updateProfilePic = async (req, res, next) => {
   let profileId = req.profile._id;
-  let profilePicUrl = req.body.profilePicUrl;
   let caption = req.body.caption;
-  let type = req.body.type || "post";
+  // The two kinds of post a new picture makes; the clients send "profilePic".
+  let type = req.body.type === "profilePic" ? "profilePic" : "post";
 
   try {
+    if (!isStorableText(caption)) return res.status(400).json({ message: TOO_LONG });
+    const current = await prisma.profile.findUnique({ where: { id: String(profileId) }, select: { profilePic: true } });
+    const profilePicUrl = req.body.profilePicUrl ? await ownPicture(req.body.profilePicUrl, current?.profilePic, req) : null;
+    if (profilePicUrl === null) return res.status(400).json({ message: NOT_UPLOADED });
+
     let savedPost = await prisma.post.create({
       data: {
         type,
@@ -370,10 +410,7 @@ exports.updateProfilePic = async (req, res, next) => {
 
 exports.updateBioPost = async (req, res, next) => {
   try {
-    let bio = req.body.bio;
-    if (bioTooLong(bio)) {
-      return res.status(400).json({ message: `Bio must be ${BIO_MAX_LENGTH} characters or fewer` });
-    }
+    const { bio } = profileData({ bio: req.body?.bio });
     await prisma.profile.update({
       where: { id: String(req.profile._id) },
       data: { bio },
@@ -385,35 +422,24 @@ exports.updateBioPost = async (req, res, next) => {
     }
     return res.status(404).json({ message: "Profile not found" });
   } catch (error) {
+    if (error.refused) return res.status(400).json({ message: error.message });
     return next(error);
   }
 };
 exports.updateProfile = async (req, res, next) => {
   try {
-    let reqData = { ...req.body };
-
-    if (Object.prototype.hasOwnProperty.call(req.body, "appMenuOrder")) {
-      if (
-        !Array.isArray(req.body.appMenuOrder) ||
-        req.body.appMenuOrder.some(
-          (item) => typeof item !== "string" || item.length > 100,
-        )
-      ) {
-        return res.status(400).json({ message: "Invalid app menu order" });
-      }
-      reqData.appMenuOrder = [...new Set(req.body.appMenuOrder)];
-    }
-
-    if (bioTooLong(reqData.bio)) {
-      return res.status(400).json({ message: `Bio must be ${BIO_MAX_LENGTH} characters or fewer` });
-    }
+    const reqData = profileData(req.body || {});
 
     // Usernames identify accounts (public profile URLs, face login), so two
     // profiles must never share one.
     if (reqData.username !== undefined && reqData.username !== req.profile.username) {
-      const username = typeof reqData.username === "string" ? reqData.username.trim() : "";
-      if (!username || username.length > 64) {
+      const username = reqData.username.trim();
+      if (!username) {
         return res.status(400).json({ message: "Username must be 1-64 characters" });
+      }
+      // A name in the form of an id would be taken for the profile with that id.
+      if (isMongoId(username) || isValidId(username)) {
+        return res.status(400).json({ message: "Please choose another username" });
       }
       const taken = await prisma.profile.count({
         where: { username, NOT: { id: String(req.profile._id) } },
@@ -427,7 +453,7 @@ exports.updateProfile = async (req, res, next) => {
     // A surname is optional: people with one name must be able to save it.
     const firstName = typeof req.body.firstName === "string" ? req.body.firstName.trim() : "";
     if (firstName) {
-      const userId = String(asId(req.profile.user) || req.profile.user);
+      const userId = toId(req.profile.user);
       let surname = req.body.surname;
       if (typeof surname !== "string") {
         const current = await prisma.user.findUnique({ where: { id: userId }, select: { surname: true } });
@@ -435,6 +461,9 @@ exports.updateProfile = async (req, res, next) => {
       }
       surname = surname.trim();
       reqData.fullName = [firstName, surname].filter(Boolean).join(" ");
+      if (reqData.fullName.length > 191) {
+        return res.status(400).json({ message: "Your name must be 191 characters or fewer" });
+      }
 
       await prisma.user.updateMany({
         where: { id: userId },
@@ -444,7 +473,7 @@ exports.updateProfile = async (req, res, next) => {
 
     await prisma.profile.update({
       where: { id: String(req.profile._id) },
-      data: profileData(reqData),
+      data: reqData,
     });
     let updateProfile = await loadOwnProfile(req.profile._id);
 
@@ -453,6 +482,7 @@ exports.updateProfile = async (req, res, next) => {
     }
     return res.json(updateProfile);
   } catch (error) {
+    if (error.refused) return res.status(400).json({ message: error.message });
     return next(error);
   }
 };
@@ -461,15 +491,15 @@ exports.updateProfile = async (req, res, next) => {
 exports.updateBanglaName = async (req, res, next) => {
   try {
     const profileId = req.profile._id;
-    const { banglaName } = req.body;
+    const banglaName = profileData({ banglaName: req.body?.banglaName }).banglaName?.trim();
 
-    if (!banglaName || banglaName.trim().length === 0) {
+    if (!banglaName) {
       return res.status(400).json({ message: "Bengali name cannot be empty" });
     }
 
     const exists = await prisma.profile.updateMany({
       where: { id: String(profileId) },
-      data: { banglaName: banglaName.trim() },
+      data: { banglaName },
     });
     const updatedProfile = exists.count ? await loadOwnProfile(profileId) : null;
 
@@ -483,11 +513,9 @@ exports.updateBanglaName = async (req, res, next) => {
 
     return res.status(404).json({ message: "Profile not found" });
   } catch (error) {
+    if (error.refused) return res.status(400).json({ message: error.message });
     console.error("Error updating Bengali name:", error);
-    return res.status(500).json({
-      message: "Failed to update Bengali name",
-      error: error.message,
-    });
+    return res.status(500).json({ message: "Failed to update Bengali name" });
   }
 };
 
@@ -575,12 +603,12 @@ exports.getNearbyProfiles = async (req, res, next) => {
     });
   } catch (error) {
     console.error("Error in getNearbyProfiles:", error);
-    return res.status(500).json({
-      message: "Internal server error",
-      error: error.message,
-    });
+    return res.status(500).json({ message: "Internal server error" });
   }
 };
+
+// The clients ask for the people they show, at most their whole list of connects.
+const MAX_STATUS_IDS = 1000;
 
 // HTTP-based online status checking
 exports.getOnlineStatus = async (req, res, next) => {
@@ -600,14 +628,16 @@ exports.getOnlineStatus = async (req, res, next) => {
 
     const uniqueIds = [
       ...new Set(rawIds.map((id) => String(id || "").trim()).filter(isMongoId)),
-    ];
+    ].slice(0, MAX_STATUS_IDS);
 
     if (uniqueIds.length === 0) {
       return res.status(400).json({ isActive: false, lastSeen: null, statuses: {} });
     }
 
+    // Across a block nobody sees whether the other is there.
+    const apart = await blockedIds(toId(req.profile));
     const profiles = await prisma.profile.findMany({
-      where: { id: { in: uniqueIds } },
+      where: { id: { in: uniqueIds.filter((id) => !apart.has(id.toLowerCase())) } },
       select: { id: true, isActive: true, lastActive: true },
     });
 
@@ -640,9 +670,24 @@ exports.getOnlineStatus = async (req, res, next) => {
   }
 };
 
+// 300 places with their tags are far below this.
+const MAX_PLACES_BYTES = 5 * 1024 * 1024;
+
+/** The body as text; stops reading when a service sends more than it should. */
+const readUpTo = async (response, maxBytes) => {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > maxBytes) throw new Error("The answer is too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+};
+
 exports.getNearbyPlaces = async (req, res, next) => {
   try {
-    const { latitude, longitude, radius = 2000 } = req.query;
+    const { latitude, longitude } = req.query;
 
     // Validate required parameters
     if (!latitude || !longitude) {
@@ -651,9 +696,12 @@ exports.getNearbyPlaces = async (req, res, next) => {
       });
     }
 
-    const lat = parseFloat(latitude);
-    const lng = parseFloat(longitude);
-    const rad = parseInt(radius);
+    // The clients ask for 2000 metres around the person. A larger area only
+    // costs time here and at the free service that answers; and that service
+    // gets the place to about 100 metres, not where exactly somebody is.
+    const lat = Math.round(parseFloat(latitude) * 1000) / 1000;
+    const lng = Math.round(parseFloat(longitude) * 1000) / 1000;
+    const rad = Math.min(Math.max(parseInt(req.query.radius, 10) || 2000, 100), 5000);
 
     // Validate coordinates
     if (
@@ -697,7 +745,7 @@ exports.getNearbyPlaces = async (req, res, next) => {
             (
                 ${aroundClauses}
             );
-            out center tags;
+            out center tags 300;
         `;
 
     const overpassEndpoints = [
@@ -706,22 +754,13 @@ exports.getNearbyPlaces = async (req, res, next) => {
     ];
 
     const requestBody = new URLSearchParams({ data: query }).toString();
-    const fetchWithTimeout = async (url, options, timeoutMs = 20000) => {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        return await fetch(url, { ...options, signal: controller.signal });
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    };
 
     let data = null;
     let lastError = null;
 
     for (const endpoint of overpassEndpoints) {
       try {
-        const response = await fetchWithTimeout(
+        const response = await fetch(
           endpoint,
           {
             method: "POST",
@@ -732,19 +771,19 @@ exports.getNearbyPlaces = async (req, res, next) => {
               "User-Agent": "connect-app/1.0 (nearby-places)",
             },
             body: requestBody,
+            signal: AbortSignal.timeout(20000), // also while the answer comes in
           },
-          20000,
         );
 
         if (!response.ok) {
-          const errorBody = await response.text().catch(() => "");
+          const errorBody = await readUpTo(response, 20000).catch(() => "");
           lastError = new Error(
             `Overpass API request failed (${endpoint}) with status ${response.status}${errorBody ? `: ${errorBody.slice(0, 200)}` : ""}`,
           );
           continue;
         }
 
-        data = await response.json();
+        data = JSON.parse(await readUpTo(response, MAX_PLACES_BYTES));
         break;
       } catch (requestError) {
         lastError = requestError;
@@ -794,24 +833,24 @@ exports.getNearbyPlaces = async (req, res, next) => {
     });
   } catch (error) {
     console.error("Error fetching nearby places:", error);
-    return res.status(500).json({
-      message: "Failed to fetch nearby places",
-      error: error.message,
-    });
+    return res.status(500).json({ message: "Failed to fetch nearby places" });
   }
 };
 
 const parseTargetProfileId = (req) =>
-  asId(
+  personId(
     req.body?.profileId ||
       req.body?.profile ||
       req.query?.profileId ||
       req.query?.profile,
   );
 
+// Following, unfollowing and following again tells the person once a day.
+const followNews = createLimit({ windowMs: 24 * 60 * 60 * 1000, max: 1 });
+
 exports.followProfile = async (req, res, next) => {
   try {
-    const myId = asId(req.profile?._id);
+    const myId = toId(req.profile);
     const targetId = parseTargetProfileId(req);
     if (!myId) return res.status(401).json({ message: "Unauthorized" });
     if (!targetId) return res.status(400).json({ message: "Invalid profile id" });
@@ -821,6 +860,8 @@ exports.followProfile = async (req, res, next) => {
 
     const target = await prisma.profile.findUnique({ where: { id: targetId }, select: { id: true, fullName: true } });
     if (!target) return res.status(404).json({ message: "Profile not found" });
+    const blocked = await blockReason(myId, targetId);
+    if (blocked) return res.status(403).json({ message: blocked });
 
     const me = await prisma.profile.findUnique({
       where: { id: myId },
@@ -830,14 +871,14 @@ exports.followProfile = async (req, res, next) => {
     if (!me) return res.status(401).json({ message: "Unauthorized" });
 
     // One Follow row replaces both following/followers $addToSet writes.
-    await prisma.follow.createMany({
+    const { count: added } = await prisma.follow.createMany({
       data: [{ follower: myId, following: targetId }],
       skipDuplicates: true,
     });
     me.following = await graphIds.following(myId);
 
     const io = req.app.get("io");
-    if (io && typeof io.to === "function") {
+    if (added && io && typeof io.to === "function" && followNews(`${myId}:${targetId}`)) {
       try {
         await saveNotification(io, {
           receiverId: targetId,
@@ -868,7 +909,7 @@ exports.followProfile = async (req, res, next) => {
 
 exports.unfollowProfile = async (req, res, next) => {
   try {
-    const myId = asId(req.profile?._id);
+    const myId = toId(req.profile);
     const targetId = parseTargetProfileId(req);
     if (!myId) return res.status(401).json({ message: "Unauthorized" });
     if (!targetId) return res.status(400).json({ message: "Invalid profile id" });
@@ -888,7 +929,7 @@ exports.unfollowProfile = async (req, res, next) => {
 
 exports.getFollowStatus = async (req, res, next) => {
   try {
-    const myId = asId(req.profile?._id);
+    const myId = toId(req.profile);
     const targetId = parseTargetProfileId(req);
     if (!myId) return res.status(401).json({ message: "Unauthorized" });
     if (!targetId) return res.status(400).json({ message: "Invalid profile id" });

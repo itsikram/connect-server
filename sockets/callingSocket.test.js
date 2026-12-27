@@ -19,6 +19,7 @@ const pushes = [];
 const savedMessages = [];
 // Pairs where one blocked the other, as `${profile}>${blocked}`.
 const blocked = new Set();
+let blocksReadable = true;
 
 const stub = (relPath, exports) => {
     const resolved = require.resolve(path.join(__dirname, relPath));
@@ -28,11 +29,14 @@ const stub = (relPath, exports) => {
 const fakeProfile = (id) => ({ id, _id: id, fullName: `User ${id}`, profilePic: '', user: null });
 stub('../utils/db', {
     populated: (row) => row,
+    isValidId: (id) => /^[\w-]{1,40}$/.test(id),
     prisma: {
         profile: { findUnique: async ({ where }) => fakeProfile(where.id) },
         block: {
-            count: async ({ where }) =>
-                where.OR.filter((row) => blocked.has(`${row.profile}>${row.blocked}`)).length,
+            count: async ({ where }) => {
+                if (!blocksReadable) throw new Error('no database');
+                return where.OR.filter((row) => blocked.has(`${row.profile}>${row.blocked}`)).length;
+            },
         },
         message: {
             create: async ({ data }) => {
@@ -647,12 +651,12 @@ test('a blocked person cannot ring, in either direction', async () => {
     const pushesBefore = pushes.length;
 
     const first = once(caller, 'audio-call-rejected');
-    caller.emit('audio-call', { to: 'blocker', channelName: 'block-1' });
+    caller.emit('audio-call', { to: 'blocker', channelName: 'blockedcaller-blocker-1' });
     assert.equal((await first).reason, 'declined');
 
     const second = once(blocker, 'video-call-rejected');
-    blocker.emit('video-call', { to: 'blockedcaller', channelName: 'block-2' });
-    assert.equal((await second).channelName, 'block-2');
+    blocker.emit('video-call', { to: 'blockedcaller', channelName: 'blocker-blockedcaller-2' });
+    assert.equal((await second).channelName, 'blocker-blockedcaller-2');
 
     // Longer than the ring timeout: no missed call may follow either.
     await new Promise((resolve) => setTimeout(resolve, 600));
@@ -661,9 +665,9 @@ test('a blocked person cannot ring, in either direction', async () => {
 
     blocked.clear();
     const rings = once(blocker, 'incoming-audio-call');
-    caller.emit('audio-call', { to: 'blocker', channelName: 'block-3' });
+    caller.emit('audio-call', { to: 'blocker', channelName: 'blockedcaller-blocker-3' });
     assert.equal((await rings).from, 'blockedcaller');
-    caller.emit('audio-call-cancel', { to: 'blocker', channelName: 'block-3' });
+    caller.emit('audio-call-cancel', { to: 'blocker', channelName: 'blockedcaller-blocker-3' });
 });
 
 test('call state for a phone that rings from a push: ringing, accepted, finished, unknown', async () => {
@@ -795,5 +799,142 @@ test('someone else calling the callee still hears busy while they ring', async (
     other.emit('audio-call', { to: 'y5', channelName: 'z5-y5', isAudio: true });
     assert.equal((await rejected).reason, 'busy');
     first.emit('audio-call-cancel', { to: 'y5', channelName: 'x5-y5' });
+    await sleep(60);
+});
+
+/* ---------- people who are not in the call ------------------------------- */
+
+test('nobody else can touch a running call, with or without its name', async () => {
+    const caller = await connect('p1');
+    const callee = await connect('q1');
+    const stranger = await connect('stranger1');
+    const channelName = 'p1-q1-t1';
+    caller.emit('audio-call', { to: 'q1', channelName });
+    await once(callee, 'incoming-audio-call');
+    const accepted = [once(caller, 'call-accepted'), once(callee, 'call-accepted')];
+    callee.emit('answer-call', { to: 'p1', channelName, isAudio: true });
+    await Promise.all(accepted);
+
+    const seen = [];
+    [caller, callee, stranger].forEach((socket) => socket.onAny((event) => seen.push(event)));
+    // The last name is one of the stranger's own: passed on, but not the channel of the call on screen.
+    for (const name of [undefined, channelName, 'p1-q1-guess', 'stranger1-p1']) {
+        for (const kind of ['audio', 'video']) {
+            for (const what of ['end', 'cancel', 'reject']) stranger.emit(`${kind}-call-${what}`, { to: 'p1', channelName: name });
+        }
+        stranger.emit('answer-call', { to: 'p1', channelName: name, isAudio: true });
+        stranger.emit('update-call-status', { to: 'p1', channelName: name, status: 'made up' });
+        stranger.emit('call-transcript', { to: 'p1', channelName: name, text: 'made up' });
+        stranger.emit('filter-video', { to: 'p1', channelName: name, filter: 'x' });
+        stranger.emit('audio-call-cancel', { to: 'stranger1', channelName: name });
+        await sleep(60);
+        // Silence for a real name and for a wrong one: trying names tells nothing.
+        if (name !== 'stranger1-p1') assert.deepEqual(seen, []);
+    }
+    assert.equal(callingSocket.callState(channelName, 'p1'), 'accepted');
+    assert.equal(callingSocket.areInCall('q1', 'p1'), true);
+    assert.equal(callingSocket.areInCall('q1', 'stranger1'), false);
+
+    caller.emit('audio-call-end', { to: 'q1', channelName });
+    await once(callee, 'audio-call-ended');
+    assert.equal(callingSocket.callState(channelName, 'q1'), 'finished');
+    assert.equal(callingSocket.callState(channelName, 'stranger1'), 'unknown');
+});
+
+test('a call goes to one person and is named after the two', async () => {
+    const caller = await connect('p2');
+    const callee = await connect('q2');
+    const nothing = noEvent(callee, 'incoming-audio-call');
+    callee.on('incoming-video-call', () => assert.fail('must not ring'));
+    const before = pushes.length;
+    io.sockets.sockets.get(callee.id).join('presence:official');
+    caller.emit('audio-call', { to: 'presence:official', channelName: 'p2-presence:official-1' });
+    caller.emit('audio-call', { to: 'q2', channelName: 'made-up' });
+    caller.emit('audio-call', { to: 'q2', channelName: `p2-q2-${'x'.repeat(80)}` });
+    caller.emit('audio-call', { to: ['q2'], channelName: 'p2-q2-1' });
+    await nothing;
+    assert.equal(pushes.length, before);
+});
+
+test('a blocked person does not learn that somebody is on the phone, and leaves nothing behind', async () => {
+    const caller = await connect('p3');
+    const callee = await connect('q3');
+    const blockedOne = await connect('r3');
+    caller.emit('audio-call', { to: 'q3', channelName: 'p3-q3-1' });
+    await once(callee, 'incoming-audio-call');
+    blocked.add('q3>r3');
+    const before = [pushes.length, savedMessages.length];
+    const answer = once(blockedOne, 'audio-call-rejected');
+    blockedOne.emit('audio-call', { to: 'q3', channelName: 'r3-q3-1' });
+    assert.equal((await answer).reason, 'declined');
+    caller.emit('audio-call-reject', { to: 'q3', channelName: 'p3-q3-1' }); // only the person called declines
+    callee.emit('audio-call-reject', { to: 'p3', channelName: 'p3-q3-1' });
+    await once(caller, 'audio-call-rejected');
+    // Hanging up before the block was looked up.
+    blockedOne.emit('audio-call', { to: 'q3', channelName: 'r3-q3-2' });
+    blockedOne.emit('audio-call-cancel', { to: 'q3', channelName: 'r3-q3-2' });
+    await sleep(80);
+    blocked.clear();
+    assert.equal(pushes.length, before[0]);
+    assert.deepEqual(savedMessages.slice(before[1]).map((m) => m.senderId), ['p3']);
+});
+
+test('no call when it is not known whether one blocked the other', async () => {
+    const caller = await connect('p4');
+    const callee = await connect('q4');
+    const nothing = noEvent(callee, 'incoming-audio-call');
+    const answer = once(caller, 'audio-call-rejected');
+    blocksReadable = false;
+    try {
+        caller.emit('audio-call', { to: 'q4', channelName: 'p4-q4-1' });
+        assert.equal((await answer).reason, 'failed');
+        await nothing;
+    } finally {
+        blocksReadable = true;
+    }
+});
+
+test('ringing the same person again and again ends after ten times in a minute', async () => {
+    const caller = await connect('redialer');
+    const callee = await connect('redialed');
+    for (let i = 0; i < 10; i += 1) {
+        const rings = once(callee, 'incoming-audio-call');
+        caller.emit('audio-call', { to: 'redialed', channelName: `redialer-redialed-${i}` });
+        await rings;
+        caller.emit('audio-call-cancel', { to: 'redialed', channelName: `redialer-redialed-${i}` });
+    }
+    const nothing = noEvent(callee, 'incoming-audio-call');
+    const refused = once(caller, 'audio-call-rejected');
+    caller.emit('audio-call', { to: 'redialed', channelName: 'redialer-redialed-10' });
+    const answer = await refused;
+    assert.equal(answer.reason, 'busy');
+    assert.match(answer.message, /wait a minute/);
+    await nothing;
+    // Others can still be reached.
+    const other = await connect('bystander');
+    caller.emit('audio-call', { to: 'bystander', channelName: 'redialer-bystander-1' });
+    await once(other, 'incoming-audio-call');
+    caller.emit('audio-call-cancel', { to: 'bystander', channelName: 'redialer-bystander-1' });
+    await sleep(60);
+});
+
+test('events about a call this server does not know reach the other person, but not without end', async () => {
+    const one = await connect('restarted1');
+    const two = await connect('restarted2');
+    let count = 0;
+    two.on('call-transcript', () => { count += 1; });
+    for (let i = 0; i < 320; i += 1) {
+        one.emit('call-transcript', { to: 'restarted2', channelName: 'restarted1-restarted2-old', text: `word ${i}` });
+    }
+    for (let i = 0; i < 100 && count < 300; i += 1) await sleep(20);
+    await sleep(100); // none more
+    assert.equal(count, 300);
+    // A call with a record is not limited this way.
+    one.emit('audio-call', { to: 'restarted2', channelName: 'restarted1-restarted2-new' });
+    await once(two, 'incoming-audio-call');
+    const words = once(two, 'call-transcript');
+    one.emit('call-transcript', { to: 'restarted2', channelName: 'restarted1-restarted2-new', text: 'hello' });
+    assert.equal((await words).text, 'hello');
+    one.emit('audio-call-cancel', { to: 'restarted2', channelName: 'restarted1-restarted2-new' });
     await sleep(60);
 });

@@ -12,6 +12,28 @@ const VAPID_PRIVATE = (process.env.VAPID_PRIVATE_KEY || '').trim();
 const VAPID_SUBJECT =
   (process.env.VAPID_SUBJECT || 'mailto:support@connect.app').trim();
 
+// Browsers get their push address from one of these services: Chrome, Edge on
+// Android, Samsung Internet and Opera from Google (some versions: jmt17),
+// Firefox from Mozilla, Safari from Apple, Edge on Windows from Microsoft. The
+// address reaches us from the client, so any other one is not used: the server
+// would send a request to wherever a user tells it to.
+const PUSH_HOSTS = new Set(['fcm.googleapis.com', 'jmt17.google.com']);
+const PUSH_DOMAINS = ['.push.services.mozilla.com', '.push.apple.com', '.notify.windows.com'];
+// Normal use: one or two browsers per person.
+const MAX_SUBSCRIPTIONS = 10;
+const SEND_TIMEOUT_MS = 10 * 1000;
+
+function isPushAddress(endpoint) {
+  if (typeof endpoint !== 'string' || endpoint.length > 2000) return false;
+  try {
+    const { protocol, hostname, port, username, password } = new URL(endpoint);
+    if (protocol !== 'https:' || port || username || password) return false;
+    return PUSH_HOSTS.has(hostname) || PUSH_DOMAINS.some((domain) => hostname.endsWith(domain));
+  } catch {
+    return false;
+  }
+}
+
 let configured = false;
 
 function ensureConfigured() {
@@ -55,7 +77,9 @@ async function sendWebPushToProfile(profileId, payload = {}) {
     where: { id: String(profileId) },
     select: { webPushSubscriptions: true },
   });
-  const subs = jsonArray(profile?.webPushSubscriptions);
+  const subs = jsonArray(profile?.webPushSubscriptions)
+    .filter((sub) => isPushAddress(sub?.endpoint))
+    .slice(-MAX_SUBSCRIPTIONS);
   if (!subs.length) {
     return { successCount: 0, failureCount: 0 };
   }
@@ -115,6 +139,7 @@ async function sendWebPushToProfile(profileId, payload = {}) {
           // Calls should expire quickly; default 24h for other alerts
           TTL: typeof payload.ttl === 'number' ? payload.ttl : 60 * 60 * 24,
           urgency: payload.urgency || 'high',
+          timeout: SEND_TIMEOUT_MS,
         });
         successCount += 1;
       } catch (err) {
@@ -139,6 +164,8 @@ async function sendWebPushToProfile(profileId, payload = {}) {
 }
 
 module.exports = {
+  MAX_SUBSCRIPTIONS,
+  isPushAddress,
   getVapidPublicKey,
   isWebPushReady,
   sendWebPushToProfile,

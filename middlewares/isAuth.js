@@ -3,6 +3,7 @@ const { prisma, populated, pluck } = require("../utils/db");
 const cache = require("../utils/cache");
 const { jwtVerifyKey } = require("../utils/jwtKey");
 const { LISTED_CONNECTS } = require("../utils/profileGraph");
+const { passwordMark, matchesPassword, isBeingReplaced, WITH_PASSWORD } = require("../utils/sessionToken");
 
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
 
@@ -10,21 +11,33 @@ const SECRET_KEY = process.env.JWT_SECRET_KEY;
  * Profile of a user with `user` populated, plus the `connects` / `blockedUsers`
  * id arrays that other modules still read from req.profile (they were arrays
  * on the Mongoose document; now they come from the join tables).
+ * Returns { profile, blockedBy, mark }: `mark` belongs to the current password.
  */
 const readAuthProfile = async (userId) => {
   const row = await prisma.profile.findFirst({
     where: { user: String(userId) },
+    // The addresses of the person's phones and browsers: only the code that
+    // sends to them reads those, so they never end up in an answer.
+    omit: { deviceTokens: true, webPushSubscriptions: true, browserIds: true },
     include: {
-      userDoc: true,
+      userDoc: WITH_PASSWORD,
       connects: { where: LISTED_CONNECTS, select: { connect: true } },
       blockedUsers: { select: { blocked: true } },
+      blockedBy: { select: { profile: true } },
     },
   });
   if (!row) return null;
   populated(row, "user");
   row.connects = pluck(row.connects, "connect");
   row.blockedUsers = pluck(row.blockedUsers, "blocked");
-  return row;
+  const blockedBy = pluck(row.blockedBy, "profile");
+  delete row.blockedBy;
+  const mark = passwordMark(row.user);
+  if (row.user) {
+    const { password: _hash, ...user } = row.user;
+    row.user = user;
+  }
+  return { profile: row, blockedBy, mark };
 };
 
 // Every authenticated request needs this profile; keep it for 30s. Any write
@@ -43,13 +56,30 @@ const copyRow = (value) => {
   return out;
 };
 
-const loadAuthProfile = async (userId) => {
-  if (!userId) return null;
-  const row = await cache.wrap(`auth:${userId}`, AUTH_PROFILE_TTL_MS, AUTH_PROFILE_TAGS, () =>
-    readAuthProfile(userId),
-  );
-  // A copy per request: handlers may modify req.profile.
-  return row ? copyRow(row) : null;
+const authEntry = (userId) =>
+  userId
+    ? cache.wrap(`auth:${userId}`, AUTH_PROFILE_TTL_MS, AUTH_PROFILE_TAGS, () => readAuthProfile(userId))
+    : null;
+
+// A copy per request: handlers may modify req.profile. `blockedBy` (who blocked
+// this person) is for the visibility rules only; not enumerable, so that it
+// never ends up in an answer.
+const profileOf = (entry) =>
+  entry
+    ? Object.defineProperty(copyRow(entry.profile), "blockedBy", { value: [...entry.blockedBy], enumerable: false })
+    : null;
+
+const loadAuthProfile = async (userId) => profileOf(await authEntry(userId));
+
+/**
+ * The profile a login token belongs to, or null when there is none or the
+ * password was changed since. Throws for an invalid or expired token.
+ */
+const profileForToken = async (token) => {
+  const decoded = jwt.verify(token, jwtVerifyKey(SECRET_KEY));
+  const entry = await authEntry(decoded.user_id);
+  if (!entry) return null;
+  return matchesPassword(decoded, entry.mark) || isBeingReplaced(token) ? profileOf(entry) : null;
 };
 
 // Online status allows 5 minutes of silence, so write presence (isActive,
@@ -83,8 +113,7 @@ let isAuth = async (req, res, next) => {
       });
     }
 
-    let { user_id } = jwt.verify(token, jwtVerifyKey(SECRET_KEY));
-    let profileData = await loadAuthProfile(user_id);
+    const profileData = await profileForToken(token);
     if (!profileData) {
       return res.status(401).json({
         message: "You are not a authenticated User",
@@ -118,7 +147,7 @@ let isAuth = async (req, res, next) => {
         .update({ where: { id: profileData.id }, data: updateData })
         .catch(() => {});
       prisma.user
-        .updateMany({ where: { id: String(user_id) }, data: { lastLogin: Date.now() } })
+        .updateMany({ where: { id: String(profileData.user?.id) }, data: { lastLogin: Date.now() } })
         .catch(() => {});
     }
 
@@ -139,5 +168,6 @@ let isAuth = async (req, res, next) => {
 };
 
 isAuth.loadAuthProfile = loadAuthProfile;
+isAuth.profileForToken = profileForToken;
 
 module.exports = isAuth;

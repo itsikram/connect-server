@@ -4,7 +4,8 @@ const { enqueueCategorization } = require('../services/contentCategorizationQueu
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
 const { invalidateFeed } = require('../services/feed/feedService')
 const { forgetWatch } = require('../services/feed/watchViews')
-const { parseDriveMediaUrl, getDriveFileMeta } = require('../utils/googleDrive')
+const { parseDriveMediaUrl, ownMediaUrl, getDriveFileMeta } = require('../utils/googleDrive')
+const { createLimit } = require('../utils/limits')
 const { readMediaUrl, readAudience, isAudience, readText, isCloudinaryUrl } = require('../utils/postInput')
 const {
     profileArgs,
@@ -15,18 +16,11 @@ const {
     shapePost,
     deleteCommentsWhere,
     removeContent,
-    audienceLists,
-    audienceWhere,
-    publicWhere,
+    visibleWhere,
+    canOpen,
+    TOO_LONG,
+    isStorableText,
 } = require('../services/contentShape')
-
-// Watches `viewer` may see under the feed's audience rules (public only when
-// signed out); authors always see their own, including Connects-only ones.
-const visibleWhere = async (viewer) => {
-    if (!viewer?._id) return publicWhere(await audienceLists())
-    const viewerId = toId(viewer._id)
-    return { OR: [{ author: viewerId }, audienceWhere(viewerId, await audienceLists(viewer))] }
-}
 
 // comments: author (profilePic, user{firstName, surname}), replies with full author
 const watchComments = commentInclude(
@@ -36,11 +30,47 @@ const watchComments = commentInclude(
 
 const fullWatchInclude = () => watchInclude({ author: profileArgs(), comments: watchComments })
 
+/** `?limit=` as a page size: missing, zero, negative or huge values never return everything. */
+const pageSizeOf = (value, normal, max) => Math.min(Math.max(parseInt(value, 10) || normal, 1), max)
+
+// A thumbnail downloads the whole video and runs ffmpeg on it: two at a time,
+// with a short line behind them, and ten per person in ten minutes (people post
+// one or two). Beyond that a video is saved without a picture of its own.
+const THUMBNAILS_AT_ONCE = 2
+const THUMBNAILS_WAITING = 6
+const mayMakeThumbnail = createLimit({ windowMs: 10 * 60 * 1000, max: 10 })
+const thumbnailLine = []
+let thumbnailsRunning = 0
+// Storage that never answers must not keep a place for good.
+const THUMBNAIL_MS = 5 * 60 * 1000
+// The website waits 30 seconds for its answer. A picture that takes longer is
+// added to the video afterwards.
+const ANSWER_WITHIN_MS = 20 * 1000
+const within = (promise, ms, otherwise) => {
+    let timer
+    const late = new Promise((resolve, reject) => { timer = setTimeout(() => otherwise(resolve, reject), ms) })
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+}
+
+const makeThumbnail = async (videoUrl, owner) => {
+    if (!mayMakeThumbnail(String(owner)) || thumbnailLine.length >= THUMBNAILS_WAITING) throw new Error('too many videos at once')
+    if (thumbnailsRunning >= THUMBNAILS_AT_ONCE) await new Promise((resolve) => thumbnailLine.push(resolve))
+    else thumbnailsRunning += 1
+    try {
+        return await within(generateAndUploadThumbnail(videoUrl, { owner }), THUMBNAIL_MS, (_, reject) => reject(new Error('took too long')))
+    } finally {
+        // The next one takes over this place
+        if (thumbnailLine.length) thumbnailLine.shift()()
+        else thumbnailsRunning -= 1
+    }
+}
+
 exports.createWatch = async (req, res, next) => {
     const profileId = toId(req.profile._id)
     const body = req.body || {}
+    if (!isStorableText(body.caption)) return res.status(400).json({ message: TOO_LONG })
     const caption = readText(body.caption)
-    const feeling = readText(body.feeling).trim()
+    const feeling = readText(body.feeling).trim().slice(0, 191)
     // Anything but 1, 2 or 3 is saved as Only Me, never wider than asked.
     const audience = readAudience(body.audience)
 
@@ -49,15 +79,15 @@ exports.createWatch = async (req, res, next) => {
         if (!video.url && !video.invalid) {
             return res.status(400).json({ message: 'videoUrl is required' })
         }
-        const videoUrl = video.url
         // Only a video uploaded to this app's storage (/upload/video): the
         // server reads the file to make its thumbnail, and people's players
         // open the address.
-        if (video.invalid || !(parseDriveMediaUrl(videoUrl) || isCloudinaryUrl(videoUrl))) {
+        const videoUrl = video.invalid ? null : await ownMediaUrl(video.url, req)
+        if (!videoUrl) {
             return res.status(400).json({ message: 'The video did not finish uploading. Please add it again.' })
         }
         const ownThumbnail = readMediaUrl(body.thumbnailUrl)
-        const thumbnailUrl = ownThumbnail.invalid ? null : ownThumbnail.url
+        const thumbnailUrl = ownThumbnail.url ? await ownMediaUrl(ownThumbnail.url, req) : null
 
         const cloudinaryFrameThumb = (url) => {
             if (!url || !url.includes('/upload/')) return ''
@@ -68,6 +98,7 @@ exports.createWatch = async (req, res, next) => {
         }
 
         let thumbnail = thumbnailUrl || ''
+        let lateThumbnail = null
         const driveFile = parseDriveMediaUrl(videoUrl)
         if (thumbnail && driveFile) {
             // With its own thumbnail the file is not read below, so check here
@@ -86,8 +117,10 @@ exports.createWatch = async (req, res, next) => {
         }
         if (!thumbnail) {
             try {
-                const result = await generateAndUploadThumbnail(videoUrl)
-                thumbnail = result?.secure_url || ''
+                const job = makeThumbnail(videoUrl, req.profile._id)
+                job.catch(() => {}) // looked at below, now or after the answer
+                const result = await within(job, ANSWER_WITHIN_MS, (resolve) => { lateThumbnail = job; resolve(null) })
+                thumbnail = result?.secure_url || (lateThumbnail && isCloudinaryUrl(videoUrl) && cloudinaryFrameThumb(videoUrl)) || ''
             } catch (thumbErr) {
                 if (thumbErr.code === 'VIDEO_NOT_FOUND') {
                     return res.status(400).json({ message: 'The video did not finish uploading. Please add it again.' })
@@ -109,6 +142,10 @@ exports.createWatch = async (req, res, next) => {
                 audience,
             },
         })
+        lateThumbnail?.then((result) => result?.secure_url && prisma.watch.updateMany({
+            where: { id: savedData.id, thumbnail },
+            data: { thumbnail: result.secure_url },
+        })).catch((error) => console.warn('Watch thumbnail could not be added later:', error.message))
         enqueueCategorization(savedData.id, 'watch')
         // Their own new video leads their video feed on the next visit.
         invalidateFeed(profileId)
@@ -148,7 +185,7 @@ exports.deleteWatch = async (req, res, next) => {
             return res.status(403).json({ message: 'Not authorized to delete this watch' })
         }
 
-        const { comments, replies, commentIds } = await deleteCommentsWhere({ watch: existing.id })
+        const { attachments, commentIds } = await deleteCommentsWhere({ watch: existing.id })
         await removeContent('watch', existing.id)
         await prisma.$transaction([
             prisma.cmntReply.deleteMany({ where: { parent: { in: commentIds } } }),
@@ -159,9 +196,8 @@ exports.deleteWatch = async (req, res, next) => {
         await deleteCloudinaryResources([
             existing.videoUrl,
             existing.thumbnail,
-            ...comments.map((comment) => comment.attachment),
-            ...replies.map((reply) => reply.attachment),
-        ])
+            ...attachments,
+        ], { owner: existing.author, since: existing.createdAt })
         return res.status(200).json({
             message: 'Watch Deleted Successfully',
             watchId,
@@ -180,7 +216,7 @@ const listFields = {
 exports.getRelatedWatchs = async (req, res, next) => {
 
     try {
-        const pageSize = Math.min(parseInt(req.query.limit, 10) || 24, 40);
+        const pageSize = pageSizeOf(req.query.limit, 24, 40);
         const watches = await prisma.watch.findMany({
             where: await visibleWhere(req.profile),
             select: {
@@ -218,7 +254,7 @@ exports.searchWatches = async (req, res, next) => {
     try {
         const query = String(req.query.q || '').trim().slice(0, 100)
         if (!query) return res.status(200).json([])
-        const pageSize = Math.min(parseInt(req.query.limit, 10) || 10, 30)
+        const pageSize = pageSizeOf(req.query.limit, 10, 30)
 
         const matchingProfiles = await prisma.profile.findMany({
             where: { OR: [{ fullName: containsInsensitive(query) }, { displayName: containsInsensitive(query) }] },
@@ -260,9 +296,11 @@ exports.getMyWatchs = async (req, res, next) => {
         }
         if (!isValidId(profile_id)) return res.json().status(400)
         const watchs = await prisma.watch.findMany({
-            where: { AND: [{ author: toId(profile_id) }, await visibleWhere(req.profile)] },
+            where: { AND: [{ author: String(profile_id) }, await visibleWhere(req.profile)] },
             include: fullWatchInclude(),
             orderBy: { createdAt: 'desc' },
+            // The profile page has no pages: more than anybody posted so far
+            take: 1000,
         })
 
         res.json(watchs.map(shapeWatch)).status(200)
@@ -283,8 +321,7 @@ exports.getSingleWatch = async (req, res, next) => {
         watchId = String(watchId)
 
         // A watch the viewer may not see answers like a missing one.
-        const visible = await prisma.watch.count({ where: { AND: [{ id: watchId }, await visibleWhere(req.profile)] } })
-        const watch = visible
+        const watch = await canOpen('watch', watchId, req.profile)
             ? shapeWatch(await prisma.watch.findUnique({ where: { id: watchId }, include: fullWatchInclude() }))
             : null
 
@@ -306,6 +343,7 @@ exports.updateWatch = async (req, res, next) => {
         let authorId = toId(req.profile?._id)
 
         let updateFields = {}
+        if (!isStorableText(caption)) return res.status(400).json({ message: TOO_LONG })
         if (caption !== undefined) updateFields.caption = caption
         if (audience !== undefined) {
             if (!isAudience(audience)) {
@@ -318,10 +356,9 @@ exports.updateWatch = async (req, res, next) => {
             return res.status(400).json({ message: 'Nothing to update' })
         }
 
-        let where = { id: String(watchId) }
-        if (authorId) where.author = authorId
-
-        const { count } = isValidId(watchId) ? await prisma.watch.updateMany({ where, data: updateFields }) : { count: 0 }
+        const { count } = isValidId(watchId) && authorId
+            ? await prisma.watch.updateMany({ where: { id: String(watchId), author: authorId }, data: updateFields })
+            : { count: 0 }
 
         if (count) {
             enqueueCategorization(String(watchId), 'watch')
@@ -340,7 +377,7 @@ exports.updateWatch = async (req, res, next) => {
 
 exports.getProfileWatch = async (req, res, next) => {
     const profileId = req.query.profile
-    const pageNumber = Math.max(parseInt(req.query.pageNumber, 10) || 1, 1)
+    const pageNumber = pageSizeOf(req.query.pageNumber, 1, 100000)
     const limit = 3
     try {
         if (profileId && !isValidId(profileId)) {
@@ -383,10 +420,17 @@ exports.shareWatch = async (req, res, next) => {
         if (!isValidId(watchId)) {
             return res.status(400).json({ message: 'Watch share failed' })
         }
+        if (!isStorableText(caption)) return res.status(400).json({ message: TOO_LONG })
 
-        const theWatch = await prisma.watch.findUnique({ where: { id: String(watchId) } })
+        // A video this person may not open answers like a missing one.
+        const theWatch = await canOpen('watch', watchId, req.profile) ? await prisma.watch.findUnique({ where: { id: watchId } }) : null
         if (!theWatch) {
             return res.status(404).json({ message: 'Watch not found' })
+        }
+        // A share shows it to other people, so of somebody else's videos only
+        // those that everybody can see anyway.
+        if (theWatch.author !== profileId && !(await canOpen('watch', watchId))) {
+            return res.status(403).json({ message: 'Only public videos can be shared.' })
         }
 
         const savedPost = await prisma.post.create({

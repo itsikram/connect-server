@@ -11,18 +11,20 @@ const { completeWithPhotos } = require("./aiCompleteController");
 const { shrinkForAi } = require("../utils/imageVariants");
 const { normalizeNutrition } = require("../utils/fitnessNutrition");
 const { sendPushToProfile } = require("../utils/pushNotifications");
+const { isRealDate, badRequest } = require("../utils/toolInput");
+
+const validationError = (message) => Object.assign(new Error(message), { name: "ValidationError" });
 
 const startOfDay = (value = new Date()) => {
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) throw new Error("Invalid date");
+  if (!isRealDate(date)) throw validationError("The date is not valid.");
   date.setHours(0, 0, 0, 0);
   return date;
 };
 const endOfDay = (value = new Date()) => new Date(startOfDay(value).getTime() + 86400000);
 const owner = (req) => (req.profile?._id != null ? String(req.profile._id) : undefined);
-const badRequest = (res, message) => res.status(400).json({ success: false, message });
 const handleError = (res, error) => {
-  if (error?.name === "ValidationError" || error?.name === "CastError") return badRequest(res, error.message);
+  if (error?.name === "ValidationError") return badRequest(res, error.message);
   console.error("Fitness request failed:", error);
   return res.status(500).json({ success: false, message: "Fitness request failed" });
 };
@@ -114,6 +116,8 @@ const isValidTimezone = (value) => {
 // ── Validation formerly done by the Mongoose schemas (enums, ranges, required) ──
 const WORKOUT_TYPES = ["walking", "running", "cycling", "strength", "hiit", "yoga", "swimming", "sports", "cardio", "other"];
 const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
+// Lists: a meal has a few foods, a workout about ten exercises.
+const MAX_ITEMS = 100;
 const SCHEMAS = {
   FitnessProfile: {
     sex: { type: "string", enum: ["male", "female", "other"], required: true },
@@ -126,8 +130,8 @@ const SCHEMAS = {
     startWeightKg: { type: "number", min: 25, max: 350 },
     timezone: { type: "string", trim: true, maxlength: 80 },
     targetWeightKg: { type: "number", min: 25, max: 350 },
-    dietaryPreferences: { type: "stringArray", default: () => [] },
-    allergies: { type: "stringArray", default: () => [] },
+    dietaryPreferences: { type: "stringArray", maxItems: 50, maxlength: 120, default: () => [] },
+    allergies: { type: "stringArray", maxItems: 50, maxlength: 120, default: () => [] },
     onboardingCompleted: { type: "boolean" },
   },
   Meal: {
@@ -143,9 +147,10 @@ const SCHEMAS = {
     notes: { type: "string", trim: true, maxlength: 1000 },
     source: { type: "string", enum: ["manual", "gemini", "placeholder"] },
     imageUrl: { type: "string", trim: true, maxlength: 2000 },
-    analysis: { type: "json" },
+    analysis: { type: "json", maxlength: 20000 },
     foods: {
       type: "subdocs",
+      maxItems: MAX_ITEMS,
       default: () => [],
       of: {
         name: { type: "string", trim: true, maxlength: 160 },
@@ -172,14 +177,14 @@ const SCHEMAS = {
     timezone: { type: "string", trim: true, maxlength: 80 },
     days: {
       type: "numberArray",
+      maxItems: 7,
       default: () => [0, 1, 2, 3, 4, 5, 6],
       validate: (days) => days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6),
-      validateMessage: "days must contain weekdays from 0 to 6",
     },
     enabled: { type: "boolean" },
     message: { type: "string", trim: true, maxlength: 300 },
-    notificationId: { type: "string", trim: true },
-    autoKey: { type: "string", trim: true },
+    notificationId: { type: "string", trim: true, maxlength: 191 },
+    autoKey: { type: "string", trim: true, maxlength: 120 },
   },
   WorkoutLog: {
     date: { type: "date", required: true },
@@ -190,6 +195,7 @@ const SCHEMAS = {
     caloriesBurned: { type: "number", min: 0, max: 5000 },
     exercises: {
       type: "subdocs",
+      maxItems: MAX_ITEMS,
       default: () => [],
       of: {
         name: { type: "string", trim: true, maxlength: 120, required: true },
@@ -209,69 +215,78 @@ const SCHEMAS = {
   },
 };
 
-const validationError = (model, path, message) =>
-  Object.assign(new Error(`${model} validation failed: ${path}: ${message}`), { name: "ValidationError" });
-const castError = (model, path, kind, value) =>
-  Object.assign(new Error(`Cast to ${kind} failed for value "${value}" (type ${typeof value}) at path "${path}" for model "${model}"`), { name: "CastError" });
+/** "exercises.0.weightKg" -> "Exercises weight kg": people read these messages. */
+const label = (path) => {
+  const words = path.replace(/\.\d+(?=\.|$)/g, "").replace(/\./g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+const invalid = (path, problem = "is not valid") => validationError(`${label(path)} ${problem}.`);
 
-const castBoolean = (model, path, value) => {
+const castBoolean = (path, value) => {
   if (typeof value === "boolean") return value;
   if ([1, "1", "true", "yes"].includes(value)) return true;
   if ([0, "0", "false", "no"].includes(value)) return false;
-  throw castError(model, path, "Boolean", value);
+  throw invalid(path);
 };
 
-function castValue(model, path, spec, value) {
+const castList = (path, spec, value) => {
+  const list = Array.isArray(value) ? value : [value];
+  if (list.length > spec.maxItems) throw invalid(path, `can have at most ${spec.maxItems} entries`);
+  return list;
+};
+
+function castValue(path, spec, value) {
   if (value === null || (value === "" && spec.type !== "string")) {
-    if (spec.required) throw validationError(model, path, `Path \`${path}\` is required.`);
+    if (spec.required) throw invalid(path, "is required");
     return null;
   }
   switch (spec.type) {
     case "number": {
       let number = typeof value === "number" ? value : Number(value);
-      if (typeof value === "boolean" || !Number.isFinite(number)) throw castError(model, path, "Number", value);
+      if (typeof value === "boolean" || !Number.isFinite(number)) throw invalid(path, "must be a number");
       if (spec.integer) number = Math.round(number);
-      if (spec.min !== undefined && number < spec.min) throw validationError(model, path, `Path \`${path}\` (${number}) is less than minimum allowed value (${spec.min}).`);
-      if (spec.max !== undefined && number > spec.max) throw validationError(model, path, `Path \`${path}\` (${number}) is more than maximum allowed value (${spec.max}).`);
+      if (spec.min !== undefined && number < spec.min) throw invalid(path, `must be at least ${spec.min}`);
+      if (spec.max !== undefined && number > spec.max) throw invalid(path, `must be at most ${spec.max}`);
       return number;
     }
     case "string": {
-      if (typeof value === "object") throw castError(model, path, "string", value);
+      if (typeof value === "object") throw invalid(path);
       let text = String(value);
       if (spec.trim) text = text.trim();
-      if (spec.required && !text) throw validationError(model, path, `Path \`${path}\` is required.`);
-      if (spec.enum && !spec.enum.includes(text)) throw validationError(model, path, `\`${text}\` is not a valid enum value for path \`${path}\`.`);
-      if (spec.maxlength !== undefined && text.length > spec.maxlength) throw validationError(model, path, `Path \`${path}\` (\`${text}\`) is longer than the maximum allowed length (${spec.maxlength}).`);
-      if (spec.match && !spec.match.test(text)) throw validationError(model, path, `Path \`${path}\` is invalid (${text}).`);
+      if (spec.required && !text) throw invalid(path, "is required");
+      if (spec.enum && !spec.enum.includes(text)) throw invalid(path);
+      if (spec.maxlength !== undefined && text.length > spec.maxlength) throw invalid(path, `can have at most ${spec.maxlength} characters`);
+      if (spec.match && !spec.match.test(text)) throw invalid(path);
       return text;
     }
     case "boolean":
-      return castBoolean(model, path, value);
+      return castBoolean(path, value);
     case "date": {
       const date = value instanceof Date ? value : new Date(value);
-      if (Number.isNaN(date.getTime())) throw castError(model, path, "date", value);
+      if (!isRealDate(date)) throw invalid(path);
       return date;
     }
-    case "numberArray":
-    case "stringArray": {
-      const list = (Array.isArray(value) ? value : [value]).map((item, index) => {
-        if (spec.type === "stringArray") return String(item);
+    case "json":
+      if (JSON.stringify(value).length > spec.maxlength) throw invalid(path, "is too long");
+      return value;
+    case "numberArray": {
+      const list = castList(path, spec, value).map((item) => {
         const number = Number(item);
-        if (item === null || item === "" || !Number.isFinite(number)) throw castError(model, `${path}.${index}`, "[Number]", item);
+        if (item === null || item === "" || !Number.isFinite(number)) throw invalid(path);
         return number;
       });
-      if (spec.validate && !spec.validate(list)) throw validationError(model, path, spec.validateMessage);
+      if (spec.validate && !spec.validate(list)) throw invalid(path);
       return list;
     }
-    case "subdocs": {
-      const list = Array.isArray(value) ? value : [value];
-      return list.map((item, index) => {
-        if (!item || typeof item !== "object") throw castError(model, `${path}.${index}`, "Embedded", item);
+    case "stringArray":
+      return castList(path, spec, value).map((item) => castValue(path, { type: "string", maxlength: spec.maxlength }, item ?? ""));
+    case "subdocs":
+      return castList(path, spec, value).map((item, index) => {
+        if (!item || typeof item !== "object") throw invalid(path);
         // Mongoose gave every array subdocument its own _id.
-        const subId = item._id != null && isValidId(String(item._id)) ? String(item._id) : newId();
-        return { _id: subId, ...castFields(model, spec.of, item, { partial: false, prefix: `${path}.${index}.`, strict: true }) };
+        const subId = isValidId(item._id) ? item._id : newId();
+        return { _id: subId, ...castFields(spec.of, item, { partial: false, prefix: `${path}.${index}.`, strict: true }) };
       });
-    }
     default:
       return value;
   }
@@ -281,7 +296,7 @@ function castValue(model, path, spec, value) {
  * Cast + validate like a Mongoose document (partial = update validators: only
  * the supplied paths are checked). Unknown keys pass through unless strict.
  */
-function castFields(model, specs, data, { partial = false, prefix = "", strict = false } = {}) {
+function castFields(specs, data, { partial = false, prefix = "", strict = false } = {}) {
   const out = {};
   if (!strict) {
     Object.keys(data).forEach((key) => {
@@ -292,22 +307,36 @@ function castFields(model, specs, data, { partial = false, prefix = "", strict =
     const value = data[key];
     if (value === undefined) {
       if (partial) continue;
-      if (spec.required) throw validationError(model, `${prefix}${key}`, `Path \`${prefix}${key}\` is required.`);
+      if (spec.required) throw invalid(`${prefix}${key}`, "is required");
       if (spec.default) out[key] = spec.default();
       continue;
     }
-    out[key] = castValue(model, `${prefix}${key}`, spec, value);
+    out[key] = castValue(`${prefix}${key}`, spec, value);
   }
   return out;
 }
 
-const validateDoc = (model, data, options) => castFields(model, SCHEMAS[model], data, options);
+const validateDoc = (model, data, options) => castFields(SCHEMAS[model], data, options);
 
 // Invalid ids used to raise a Mongoose CastError (400) before reaching the DB.
-const requireId = (model, id) => {
-  if (!isValidId(String(id ?? ""))) throw castError(model, "_id", "ObjectId", id);
-  return String(id);
+const requireId = (id) => {
+  if (!isValidId(id)) throw validationError("This entry does not exist.");
+  return id;
 };
+
+// The most one person can store. Normal use: four meals and one workout a
+// day, a handful of reminders (six are made automatically).
+const MAX_REMINDERS = 200;
+const MAX_A_DAY = 100;
+const MAX_ENTRIES = 20000;
+/** Refuses (400) when there are already `max` rows that match. */
+const requireRoom = async (model, where, max, message) => {
+  if ((await prisma[model].count({ where })) >= max) throw validationError(message);
+};
+const requireRoomOnDay = (model, user, date, id) =>
+  requireRoom(model, { user, date: dayRange(date), ...(id ? { id: { not: id } } : {}) }, MAX_A_DAY, `You can add at most ${MAX_A_DAY} entries a day.`);
+const requireRoomInDiary = (model, user) =>
+  requireRoom(model, { user }, MAX_ENTRIES, "Your fitness diary is full. Please delete some old entries first.");
 
 const DEFAULT_TARGET_NOTIFICATIONS = { calories: false, protein: false, weight: false };
 const shapeProfile = (profile) => profile && {
@@ -607,13 +636,13 @@ const dashboard = async (req, res) => {
     const streakStart = new Date(dayStart.getTime() - 120 * 86400000);
     const [rawProfile, meals, totals, burn, latestWeight, reminders, daily, workouts, weekMeals, weekWorkouts, mealDays, workoutDays, habitDays] = await Promise.all([
       findProfile(user),
-      prisma.meal.findMany({ where: { user, date: { gte: dayStart, lt: endOfDay(date) } }, orderBy: [{ date: "asc" }, { createdAt: "asc" }] }).then((rows) => rows.map(shapeMeal)),
+      prisma.meal.findMany({ where: { user, date: { gte: dayStart, lt: endOfDay(date) } }, orderBy: [{ date: "asc" }, { createdAt: "asc" }], take: MAX_A_DAY }).then((rows) => rows.map(shapeMeal)),
       getDailyTotals(user, date),
       getDailyBurn(user, date),
       latestWeightLog(user),
-      prisma.reminder.findMany({ where: { user, enabled: true }, orderBy: { time: "asc" } }).then((rows) => rows.map(shapeReminder)),
+      prisma.reminder.findMany({ where: { user, enabled: true }, orderBy: { time: "asc" }, take: MAX_REMINDERS }).then((rows) => rows.map(shapeReminder)),
       prisma.fitnessDailyLog.findUnique({ where: { user_date: { user, date: dayStart } } }),
-      prisma.workoutLog.findMany({ where: { user, date: { gte: dayStart, lt: endOfDay(date) } }, orderBy: { date: "desc" } }).then((rows) => rows.map(shapeWorkout)),
+      prisma.workoutLog.findMany({ where: { user, date: { gte: dayStart, lt: endOfDay(date) } }, orderBy: { date: "desc" }, take: MAX_A_DAY }).then((rows) => rows.map(shapeWorkout)),
       prisma.meal.findMany({ where: { user, date: { gte: weekStart, lt: endOfDay(date) } }, select: { id: true, date: true, calories: true } }),
       prisma.workoutLog.findMany({ where: { user, date: { gte: weekStart, lt: endOfDay(date) } }, select: { id: true, date: true, durationMin: true, caloriesBurned: true } }),
       prisma.meal.findMany({ where: { user, date: { gte: streakStart } }, select: { date: true } }),
@@ -691,7 +720,7 @@ const dashboard = async (req, res) => {
 const listMeals = async (req, res) => {
   try {
     const date = req.query.date || new Date();
-    const meals = (await prisma.meal.findMany({ where: { user: owner(req), date: dayRange(date) }, orderBy: { createdAt: "desc" } })).map(shapeMeal);
+    const meals = (await prisma.meal.findMany({ where: { user: owner(req), date: dayRange(date) }, orderBy: { createdAt: "desc" }, take: MAX_A_DAY })).map(shapeMeal);
     return res.json({ success: true, meals, totals: await getDailyTotals(owner(req), date) });
   } catch (error) { return handleError(res, error); }
 };
@@ -727,6 +756,8 @@ const createMeal = async (req, res) => {
     const mealDate = new Date(date || Date.now());
     if (Number.isNaN(mealDate.getTime())) return badRequest(res, "A valid meal date is required");
     const data = validateDoc("Meal", { date: mealDate, mealType, name, servings, calories, proteinG, carbsG, fatG, fiberG, notes, source, imageUrl, analysis, foods, userConfirmedAt: new Date() });
+    await requireRoomInDiary("meal", owner(req));
+    await requireRoomOnDay("meal", owner(req), data.date);
     const meal = shapeMeal(await prisma.meal.create({ data: { ...data, user: owner(req) } }));
     const totals = await getDailyTotals(owner(req), meal.date);
     try {
@@ -740,7 +771,7 @@ const createMeal = async (req, res) => {
 
 const getMeal = async (req, res) => {
   try {
-    const meal = shapeMeal(await prisma.meal.findFirst({ where: { id: requireId("Meal", req.params.id), user: owner(req) } }));
+    const meal = shapeMeal(await prisma.meal.findFirst({ where: { id: requireId(req.params.id), user: owner(req) } }));
     if (!meal) return res.status(404).json({ success: false, message: "Meal not found" });
     return res.json({ success: true, meal });
   } catch (error) {
@@ -756,8 +787,9 @@ const updateMeal = async (req, res) => {
       update.date = new Date(update.date);
       if (Number.isNaN(update.date.getTime())) return badRequest(res, "A valid meal date is required");
     }
-    const id = requireId("Meal", req.params.id);
+    const id = requireId(req.params.id);
     const data = validateDoc("Meal", update, { partial: true });
+    if (data.date) await requireRoomOnDay("meal", owner(req), data.date, id);
     const { count } = await prisma.meal.updateMany({ where: { id, user: owner(req) }, data });
     if (!count) return res.status(404).json({ success: false, message: "Meal not found" });
     const meal = shapeMeal(await prisma.meal.findUnique({ where: { id } }));
@@ -767,7 +799,7 @@ const updateMeal = async (req, res) => {
 
 const deleteMeal = async (req, res) => {
   try {
-    const meal = await prisma.meal.findFirst({ where: { id: requireId("Meal", req.params.id), user: owner(req) } });
+    const meal = await prisma.meal.findFirst({ where: { id: requireId(req.params.id), user: owner(req) } });
     if (!meal) return res.status(404).json({ success: false, message: "Meal not found" });
     await prisma.meal.delete({ where: { id: meal.id } });
     return res.json({ success: true, totals: await getDailyTotals(owner(req), meal.date) });
@@ -828,6 +860,7 @@ const addWeight = async (req, res) => {
     const fields = pick(req.body, ["weightKg", "bodyFatPercent", "note"]);
     const existingWeight = await prisma.weightLog.findUnique({ where: { user_date: { user: owner(req), date: logDate } } });
     const data = validateDoc("WeightLog", { ...fields, date: logDate }, { partial: Boolean(existingWeight) });
+    if (!existingWeight) await requireRoomInDiary("weightLog", owner(req));
     const weight = await prisma.weightLog.upsert({
       where: { user_date: { user: owner(req), date: logDate } },
       update: data,
@@ -855,7 +888,7 @@ const addWeight = async (req, res) => {
 };
 const deleteWeight = async (req, res) => {
   try {
-    const { count } = await prisma.weightLog.deleteMany({ where: { id: requireId("WeightLog", req.params.id), user: owner(req) } });
+    const { count } = await prisma.weightLog.deleteMany({ where: { id: requireId(req.params.id), user: owner(req) } });
     if (!count) return res.status(404).json({ success: false, message: "Weight entry not found" });
     return res.json({ success: true });
   } catch (error) { return handleError(res, error); }
@@ -885,6 +918,7 @@ const updateDaily = async (req, res) => {
     const addWaterMl = Number(req.body.addWaterMl) || 0;
     if (Math.abs(addWaterMl) > 3000) return badRequest(res, "addWaterMl is too large");
     const data = validateDoc("FitnessDailyLog", { ...set, date }, { partial: true });
+    await requireRoomInDiary("fitnessDailyLog", owner(req));
     let daily = await prisma.fitnessDailyLog.upsert({
       where: { user_date: { user: owner(req), date } },
       update: data,
@@ -906,7 +940,7 @@ const workoutPayload = async (req, body) => {
   const payload = pick(body, WORKOUT_FIELDS);
   if (payload.date !== undefined) {
     payload.date = new Date(payload.date);
-    if (Number.isNaN(payload.date.getTime())) throw Object.assign(new Error("A valid workout date is required"), { name: "ValidationError" });
+    if (Number.isNaN(payload.date.getTime())) throw validationError("A valid workout date is required");
   }
   if (payload.caloriesBurned === undefined || payload.caloriesBurned === "" || payload.caloriesBurned === null) {
     const profile = await prisma.fitnessProfile.findUnique({ where: { user: owner(req) }, select: { weightKg: true } });
@@ -928,16 +962,21 @@ const createWorkout = async (req, res) => {
   try {
     const payload = await workoutPayload(req, { date: new Date(), ...req.body });
     if (!payload.name || !String(payload.name).trim()) return badRequest(res, "Workout name is required");
-    const workout = shapeWorkout(await prisma.workoutLog.create({ data: { ...validateDoc("WorkoutLog", payload), user: owner(req) } }));
+    const data = validateDoc("WorkoutLog", payload);
+    await requireRoomInDiary("workoutLog", owner(req));
+    await requireRoomOnDay("workoutLog", owner(req), data.date);
+    const workout = shapeWorkout(await prisma.workoutLog.create({ data: { ...data, user: owner(req) } }));
     return res.status(201).json({ success: true, workout, burn: await getDailyBurn(owner(req), workout.date) });
   } catch (error) { return handleError(res, error); }
 };
 
 const updateWorkout = async (req, res) => {
   try {
-    const id = requireId("WorkoutLog", req.params.id);
+    const id = requireId(req.params.id);
     const payload = await workoutPayload(req, req.body);
-    const { count } = await prisma.workoutLog.updateMany({ where: { id, user: owner(req) }, data: validateDoc("WorkoutLog", payload, { partial: true }) });
+    const data = validateDoc("WorkoutLog", payload, { partial: true });
+    if (data.date) await requireRoomOnDay("workoutLog", owner(req), data.date, id);
+    const { count } = await prisma.workoutLog.updateMany({ where: { id, user: owner(req) }, data });
     if (!count) return res.status(404).json({ success: false, message: "Workout not found" });
     const workout = shapeWorkout(await prisma.workoutLog.findUnique({ where: { id } }));
     return res.json({ success: true, workout });
@@ -946,7 +985,7 @@ const updateWorkout = async (req, res) => {
 
 const deleteWorkout = async (req, res) => {
   try {
-    const { count } = await prisma.workoutLog.deleteMany({ where: { id: requireId("WorkoutLog", req.params.id), user: owner(req) } });
+    const { count } = await prisma.workoutLog.deleteMany({ where: { id: requireId(req.params.id), user: owner(req) } });
     if (!count) return res.status(404).json({ success: false, message: "Workout not found" });
     return res.json({ success: true });
   } catch (error) { return handleError(res, error); }
@@ -1040,9 +1079,11 @@ const progress = async (req, res) => {
   } catch (error) { return handleError(res, error); }
 };
 
+// Goes into the AI question, so not more than a long day of eating.
 const todaysMealSummaries = (user) => prisma.meal.findMany({
   where: { user, date: dayRange(new Date()) },
   orderBy: { date: "desc" },
+  take: 40,
   select: { id: true, name: true, mealType: true, calories: true, proteinG: true, carbsG: true, fatG: true, fiberG: true, date: true },
 });
 
@@ -1115,7 +1156,7 @@ const coach = async (req, res) => {
 
 const recommendations = async (req, res) => {
   try {
-    const refreshToken = String(req.query.refresh || `${Date.now()}-${Math.random()}`);
+    const refreshToken = String(req.query.refresh || `${Date.now()}-${Math.random()}`).slice(0, 64);
     const themes = [
       "Try fresh seasonal ingredients and a cuisine you have not logged today.",
       "Prefer quick meals that can be prepared in under 20 minutes.",
@@ -1199,7 +1240,7 @@ const recommendations = async (req, res) => {
 };
 
 const listReminders = async (req, res) => {
-  try { return res.json({ success: true, reminders: (await prisma.reminder.findMany({ where: { user: owner(req) }, orderBy: { time: "asc" } })).map(shapeReminder) }); }
+  try { return res.json({ success: true, reminders: (await prisma.reminder.findMany({ where: { user: owner(req) }, orderBy: { time: "asc" }, take: MAX_REMINDERS })).map(shapeReminder) }); }
   catch (error) { return handleError(res, error); }
 };
 const createReminder = async (req, res) => {
@@ -1207,9 +1248,11 @@ const createReminder = async (req, res) => {
     if (req.body.timezone !== undefined && !isValidTimezone(req.body.timezone)) {
       return badRequest(res, "Invalid timezone");
     }
+    const data = validateDoc("Reminder", pick(req.body, ["title", "type", "time", "days", "enabled", "message", "notificationId", "timezone"]));
+    await requireRoom("reminder", { user: owner(req) }, MAX_REMINDERS, `You can have at most ${MAX_REMINDERS} reminders.`);
     const reminder = shapeReminder(await prisma.reminder.create({
       data: {
-        ...validateDoc("Reminder", pick(req.body, ["title", "type", "time", "days", "enabled", "message", "notificationId", "timezone"])),
+        ...data,
         user: owner(req),
         autoGenerated: false,
       },
@@ -1224,7 +1267,7 @@ const updateReminder = async (req, res) => {
     if (update.timezone !== undefined && !isValidTimezone(update.timezone)) {
       return badRequest(res, "Invalid timezone");
     }
-    const id = requireId("Reminder", req.params.id);
+    const id = requireId(req.params.id);
     const { count } = await prisma.reminder.updateMany({ where: { id, user: owner(req) }, data: validateDoc("Reminder", update, { partial: true }) });
     if (!count) return res.status(404).json({ success: false, message: "Reminder not found" });
     const reminder = shapeReminder(await prisma.reminder.findUnique({ where: { id } }));
@@ -1233,7 +1276,7 @@ const updateReminder = async (req, res) => {
 };
 const deleteReminder = async (req, res) => {
   try {
-    const { count } = await prisma.reminder.deleteMany({ where: { id: requireId("Reminder", req.params.id), user: owner(req) } });
+    const { count } = await prisma.reminder.deleteMany({ where: { id: requireId(req.params.id), user: owner(req) } });
     if (!count) return res.status(404).json({ success: false, message: "Reminder not found" });
     return res.json({ success: true });
   } catch (error) { return handleError(res, error); }

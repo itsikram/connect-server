@@ -29,7 +29,22 @@ const ready = () => {
   }
 };
 
-const isProfileId = (value) => Boolean(getDb()?.isValidId(String(value || "")));
+const isProfileId = (value) => {
+  const id = String(value || "");
+  const db = getDb();
+  return db ? db.isValidId(id) : /^[a-f0-9]{24}$/i.test(id);
+};
+
+// Who blocked whom (utils/blocks.js). Both throw while the database is away:
+// then nobody is invited or let in. Without any database (the page tests of
+// the website play against this host) there are no blocks.
+const hasBlocks = () => {
+  if (ready()) return true;
+  if (process.env.DATABASE_URL) throw new Error("no database");
+  return false;
+};
+const isBlockedBetween = async (a, b) => hasBlocks() && require("../../utils/blocks").isBlockedBetween(a, b);
+const blockedAround = async (id) => (hasBlocks() ? require("../../utils/blocks").blockedAround(id) : []);
 
 const shape = (row) => {
   if (!row) return null;
@@ -162,6 +177,8 @@ const clearInviteNotifications = async (profileId, gameId) => {
 module.exports = {
   ready,
   isProfileId,
+  isBlockedBetween,
+  blockedAround,
   loadGame,
   saveGame,
   deleteGame,

@@ -63,11 +63,9 @@ function registerCallRecording(io, socket, profileId, { findCall, isLive, listCa
 
     // The accepted call `channelName` between me and `to`, or null.
     const callWith = (to, channelName) => {
-        const other = String(to || '');
-        const channel = String(channelName || '');
-        if (!other || !channel || other === me) return null;
-        const call = findCall(channel, me, other);
-        if (!call || !call.accepted || otherOf(call, me) !== other) return null;
+        if (typeof to !== 'string' || typeof channelName !== 'string' || !channelName || to === me) return null;
+        const call = findCall(channelName, me, to);
+        if (!call || !call.accepted || otherOf(call, me) !== to) return null;
         return call;
     };
 
@@ -90,8 +88,8 @@ function registerCallRecording(io, socket, profileId, { findCall, isLive, listCa
         const call = callWith(to, channelName);
         if (!call) {
             socket.emit('call-record-response', {
-                from: String(to || ''), channelName: String(channelName || ''), requestId: null,
-                allowed: false, reason: 'no-call',
+                from: typeof to === 'string' ? to : '', channelName: typeof channelName === 'string' ? channelName : '',
+                requestId: null, allowed: false, reason: 'no-call',
             });
             return;
         }
@@ -149,7 +147,7 @@ function registerCallRecording(io, socket, profileId, { findCall, isLive, listCa
     socket.on('call-record-cancel', ({ to, channelName, requestId } = {}) => {
         const call = callWith(to, channelName);
         const rec = call?.recording;
-        if (!rec || rec.by !== me || rec.requestId !== String(requestId || '')) return;
+        if (!rec || rec.by !== me || rec.requestId !== requestId) return;
         if (rec.state === 'on') return; // stopping is call-record-state
         clearTimer(rec);
         call.recording = null;
@@ -162,9 +160,7 @@ function registerCallRecording(io, socket, profileId, { findCall, isLive, listCa
         const call = callWith(to, channelName);
         const rec = call?.recording;
         // Only the person who was asked answers, and only the question still open.
-        if (!rec || rec.state !== 'asking' || rec.by !== String(to) || rec.requestId !== String(requestId || '')) {
-            return;
-        }
+        if (!rec || rec.state !== 'asking' || rec.by !== to || rec.requestId !== requestId) return;
         clearTimer(rec);
         // My other devices close the same question.
         socket.to(me).emit('call-record-cancelled', {
@@ -186,7 +182,7 @@ function registerCallRecording(io, socket, profileId, { findCall, isLive, listCa
     socket.on('call-record-state', ({ to, channelName, requestId, state } = {}) => {
         const call = callWith(to, channelName);
         const rec = call?.recording;
-        if (!rec || rec.by !== me || rec.requestId !== String(requestId || '')) return;
+        if (!rec || rec.by !== me || rec.requestId !== requestId) return;
         if (state === 'started') {
             if (rec.state !== 'allowed' && rec.state !== 'on') return;
             const resumed = rec.state === 'on';

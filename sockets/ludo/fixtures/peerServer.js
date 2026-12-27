@@ -5,6 +5,8 @@ const http = require("http");
 const express = require("express");
 const { Server } = require("socket.io");
 const { attachPeerAdapter, attachPeerRelayRoute } = require("../../../utils/peerSocketAdapter");
+// No database here: nobody blocked anybody (before the sockets are loaded).
+Object.assign(require("../store"), { isBlockedBetween: async () => false, blockedAround: async () => [] });
 const ludoSocket = require("../../ludoSocket");
 const chessSocket = require("../../chessSocket");
 const carromSocket = require("../../carromSocket");

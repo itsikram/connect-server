@@ -2,6 +2,7 @@ const { randomUUID } = require('crypto');
 const { prisma, populated } = require('./db');
 const sendEmailNotification = require('./sendEmailNotification');
 const { getUserPrefs } = require('./notificationPrefs');
+const { isBlockedBetween } = require('./blocks');
 
 const DEFAULT_DELAY_MS = 5 * 60 * 1000;
 const DEFAULT_INTERVAL_MS = 60 * 1000;
@@ -173,6 +174,22 @@ const processReminderGroup = async ({ senderId, receiverId, cutoffDate, staleLoc
       data: {
         unseenReminderEmailSentAt: new Date(),
         unseenReminderEmailLastError: 'Email reminders turned off by receiver',
+      },
+    });
+    return;
+  }
+
+  // Blocked since the message was sent: no mail about it, also not later.
+  if (await isBlockedBetween(senderId, receiverId)) {
+    await prisma.message.updateMany({
+      where: {
+        ...reminderEligibilityFilter(cutoffDate, staleLockDate),
+        senderId: String(senderId),
+        receiverId: String(receiverId),
+      },
+      data: {
+        unseenReminderEmailSentAt: new Date(),
+        unseenReminderEmailLastError: 'The two blocked each other',
       },
     });
     return;

@@ -56,7 +56,12 @@ const parseCookies = (header = "") => {
       if (idx === -1) return;
       const key = part.slice(0, idx).trim();
       const value = part.slice(idx + 1).trim();
-      if (key) out[key] = decodeURIComponent(value);
+      if (!key) return;
+      try {
+        out[key] = decodeURIComponent(value);
+      } catch {
+        out[key] = value; // a bad "%" must not stop the load balancer
+      }
     });
   return out;
 };
@@ -137,6 +142,7 @@ const pickBackend = (req, { websocket = false } = {}) => {
     if (remembered && isFresh(remembered)) return remembered;
 
     const chosen = pickLowestCpu();
+    if (stickyByClient.size >= 10000) stickyByClient.delete(stickyByClient.keys().next().value);
     stickyByClient.set(key, chosen.id);
     return chosen;
   }

@@ -13,14 +13,21 @@ const stub = (request, exports) => {
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
 };
 
+const keys = { p256dh: 'k', auth: 'a' };
 let focused = false;
+let stored = [];
 const sent = [];
+const asked = [];
 stub('web-push', {
     setVapidDetails: () => {},
-    sendNotification: async (_subscription, payload) => { sent.push(JSON.parse(payload)); return { statusCode: 201 }; },
+    sendNotification: async (subscription, payload, options) => {
+        asked.push([subscription.endpoint, options.timeout > 0]);
+        sent.push(JSON.parse(payload));
+        return { statusCode: 201 };
+    },
 });
 stub('./db', {
-    prisma: { profile: { findUnique: async () => ({ webPushSubscriptions: [{ endpoint: 'https://push.test/1', keys: { p256dh: 'k', auth: 'a' } }] }) } },
+    prisma: { profile: { findUnique: async () => ({ webPushSubscriptions: stored }) } },
     jsonArray: (value) => (Array.isArray(value) ? value : []),
     editProfileJsonArray: async () => [],
     toId: String,
@@ -28,10 +35,15 @@ stub('./db', {
 stub('./pushImage', { resolvePushImageUrl: () => null, lookupSenderImage: async () => null });
 stub('../sockets/presence', { isProfileFocused: () => focused });
 
-const { sendWebPushToProfile } = require('./webPush');
+const { sendWebPushToProfile, isPushAddress } = require('./webPush');
 const push = (type) => sendWebPushToProfile('p1', { title: 't', body: 'b', type, data: { type } });
 
-test.beforeEach(() => { sent.length = 0; focused = false; });
+test.beforeEach(() => {
+    sent.length = 0;
+    asked.length = 0;
+    focused = false;
+    stored = [{ endpoint: 'https://fcm.googleapis.com/fcm/send/1', keys }];
+});
 
 test('Connect open on one device: a missed call still reaches the others', async () => {
     focused = true;
@@ -46,4 +58,28 @@ test('Connect not open: everything goes out', async () => {
     await push('missed_call');
     await push('like');
     assert.equal(sent.length, 2);
+});
+
+const GOOD = [
+    'https://fcm.googleapis.com/fcm/send/abc:def',
+    'https://updates.push.services.mozilla.com/wpush/v2/gAAAAA',
+    'https://web.push.apple.com/QGqwerty',
+    'https://wns2-par02p.notify.windows.com/w/?token=BQYAAA%3d',
+];
+const BAD = [
+    'https://evil.test/x', 'http://fcm.googleapis.com/x', 'https://fcm.googleapis.com:8443/x', 'https://fcm.googleapis.com.evil.test/x',
+    'https://evil.test/fcm.googleapis.com', 'https://fcm.googleapis.com@evil.test/x', 'https://a:b@fcm.googleapis.com/x', 'https://evilpush.apple.com.test/',
+    'https://127.0.0.1/', 'https://xnotify.windows.com/', 'nope', '', null, undefined, 5, {}, [GOOD[0]], `https://fcm.googleapis.com/${'x'.repeat(2000)}`,
+];
+
+test('only the push services of the browsers are addresses', () => {
+    assert.deepEqual(GOOD.filter((address) => !isPushAddress(address)), []);
+    assert.deepEqual(BAD.filter((address) => isPushAddress(address)), []);
+});
+
+test('rows that are already stored: other addresses get no request, and at most the ten newest are used', async () => {
+    stored = [null, ...BAD.map((endpoint) => ({ endpoint, keys })), ...Array.from({ length: 15 }, (_, i) => ({ endpoint: `${GOOD[0]}${i}`, keys }))];
+    const result = await push('like');
+    assert.deepEqual(asked, Array.from({ length: 10 }, (_, i) => [`${GOOD[0]}${i + 5}`, true]));
+    assert.equal(result.successCount, 10);
 });

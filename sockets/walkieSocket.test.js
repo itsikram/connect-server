@@ -3,6 +3,7 @@
 process.env.WALKIE_FLOOR_MAX_MS = '300';
 process.env.WALKIE_INVITE_REPEAT_MS = '1';
 process.env.WALKIE_PUSH_REPEAT_MS = '1';
+process.env.WALKIE_RINGS_PER_MINUTE = '60';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -171,6 +172,56 @@ test('a connect who was blocked is refused, in either direction', async () => {
     assert.equal((await once(c, 'walkie:error')).code, 'not_connected');
     BLOCKED.clear();
     close(a, c);
+});
+
+test('a block during a session ends it at the next press', async () => {
+    const a = await connect('a');
+    const b = await connect('b');
+    a.emit('walkie:join', { peerId: 'b' });
+    await once(a, 'walkie:joined');
+    const peerJoined = once(a, 'walkie:peer-joined');
+    b.emit('walkie:join', { peerId: 'a' });
+    await peerJoined;
+    BLOCKED.add('b:a');
+    try {
+        const all = Promise.all([once(a, 'walkie:peer-left'), once(a, 'walkie:error'), once(b, 'walkie:peer-left'), once(b, 'walkie:error')]);
+        a.emit('walkie:talk', { talking: true });
+        const [aLeft, aError, bLeft, bError] = await all;
+        assert.deepEqual([aLeft.socketId, bLeft.socketId], [b.id, a.id]);
+        assert.deepEqual([aError.code, bError.code], ['not_connected', 'not_connected']);
+        assert.equal(walkieSocket.channels.size, 0);
+        const quiet = never(b, 'walkie:audio');
+        a.emit('walkie:audio', { to: [b.id], seq: 1, data: 'AAAA' });
+        await quiet;
+    } finally {
+        BLOCKED.clear();
+    }
+    // Afterwards both can talk again.
+    const again = once(a, 'walkie:joined');
+    a.emit('walkie:join', { peerId: 'b' });
+    assert.deepEqual((await again).members, []);
+    close(a, b);
+});
+
+test('somebody who was blocked while waiting alone does not ring any more', async () => {
+    for (let i = 0; i < 100 && walkieSocket.channels.size; i += 1) await new Promise((r) => setTimeout(r, 20));
+    const a = await connect('a');
+    a.emit('walkie:join', { peerId: 'c' });
+    await once(a, 'walkie:joined');
+    await new Promise((r) => setTimeout(r, 50));
+    BLOCKED.add('c:a');
+    try {
+        const c = await connect('c');
+        await never(c, 'walkie:invite');
+        const quiet = never(c, 'walkie:invite');
+        const error = once(a, 'walkie:error');
+        a.emit('walkie:talk', { talking: true });
+        assert.equal((await error).code, 'not_connected');
+        await quiet;
+        close(a, c);
+    } finally {
+        BLOCKED.clear();
+    }
 });
 
 test('signals to sockets outside the channel are dropped', async () => {
@@ -613,4 +664,21 @@ test('a relay-only device is announced to the others; old clients see the same e
     await once(b, 'walkie:joined');
     await none;
     close(a, b);
+});
+
+test('closing and opening the channel again and again rings a limited number of times', async () => {
+    await reset();
+    const a = await connect('a');
+    const c = await connect('c');
+    let rang = 0;
+    c.on('walkie:invite', () => { rang += 1; });
+    for (let i = 0; i < 75; i += 1) {
+        a.emit('walkie:join', { peerId: 'c' });
+        await once(a, 'walkie:joined'); // the channel itself still opens
+        await new Promise((r) => setTimeout(r, 5));
+        a.emit('walkie:leave', {});
+    }
+    await settle();
+    assert.ok(rang > 20 && rang <= 60, `rang ${rang} times`);
+    close(a, c);
 });

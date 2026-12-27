@@ -6,14 +6,14 @@ const {
   resetPortfolio,
   sendContactMessage,
 } = require('../controllers/portfolioController');
-const isAdminAuth = require('../middlewares/isAdminAuth');
+const isAdminRole = require('../middlewares/isAdminRole');
 
 // Public — used by the web portfolio
 Router.get('/', getPortfolio);
 Router.post('/contact', emailLimit(), sendContactMessage);
 
 // Admin-only mutations
-Router.put('/', isAdminAuth, updatePortfolio);
-Router.post('/reset', isAdminAuth, resetPortfolio);
+Router.put('/', isAdminRole, updatePortfolio);
+Router.post('/reset', isAdminRole, resetPortfolio);
 
 module.exports = Router;

@@ -4,15 +4,16 @@
 // the live aim.
 const crypto = require("crypto");
 const { createCarromCore } = require("./core");
+const { str, createGameRules } = require("../ludo/guard");
 
 const SAVE_DEBOUNCE_MS = 250;
 
-const str = (value) => (value == null ? "" : String(value));
 const newGameId = () => `${Date.now().toString(36)}${crypto.randomBytes(4).toString("hex")}`;
 
 function createCarromHost(options = {}) {
   const { io, store = null, hooks = {}, log = () => {}, timings, now, random } = options;
   const saveDebounceMs = options.saveDebounceMs ?? SAVE_DEBOUNCE_MS;
+  const rules = createGameRules({ store, now });
 
   // ---- saving: at most one write per game at a time, the latest state wins
   const saves = new Map(); // gameId -> { timer, running, again, game }
@@ -61,6 +62,11 @@ function createCarromHost(options = {}) {
       .catch(() => {});
   };
 
+  // The core tells about an invitation three times in a row: to the other
+  // person, to their list, and for the bell. One that may not ring only
+  // appears in the list; the sender gets the usual answer.
+  let quiet = false;
+
   const core = createCarromCore({
     newGameId,
     timings,
@@ -68,6 +74,8 @@ function createCarromHost(options = {}) {
     random,
     log,
     emit: (target, event, payload) => {
+      if (event === "carrom:invite") quiet = !rules.mayRing(payload.by, payload.to, payload.gameId);
+      if (quiet) return;
       const to = io?.to(target);
       // An aim that can't be sent right now is old by the time it could be.
       if (event === "carrom:aim") to?.volatile.emit(event, payload);
@@ -76,9 +84,12 @@ function createCarromHost(options = {}) {
     hooks: {
       save,
       removed,
-      invitesChanged: (profileId) => hooks.onInvitesChanged?.(profileId),
+      invitesChanged: (profileId) => {
+        hooks.onInvitesChanged?.(profileId);
+      },
       inviteSent: (invite) => {
-        store?.notifyInvite?.(io, invite)?.catch?.(() => {});
+        if (!quiet) store?.notifyInvite?.(io, invite)?.catch?.(() => {});
+        quiet = false;
       },
       inviteCleared: (profileId, gameId) => {
         store?.clearInviteNotifications?.(profileId, gameId)?.catch?.(() => {});
@@ -121,11 +132,18 @@ function createCarromHost(options = {}) {
   };
 
   const handle = async (action, profileId, payload = {}, ctx = {}) => {
+    const me = str(profileId);
+    const play = async () => {
+      const refused = await rules.refuseAction(action, me, payload, core.games.get(str(payload?.gameId)));
+      if (refused) return refused;
+      const profiles = await loadProfiles(peopleIn(action, profileId, payload));
+      return core.handle(action, me, payload || {}, { socketId: ctx?.socketId, profiles });
+    };
+    if (action === "create") return rules.startGame(me, play);
     // An aim comes many times a second, and only matters in a game that is being
     // played (and so in memory): never ask the database for one.
-    if (action !== "create" && action !== "aim") await hydrate(str(payload?.gameId));
-    const profiles = await loadProfiles(peopleIn(action, profileId, payload));
-    return core.handle(action, str(profileId), payload || {}, { socketId: ctx?.socketId, profiles });
+    if (action !== "aim") await hydrate(str(payload?.gameId));
+    return play();
   };
 
   /** Unfinished games in the database that are not in memory right now. */

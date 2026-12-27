@@ -14,18 +14,33 @@ const shapePlaylist = (row) => (row ? { ...row, items: jsonArray(row.items) } : 
 const findOwnPlaylist = (id, userId) =>
   prisma.videoPlaylist.findFirst({ where: { id: String(id), userId } });
 
+const MAX_URL = 2048;
+// The list of playlists is sent with everything in them, so all playlists of
+// one person together have an end: some 30 full ones of 500 videos.
+const MAX_BYTES = 5 * 1024 * 1024;
+const FULL = 'Your playlists are full. Please delete one first.';
+
 const cleanItems = (items) => (Array.isArray(items) ? items : [])
-  .filter((item) => item && item.url && item.videoId && item.queueId)
+  .filter((item) => item && item.url && item.videoId && item.queueId && String(item.url).length <= MAX_URL)
   .slice(0, 500)
   .map((item) => ({
-    queueId: String(item.queueId),
-    videoId: String(item.videoId),
+    queueId: String(item.queueId).slice(0, 191),
+    videoId: String(item.videoId).slice(0, 191),
     url: String(item.url),
     title: String(item.title || 'Untitled video').slice(0, 300),
-    thumbnail: String(item.thumbnail || ''),
-    type: String(item.type || 'url'),
+    // Half an address (or half an embedded picture) shows nothing
+    thumbnail: String(item.thumbnail || '').length <= MAX_URL ? String(item.thumbnail || '') : '',
+    type: String(item.type || 'url').slice(0, 32),
     playCount: Math.min(99, Math.max(1, Number(item.playCount) || 1)),
   }));
+
+/** Is there room for `items` beside the other playlists of this person? `except` is the one they replace. */
+const hasRoom = async (userId, except, items) => {
+  const [{ bytes }] = await prisma.$queryRaw`
+    SELECT COALESCE(SUM(LENGTH(items) + 500), 0) AS bytes FROM videoplaylists
+    WHERE userId = ${userId} AND NOT (id <=> ${except.id || ''}) AND NOT (name <=> ${except.name || ''})`;
+  return Number(bytes) + Buffer.byteLength(JSON.stringify(items)) + 500 <= MAX_BYTES;
+};
 
 router.get('/', isAuth, async (req, res) => {
   try {
@@ -49,6 +64,7 @@ router.post('/', isAuth, async (req, res) => {
     if (!userId) return res.status(401).json({ error: 'User not authenticated' });
     if (!name) return res.status(400).json({ error: 'Playlist name is required' });
     const items = cleanItems(req.body?.items);
+    if (!(await hasRoom(userId, { name }, items))) return res.status(400).json({ error: FULL });
     const playlist = await prisma.videoPlaylist.upsert({
       where: { userId_name: { userId, name } },
       update: { items },
@@ -74,6 +90,7 @@ router.put('/:id', isAuth, async (req, res) => {
     if (req.body?.items !== undefined) updates.items = cleanItems(req.body.items);
     const existing = userId ? await findOwnPlaylist(req.params.id, userId) : null;
     if (!existing) return res.status(404).json({ error: 'Playlist not found' });
+    if (updates.items && !(await hasRoom(userId, { id: existing.id }, updates.items))) return res.status(400).json({ error: FULL });
     const playlist = await prisma.videoPlaylist.update({ where: { id: existing.id }, data: updates });
     return res.json({ data: shapePlaylist(playlist) });
   } catch (error) {

@@ -14,6 +14,7 @@ const matches = (row, where = {}) =>
     if (cond && typeof cond === "object" && !(cond instanceof Date) && "in" in cond) {
       return cond.in.map(String).includes(String(value));
     }
+    if (cond && typeof cond === "object" && "notIn" in cond) return !cond.notIn.map(String).includes(String(value));
     if (typeof cond === "boolean") return Boolean(value) === cond;
     return String(value) === String(cond);
   });
@@ -50,11 +51,13 @@ const fakePrisma = {
 };
 
 const online = new Set();
+const blockedWith = new Map(); // id -> ids
 const stub = (relative, exports) => {
   const file = require.resolve(path.join(__dirname, relative));
   require.cache[file] = { id: file, filename: file, loaded: true, exports };
 };
 stub("./db", { prisma: fakePrisma, isValidId: (v) => /^[0-9a-f]{24}$/.test(String(v || "")) });
+stub("./chatRules", { blockedIds: async (id) => new Set(blockedWith.get(String(id)) || []) });
 stub("../config/prisma", { isMySQLReady: () => true });
 stub("../sockets/presence", {
   isLocallyOnline: (id) => online.has(String(id)),
@@ -236,6 +239,31 @@ test("mark all as read with nothing unread sends no events", async () => {
   const result = await status.markAllSeen(io, { receiverId: bob });
   assert.equal(result.count, 0);
   assert.equal(io.emitted.length, 0);
+});
+
+test("someone who is blocked is not told that a message arrived or was read", async () => {
+  messages.clear();
+  online.add(bob);
+  blockedWith.set(bob, [alice]);
+  try {
+    const hidden = addMessage(alice, bob);
+    const shown = addMessage(carol, bob);
+    const io = fakeIo();
+    assert.deepEqual((await status.deliverPending(io, bob)).messageIds, [shown.id]);
+    await status.deliverIfReceiverOnline(io, { ...hidden, _id: hidden.id });
+    await status.markDelivered(io, { receiverId: bob, messageIds: [hidden.id] });
+    assert.equal(Boolean(messages.get(hidden.id).isDelivered), false);
+    assert.equal(io.emitted.some((e) => e.targets.includes(alice)), false);
+
+    // Reading it clears the badge on the reader's own devices, and only there.
+    await status.markAllSeen(io, { receiverId: bob });
+    const seen = io.emitted.filter((e) => e.event === "messageSeen");
+    assert.deepEqual(seen.find((e) => e.payload.senderId === alice).targets, [bob]);
+    assert.ok(seen.find((e) => e.payload.senderId === carol).targets.includes(carol));
+  } finally {
+    blockedWith.clear();
+    online.delete(bob);
+  }
 });
 
 test("invalid ids are ignored", async () => {

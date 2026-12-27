@@ -231,14 +231,51 @@ test('a post taken away after the ranking is not shown', async () => {
     assert.deepEqual(ids(await feed({ page: 1, visit: first.visit })), ['stays']);
 });
 
-test('a post the person reported is gone; one reported by three people sinks for everyone', async () => {
-    const report = (id, targetPost, reportedBy) => ({ id, type: 'post', status: 'open', targetPost, reportedBy });
-    useDb({
+test('a post the person reported is gone; one reported by eight people sinks for everyone', async () => {
+    const report = (id, targetPost, reportedBy) => ({ id, type: 'post', status: 'open', targetPost, reportedBy, createdAt: ago(1) });
+    const DAY = 24;
+    // Who reported "b", and how many days ago each of them joined
+    const orderWith = async (joinedDaysAgo) => {
+        const crowd = joinedDaysAgo.map((days, i) => ({ id: `reporter${i}`, createdAt: ago(days * DAY) }));
+        useDb({
+            profiles: [...people, ...crowd],
+            posts: [post('a', 'stranger', 1), post('b', 'other', 1.1), post('c', 'other', 30)],
+            reports: [report('r1', 'a', 'me'), ...crowd.map(({ id }) => report(`by-${id}`, 'b', id))],
+        });
+        return ids(await getFeedPage({ profile: me, lists: lists() }));
+    };
+    assert.deepEqual(await orderWith(Array(8).fill(100)), ['c', 'b']);
+    assert.deepEqual(await orderWith(Array(7).fill(100)), ['b', 'c'], 'seven are not enough');
+    assert.deepEqual(await orderWith([...Array(7).fill(100), ...Array(20).fill(10)]), ['b', 'c'], 'new accounts do not count');
+});
+
+test('a shared post that was made private since shows neither its text nor the copied pictures', async () => {
+    const shared = (id, author, parentPost, fields) => post(id, author, 1, { type: 'share', parentPost, photos: 'copy.jpg', gallery: ['copy2.jpg'], ...fields });
+    const db = useDb({
         profiles: people,
-        posts: [post('a', 'stranger', 1), post('b', 'other', 1.1), post('c', 'other', 30)],
-        reports: [report('r1', 'a', 'me'), report('r2', 'b', 'x'), report('r3', 'b', 'y'), report('r4', 'b', 'z')],
+        posts: [
+            post('open', 'stranger', 50, { caption: 'open text', photos: 'open.jpg' }),
+            post('closed', 'stranger', 50, { caption: 'secret text', photos: 'secret.jpg', audience: 3 }),
+            shared('of-open', 'other', 'open'),
+            shared('of-closed', 'other', 'closed'),
+            shared('of-share', 'friend', 'of-closed'),
+            shared('own-choice', 'stranger', 'closed'),
+        ],
     });
-    assert.deepEqual(ids(await getFeedPage({ profile: me, lists: lists() })), ['c', 'b']);
+    const page = async () => new Map((await feed({ limit: 20 })).posts.map((row) => [row.id, row]));
+    let posts = await page();
+    assert.equal(posts.get('of-open').parentPost.caption, 'open text');
+    assert.equal(posts.get('of-open').photos, 'copy.jpg');
+    assert.deepEqual([posts.get('of-closed').parentPost, posts.get('of-closed').photos, posts.get('of-closed').gallery], [null, null, []]);
+    assert.equal(posts.get('of-share').photos, null, 'a share of the share neither');
+    assert.equal(posts.get('of-share').parentPost.photos, null);
+    assert.equal(posts.get('own-choice').parentPost.caption, 'secret text', 'the author shares what they like');
+
+    db.post.rows.find((row) => row.id === 'closed').audience = 1;
+    cache.clear();
+    posts = await page();
+    assert.equal(posts.get('of-closed').parentPost.caption, 'secret text');
+    assert.equal(posts.get('of-share').photos, 'copy.jpg');
 });
 
 test('a seen post waits below unseen ones', async () => {

@@ -1,6 +1,9 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const { shrinkForAi } = require('../utils/imageVariants');
+const { loadImageFromDrive } = require('../utils/driveImages');
+const { readStoredPicture } = require('../utils/photoCaption');
+const { isCloudinaryUrl } = require('../utils/postInput');
 const { classify, TOPIC_KEYS } = require('./feed/topics');
 
 // The feed matches posts to people by these topic words; free words still work.
@@ -37,19 +40,32 @@ const mediaUrlFor = (content, kind) => {
     return content?.photos || content?.photo || content?.imageUrl || '';
 };
 
-// A picture small enough for every provider; null when there is none (or the
-// address is a video).
-const photoFor = async (content, kind) => {
-    const url = mediaUrlFor(content, kind);
-    if (!/^https?:\/\//i.test(String(url))) return null;
+/**
+ * The picture behind an address, from this app's own storage only. The address
+ * comes from whoever wrote the post: any other one is never opened, or a post
+ * could make the server read pages of its own network.
+ */
+const openStoredPicture = async (url) => {
+    const stored = readStoredPicture(url);
+    if (stored) return loadImageFromDrive(stored.account, stored.fileId);
+    if (!isCloudinaryUrl(url)) return null;
     const response = await axios.get(url, {
         responseType: 'arraybuffer',
         timeout: 15000,
+        maxRedirects: 0,
         maxContentLength: 8 * 1024 * 1024,
     });
     const mimeType = String(response.headers['content-type'] || '').split(';')[0].toLowerCase();
+    return { mimeType, buffer: Buffer.from(response.data) };
+};
+
+// A picture small enough for every provider; null when there is none (or the
+// address is a video).
+const photoFor = async (content, kind) => {
+    const picture = await openStoredPicture(mediaUrlFor(content, kind));
+    if (!picture) return null;
+    const { mimeType, buffer } = picture;
     if (/^(video|audio|text)\//.test(mimeType)) return null;
-    const buffer = Buffer.from(response.data);
     const small = await shrinkForAi(buffer, 768);
     return small || (/^image\/(jpeg|png|webp|gif)$/.test(mimeType) ? { mimeType, buffer } : null);
 };
@@ -68,14 +84,18 @@ const fallbackCategories = (text) => {
     return categories.length ? categories : ['general'];
 };
 
+// Kept with the post and sent to everybody who reads it, so it is one of these
+// sentences (aiProblem in contentShape.js knows them); the log has the details.
 const errorMessage = (error) => {
     const status = error?.status || error?.response?.status;
     if (status === 401) return 'AI provider authentication failed (check the configured API key)';
     if (status) return `AI provider request failed with status ${status}`;
-    return String(error?.message || error).slice(0, 300);
+    return 'AI provider is not available';
 };
+const detailsOf = (error) => String(error?.message || error).slice(0, 300);
 
-const categorizeContent = async ({ content, kind }) => {
+/** `withAi: false` sorts by the words of the post alone, as when no AI answers. */
+const categorizeContent = async ({ content, kind, withAi = true }) => {
     const text = contentText(content, kind);
     const mediaUrl = mediaUrlFor(content, kind);
     const hash = contentHash(`${text}\n${mediaUrl}`);
@@ -85,12 +105,12 @@ const categorizeContent = async ({ content, kind }) => {
     let provider = 'fallback';
     let problem = null;
     try {
-        photo = await photoFor(content, kind);
+        photo = withAi ? await photoFor(content, kind) : null;
     } catch (error) {
-        problem = `Media unavailable: ${errorMessage(error)}`;
-        console.error(`[ai-categorization] media: ${problem}`);
+        problem = 'Media unavailable';
+        console.error(`[ai-categorization] media: ${detailsOf(error)}`);
     }
-    if (text || photo) {
+    if (withAi && (text || photo)) {
         try {
             const { completeWithPhotos } = require('../controllers/aiCompleteController');
             const answer = await completeWithPhotos({
@@ -109,7 +129,7 @@ const categorizeContent = async ({ content, kind }) => {
             if (classification) provider = answer.provider;
         } catch (error) {
             problem = errorMessage(error);
-            if (error?.code !== 'AI_NOT_CONFIGURED') console.error(`[ai-categorization] ${problem}`);
+            if (error?.code !== 'AI_NOT_CONFIGURED') console.error(`[ai-categorization] ${problem}: ${detailsOf(error)}`);
         }
     }
     return {

@@ -76,7 +76,7 @@ require.cache[adminPath] = {
   },
 };
 
-const { signSession, renewSession, MAX_SESSION_MS } = require("../utils/sessionToken");
+const { signSession, renewSession, keepForAMoment, isBeingReplaced, MAX_SESSION_MS } = require("../utils/sessionToken");
 const { getSession, renewSession: renewHandler } = require("./sessionController");
 const isAuth = require("../middlewares/isAuth");
 
@@ -86,7 +86,7 @@ const addAccount = (n) => {
   profiles.set(user.profile, {
     id: user.profile, _id: user.profile, user: user.id, username: `name${n}`, fullName: `First${n} S`,
     profilePic: `https://img/${n}.jpg`, deviceTokens: ["shared-phone-token"],
-    webPushSubscriptions: [{ endpoint: "https://push/1", keys: { p256dh: "a", auth: "b" } }],
+    webPushSubscriptions: [{ endpoint: "https://fcm.googleapis.com/fcm/send/1", keys: { p256dh: "a", auth: "b" } }],
   });
   return user;
 };
@@ -138,15 +138,35 @@ test("renewing keeps the original sign-in time and starts a new 30 days", async 
   assert.ok(renewed.exp - Date.now() / 1000 > 29 * 24 * 3600);
 });
 
-test("a token from before a password change can't be renewed", async () => {
+test("a password change ends every older token at once", async () => {
   const token = signSession(bob);
   const before = users.get("user2").password;
   users.set("user2", { ...bob, password: "new-hash" });
-  const { status, body } = await call(renewHandler, token);
-  assert.equal(status, 200);
-  assert.equal(body.accessToken, null);
+  assert.equal((await call(renewHandler, token)).status, 401);
+  assert.equal((await call(getSession, token)).status, 401);
+  assert.equal(await isAuth.profileForToken(token), null);
+  assert.equal(renewSession(verify(token), users.get("user2")), null);
+  assert.equal((await call(getSession, signSession(users.get("user2")))).status, 200);
   users.set("user2", { ...bob, password: before });
   assert.ok((await call(renewHandler, token)).body.accessToken);
+});
+
+test("the token that is just being replaced works a moment longer, others don't", async () => {
+  const own = signSession(bob);
+  const stolen = signSession(bob, { startedAt: Date.now() - 1000 });
+  users.set("user2", { ...bob, password: "new-hash" });
+  keepForAMoment(own);
+  assert.equal((await call(getSession, own)).status, 200);
+  assert.equal((await call(getSession, stolen)).status, 401);
+  assert.equal(isBeingReplaced(own, Date.now() + 60 * 1000), false);
+  assert.equal((await call(renewHandler, own)).body.accessToken, null);
+  users.set("user2", bob);
+});
+
+test("the hash is not in the request, and a token is never made without it", async () => {
+  const profile = await isAuth.profileForToken(signSession(ann));
+  assert.equal("password" in profile.user, false);
+  assert.throws(() => signSession({ id: "user1" }), /WITH_PASSWORD/);
 });
 
 test("no renewal for old-style tokens, other users, or after the longest session", () => {

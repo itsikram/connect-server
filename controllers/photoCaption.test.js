@@ -174,6 +174,16 @@ test("the website sends its request as JSON", async () => {
   assert.match(sentParts()[0].text, /hi there/);
 });
 
+test("a draft that is no text does not leave the request without an answer", async () => {
+  const response = await fetch(base, {
+    method: "POST",
+    headers: { authorization: "t", "content-type": "application/json" },
+    body: '{"draft":{"toString":null},"urls":[]}',
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 400);
+});
+
 test("at most four photos are sent", async () => {
   const urls = Array.from({ length: 6 }, (_, i) => `https://x.test/api/media/acc1/1AbCdEfGhIjKl${i}Z/a.png`);
   const { body } = await send({ photos: [bigPhoto], urls: JSON.stringify(urls) });

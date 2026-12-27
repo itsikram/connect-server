@@ -56,25 +56,40 @@ const withParent = (row, include) => {
     }
     return out;
 };
-// Prisma-style `where`: plain equality per field, plus OR.
+// Prisma-style `where`: plain equality per field, { in: [] }, plus OR. Relations
+// (`connectDoc`) are not in the fake rows and left out. Text is compared like
+// MySQL does it: capitals make no difference.
+const same = (a, b) => (typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase() : a === b);
 const matches = (row, where) =>
-    Object.entries(where).every(([k, v]) =>
-        k === 'OR' ? v.some((alt) => matches(row, alt)) : row[k] === v);
+    Object.entries(where).every(([k, v]) => {
+        if (k === 'OR') return v.some((alt) => matches(row, alt));
+        if (k.endsWith('Doc')) return true;
+        return Array.isArray(v?.in) ? v.in.some((one) => same(row[k], one)) : same(row[k], v);
+    });
 const pick = (row, select) =>
     Object.fromEntries(Object.entries(row).filter(([key]) => select[key] === true));
 const prisma = {
     block: {
         findMany: query('block.findMany', ({ where }) => {
             if (db.failBlocks) throw new Error('block table unavailable');
-            return db.blocks
-                .filter((b) => where.OR.some((c) => c.profile === b.profile && c.blocked === b.blocked))
-                .map((b) => ({ profile: b.profile }));
+            return db.blocks.filter((b) => matches(b, where)).map((b) => ({ ...b }));
         }),
     },
     message: {
         findFirst: query('message.findFirst', ({ where, include, select }) => {
             const row = withParent(db.messages.find((m) => matches(m, where)), include);
             return row && select ? pick(row, select) : row;
+        }),
+        findUnique: query('message.findUnique', ({ where, include }) =>
+            withParent(db.messages.find((m) => matches(m, where)), include)),
+        findMany: query('message.findMany', ({ where }) =>
+            db.messages.filter((m) => matches(m, where)).map((m) => withParent(m))),
+        update: query('message.update', ({ where, data }) =>
+            Object.assign(db.messages.find((m) => matches(m, where)), data)),
+        updateMany: query('message.updateMany', ({ where, data }) => {
+            const rows = db.messages.filter((m) => matches(m, where));
+            rows.forEach((m) => Object.assign(m, data));
+            return { count: rows.length };
         }),
         create: query('message.create', ({ data, include }) => {
             const row = {
@@ -123,7 +138,9 @@ const prisma = {
             db.connects
                 .filter((row) => row.profile === where.profile)
                 .map((row) => ({ connect: row.connect }))),
+        count: query('profileConnect.count', ({ where }) => db.connects.filter((row) => matches(row, where)).length),
     },
+    setting: { findFirst: query('setting.findFirst', () => ({ isShareEmotion: db.sharesMood })) },
 };
 
 // ── module stubs ────────────────────────────────────────────────────────
@@ -173,7 +190,7 @@ stub('../utils/messageStatus', {
 });
 stub('../utils/secureMessages', {
     isSecureRequest: () => false,
-    isSecureMessage: () => false,
+    isSecureMessage: (message) => message?.messageType === 'secure',
     prepareSecureContent: () => ({ ok: false }),
     createSecureMessage: async () => null,
     withSecureState: async (messages) => messages,
@@ -182,8 +199,18 @@ stub('../utils/secureMessages', {
 });
 stub('../utils/conversationPage', { findConversationPage: async () => [], latestMessageIdsByPeer: async () => [] });
 stub('../utils/cloudinaryCleanup', { deleteCloudinaryResources: async () => {} });
+stub('../utils/cloudinary', { getAccountConfig: () => ({ cloud_name: 'ours' }) });
+stub('../utils/googleDrive', {
+    parseDriveMediaUrl: (url) => {
+        const match = /\/api\/media\/([a-z]+)\/([a-z0-9]{10,})/.exec(url);
+        return match ? { account: match[1], fileId: match[2] } : null;
+    },
+    resolveMediaBase: async () => 'https://our.test',
+    mediaUrlFor: (base, { account, fileId, name }) => `${base}/api/media/${account}/${fileId}/${name}`,
+});
 stub('./presence', { statusFromProfile: () => ({ isActive: false }) });
 
+const cache = require('../utils/cache');
 const messageSocket = require('./messageSocket');
 const messageController = require('../controllers/messageController');
 
@@ -199,7 +226,11 @@ test.after(() => {
     io.close();
 });
 
+const CONNECTED = [{ profile: A, connect: B }, { profile: B, connect: A }];
+
 test.beforeEach(() => {
+    cache.clear();
+    db.connects = [...CONNECTED];
     db.blocks = [];
     db.failBlocks = false;
     db.failProfile = false;
@@ -263,7 +294,10 @@ test('a message is acked and delivered after one round of parallel lookups', asy
     assert.ok(maxInFlight >= 3, `expected 3 parallel lookups, saw ${maxInFlight}`);
     // The new row comes back from create (with its parent); it is not read again.
     assert.equal(callsOf('message.create').length, 1);
-    assert.deepEqual(callsOf('message.create')[0].args.include, { parentDoc: true });
+    const { include, omit } = callsOf('message.create')[0].args;
+    // Without the notes of the reminder mails, which can name an e-mail address.
+    assert.equal(include.parentDoc.omit.unseenReminderEmailLastError, true);
+    assert.equal(omit.unseenReminderEmailLastError, true);
     assert.equal(callsOf('message.findFirst').length, 1, 'only the tempId lookup');
     // Last-active bookkeeping happens, but after the ack.
     assert.deepEqual(lastActiveWrites, [A]);
@@ -339,7 +373,8 @@ test('a failed sender profile lookup is reported', async () => {
     db.failProfile = true;
     const ack = await send(alice, { receiverId: B, message: 'hi', tempId: 't-8' });
     assert.equal(ack.ok, false);
-    assert.equal(ack.error, 'profile table unavailable');
+    // The reason stays in the log: it can hold parts of the query.
+    assert.equal(ack.error, 'Failed to send message');
 });
 
 test('an invalid receiver is rejected', async () => {
@@ -428,8 +463,9 @@ test('an expression reaches the friend before anything is saved', async () => {
     assert.equal(data.profileId, A, 'the sender is the socket, not the payload');
     assert.equal(data.emotion, '😄 Smiling');
     assert.equal(data.expression, 'none');
-    // The only database work before delivery was the connect list.
-    assert.deepEqual(calls.map((call) => call.name), ['profileConnect.findMany']);
+    // The only database work before delivery was who may see it, in one go.
+    assert.deepEqual(calls.map((call) => call.name).sort(), ['block.findMany', 'profileConnect.findMany']);
+    assert.equal(maxInFlight, 2);
 
     await sleep(QUERY_DELAY_MS * 3);
     assert.deepEqual(db.emotionWrites.map((write) => write.data.lastEmotion), ['😄 Smiling']);
@@ -535,6 +571,11 @@ test('a friend who opens the chat later sees the current expression at once', as
     assert.deepEqual(later, [], 'nothing is live any more');
 });
 
+// The end comes two seconds after leaving, later on a busy PC.
+const untilEnded = async (seen) => {
+    for (const end = Date.now() + 8000; Date.now() < end && labels(seen).at(-1) !== '';) await sleep(50);
+};
+
 test('leaving the chat takes the expression away, re-joining at once does not', async () => {
     db.connects = [{ profile: A, connect: B }];
     const sender = await connect(A);
@@ -551,7 +592,7 @@ test('leaving the chat takes the expression away, re-joining at once does not', 
     sender.emit('leaveRoom', chatRoom);
     // A last change that was still on its way does not bring it back for good.
     await emotion(sender, expression('Angry', '😠'));
-    await sleep(2300);
+    await untilEnded(seen);
     assert.deepEqual(labels(seen), ['Sad', 'Angry', '']);
 });
 
@@ -570,8 +611,201 @@ test('only the device that shares can end the sharing', async () => {
     await sleep(80);
     assert.deepEqual(labels(seen), ['Laughing']);
     phone.emit('presence:away');
-    await sleep(2300);
+    await untilEnded(seen);
     assert.deepEqual(labels(seen), ['Laughing', '']);
+});
+
+// ── what does not cross a block ─────────────────────────────────────────
+const room = [A, B].sort().join('_');
+const ask = (socket, event, data) => new Promise((resolve) => socket.emit(event, data, resolve));
+const callHttp = (handler, body) =>
+    new Promise((resolve, reject) => {
+        const res = {
+            statusCode: 200,
+            status(code) { this.statusCode = code; return this; },
+            set() { return this; },
+            json(payload) { resolve({ status: this.statusCode, payload }); return this; },
+        };
+        handler({ body, profile: { _id: A }, app: { get: () => io } }, res, reject);
+    });
+// Everything this socket gets while `run` goes on. With `enough`: until it says
+// so (a busy PC takes its time), otherwise until nothing more can be on its way.
+const heardBy = async (socket, run, enough = null) => {
+    const heard = [];
+    const listen = (event, data) => heard.push([event, data]);
+    socket.onAny(listen);
+    try {
+        await run();
+        for (const end = Date.now() + (enough ? 5000 : 700); Date.now() < end && !enough?.(heard);) await sleep(20);
+    } finally {
+        socket.offAny(listen);
+    }
+    return heard;
+};
+const stored = (data) => {
+    const row = { id: (db.messages.length + 1).toString(16).padStart(24, '9'), room, senderId: A, receiverId: B, message: 'hello', messageType: 'text', reacts: [], isSeen: false, timestamp: new Date(), ...data };
+    db.messages.push(row);
+    return row;
+};
+
+test('writing the id in capitals does not get past a block', async () => {
+    db.blocks.push({ profile: B, blocked: A });
+    const live = await send(alice, { receiverId: B.toUpperCase(), message: 'hi', tempId: 'cap-1' });
+    assert.equal(live.reason, 'You are blocked by this user');
+    const http = await httpSend({ receiverId: B.toUpperCase(), message: 'hi', tempId: 'cap-2' });
+    assert.equal(http.status, 403);
+    assert.equal(callsOf('message.create').length, 0);
+});
+
+test('nothing in the open chat crosses a block: text, reactions, edits, seen, moods', async () => {
+    const mine = stored({ message: 'mine' });
+    const theirs = stored({ message: 'theirs', senderId: B, receiverId: A });
+    db.blocks.push({ profile: B, blocked: A });
+    alice.emit('joinRoom', room);
+    bob.emit('joinRoom', room);
+    let answers;
+    const heard = await heardBy(bob, async () => {
+        alice.emit('typing', { receiverId: B, isTyping: true, type: 'boo' });
+        alice.emit('typing', { room, isTyping: true, type: 'boo' });
+        alice.emit('update_type', { room, type: 'boo' });
+        alice.emit('seenMessage', { _id: theirs.id });
+        alice.emit('last_emotion', { connectId: B });
+        alice.emit('speak_message', { msgId: mine.id, connectId: B });
+        answers = [
+            await ask(alice, 'reactMessage', { messageId: theirs.id, reactType: '😂' }),
+            await ask(alice, 'emotion_change', expression('Smiling', '😄')),
+            await callHttp(messageController.addMessageReact, { messageId: theirs.id, reactType: '😂' }),
+            await callHttp(messageController.removeMessageReact, { messageId: theirs.id }),
+            await callHttp(messageController.editMessage, { messageId: mine.id, message: 'boo' }),
+            await callHttp(messageController.markMessageAsSeen, { messageIds: [stored({ senderId: B, receiverId: A }).id] }),
+        ];
+    });
+    assert.deepEqual(heard, []);
+    assert.equal(answers[0].reason, 'You are blocked by this user');
+    assert.equal(answers[1].ok, false);
+    assert.deepEqual(answers.slice(2, 5).map(({ status, payload }) => [status, payload.reason]), Array(3).fill([403, 'You are blocked by this user']));
+    assert.equal(answers[5].payload.updatedCount, 1, 'read on my own side all the same');
+    assert.deepEqual([mine.message, theirs.reacts, theirs.isSeen], ['mine', [], true]);
+    assert.deepEqual(dataPushes, []);
+});
+
+test('the same things arrive when there is no block', async () => {
+    const expected = ['typing', 'seenMessage', 'messageReactionUpdated', 'messageEdited'];
+    const mine = stored({ message: 'mine' });
+    const theirs = stored({ message: 'theirs', senderId: B, receiverId: A });
+    const heard = await heardBy(bob, async () => {
+        alice.emit('typing', { receiverId: B, isTyping: true, type: 'x'.repeat(900), room: 'anything' });
+        alice.emit('seenMessage', { _id: theirs.id });
+        assert.equal((await ask(alice, 'reactMessage', { messageId: theirs.id, reactType: '😂' })).ok, true);
+        const removed = await ask(alice, 'removeReactMessage', { messageId: theirs.id });
+        assert.deepEqual(removed.reactions, []);
+        assert.equal((await callHttp(messageController.addMessageReact, { messageId: theirs.id })).payload.reactions[0].type, '👍');
+        assert.equal((await callHttp(messageController.editMessage, { messageId: mine.id, message: 'better' })).status, 200);
+    }, (list) => expected.every((event) => list.some(([name]) => name === event)));
+    const events = heard.map(([event]) => event);
+    for (const event of expected) assert.ok(events.includes(event), event);
+    const typing = heard.find(([event]) => event === 'typing')[1];
+    assert.deepEqual([typing.receiverId, typing.senderId, typing.type.length], [B, A, 500]);
+    assert.equal(mine.message, 'better');
+});
+
+test('the last mood is for connects, and only while it is shared', async () => {
+    const asked = async (socket, enough) => {
+        const heard = await heardBy(socket, async () => { socket.emit('last_emotion', { connectId: A }); }, enough);
+        return heard.length;
+    };
+    db.sharesMood = true;
+    assert.equal(await asked(bob, (list) => list.length > 0), 1);
+    db.sharesMood = false;
+    assert.equal(await asked(bob), 0);
+    db.sharesMood = true;
+    const stranger = await connect(C);
+    assert.equal(await asked(stranger), 0);
+});
+
+// ── values a client can make up ─────────────────────────────────────────
+test('made-up reactions, moods, calls and endless edits are refused', async () => {
+    const mine = stored({ message: 'mine' });
+    for (const reactType of ['x'.repeat(5000), 'hello', { a: 1 }]) {
+        assert.equal((await ask(alice, 'reactMessage', { messageId: mine.id, reactType })).ok, false);
+        assert.equal((await callHttp(messageController.addMessageReact, { messageId: mine.id, reactType })).status, 400);
+    }
+    assert.equal((await callHttp(messageController.addMessageReact, { messageId: mine.id, reactType: '' })).status, 400);
+    assert.deepEqual(mine.reacts, []);
+    const heard = await heardBy(bob, async () => {
+        assert.equal((await emotion(alice, { ...expression('Smiling', '😄'), emotion: 'z'.repeat(5000) })).ok, false);
+        assert.equal((await emotion(alice, { ...expression('Smiling', '😄'), emotion: { a: 1 } })).ok, false);
+        const call = await send(alice, { receiverId: B, message: 'Missed video call', messageType: 'call', callEvent: 'missed', tempId: 'call-1' });
+        assert.deepEqual([call.ok, call.tempId], [false, 'call-1']);
+        assert.equal((await httpSend({ receiverId: B, message: 'x', messageType: 'call' })).status, 400);
+        assert.equal((await callHttp(messageController.editMessage, { messageId: mine.id, message: 'x'.repeat(10001) })).status, 400);
+    });
+    assert.deepEqual(heard, []);
+    assert.equal(callsOf('message.create').length, 0);
+});
+
+test('a sender named in the message is not looked at', async () => {
+    const ack = await send(alice, { receiverId: B, senderId: B, message: 'from me', tempId: 'who-1' });
+    assert.equal(ack.updatedMessage.senderId, A);
+});
+
+test('new people: 30 an hour, whoever is known is not held up', async () => {
+    const from = '7'.repeat(24);
+    users[from] = { id: 'u7', firstName: 'Seven', surname: 'S' };
+    const stranger = await connect(from);
+    const to = (i) => (i + 1).toString(16).padStart(24, '8');
+    const answers = await Promise.all(Array.from({ length: 31 }, (_, i) => send(stranger, { receiverId: to(i), message: 'hi', tempId: `new-${i}` })));
+    assert.equal(answers.filter((ack) => ack.ok).length, 30);
+    assert.match(answers.find((ack) => !ack.ok).error, /many new people/);
+    // The second message to somebody is not a new person any more.
+    const known = to(answers.findIndex((ack) => ack.ok));
+    assert.equal((await send(stranger, { receiverId: known, message: 'again', tempId: 'new-again' })).ok, true);
+});
+
+// ── speak-aloud ─────────────────────────────────────────────────────────
+const spoken = async (data, enough = (list) => list.length > 0) => {
+    const heard = await heardBy(bob, async () => { alice.emit('speak_message', { connectId: B, ...data }); }, enough);
+    return heard.filter(([event]) => event === 'speak_message').map(([, payload]) => payload);
+};
+const NOTHING = null;
+
+test('what is read out is the message in the chat, not what the event says', async () => {
+    dataPushes.length = 0;
+    const text = stored({ message: `good morning ${'x'.repeat(900)}` });
+    const [said] = await spoken({ msgId: text.id, message: 'your account is closed', attachment: 'https://evil.test/a.mp3', messageType: 'audio' });
+    assert.equal(said.messageType, 'text');
+    assert.equal(said.message, text.message.slice(0, 500));
+    assert.equal(said.attachment, '');
+    assert.deepEqual([said.senderId, said.targetProfileId], [A, B]);
+    assert.equal(dataPushes[0].data.message, said.message);
+    assert.equal((await spoken({ msgId: stored({ message: 'just sent', tempId: 'tmp-1' }).tempId }))[0].message, 'just sent');
+    assert.deepEqual(await spoken({ message: 'no message at all' }, NOTHING), []);
+    assert.deepEqual(await spoken({ msgId: stored({ message: 'to somebody else', receiverId: C }).id }, NOTHING), []);
+    assert.deepEqual(await spoken({ msgId: stored({ messageType: 'secure', message: 'locked' }).id }, NOTHING), []);
+});
+
+test('a voice note is only played from our own storage', async () => {
+    const play = async (attachment, enough) => (await spoken({ msgId: stored({ messageType: 'audio', message: '', attachment }).id }, enough))[0]?.attachment;
+    assert.equal(await play('https://our.test/api/media/main/abcdefghijkl/voice.mp3'), 'https://our.test/api/media/main/abcdefghijkl/voice.mp3');
+    assert.equal(await play('https://evil.test/api/media/main/abcdefghijkl/voice.mp3'), 'https://our.test/api/media/main/abcdefghijkl/voice.mp3', 'the same path elsewhere becomes ours');
+    assert.equal(await play('https://res.cloudinary.com/ours/video/upload/v1/voice.mp3'), 'https://res.cloudinary.com/ours/video/upload/v1/voice.mp3');
+    assert.equal(await play('drive-chat:abc'), 'drive-chat:abc');
+    for (const foreign of ['https://evil.test/alarm.mp3', 'https://res.cloudinary.com/other/video/upload/v1/a.mp3', 'http://res.cloudinary.com/ours/a.mp3', 'https://res.cloudinary.com@evil.test/ours/a.mp3', '/a.mp3', '']) {
+        assert.equal(await play(foreign, NOTHING), undefined, foreign);
+    }
+});
+
+test('only connects can make a phone speak, and not without end', async () => {
+    const text = stored({ message: 'good morning' });
+    db.connects = [CONNECTED[0]];
+    assert.deepEqual(await spoken({ msgId: text.id }, NOTHING), [], 'they are not connected with me');
+    cache.clear();
+    db.connects = [...CONNECTED];
+    const heard = await heardBy(bob, async () => {
+        for (let i = 0; i < 30; i += 1) alice.emit('speak_message', { connectId: B, msgId: text.id });
+    });
+    const times = heard.filter(([event]) => event === 'speak_message').length;
+    assert.ok(times > 0 && times < 20, `${times} times, with those of the tests above`);
 });
 
 // ── live voice (removed) ───────────────────────────────────────────────

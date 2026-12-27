@@ -25,6 +25,7 @@
 const { createLudoHost } = require("./ludo/host");
 const store = require("./ludo/store");
 const { createCluster } = require("./ludo/cluster");
+const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("./ludo/guard");
 const { profileIdOf } = require("./socketAuth");
 
 let debugLogger = null;
@@ -46,8 +47,8 @@ const log = (event, data) => {
 
 const runtimes = new WeakMap(); // io -> { host, cluster }
 
-/** An id or a word somebody sent. Anything else is none: String({ toString: 1 }) throws and would stop the server. */
-const str = (value) => (typeof value === "string" || typeof value === "number" ? String(value) : "");
+const { mayOpen, mayAct } = createAskLimits();
+
 const room = (gameId) => `ludo_${gameId}`;
 const userRoom = (profileId) => `user_${profileId}`;
 
@@ -95,7 +96,7 @@ const collectInvites = async (runtime, profileId) => {
       if (!previous || Number(invite.ts) > Number(previous.ts)) byGame.set(invite.gameId, invite);
     });
   });
-  return [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts));
+  return openInvites(store, profileId, [...byGame.values()].sort((a, b) => Number(b.ts) - Number(a.ts)));
 };
 
 const collectGames = async (runtime, profileId) => {
@@ -108,7 +109,7 @@ const collectGames = async (runtime, profileId) => {
   saved.forEach((game) => {
     if (!byGame.has(game.gameId)) byGame.set(game.gameId, { ...game, saved: true });
   });
-  return [...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  return lightGames([...byGame.values()].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)));
 };
 
 function ludoSocket(io, socket, profileId) {
@@ -117,7 +118,7 @@ function ludoSocket(io, socket, profileId) {
     const raw = str(profileId || profileIdOf(socket));
     return raw && raw !== "null" && raw !== "undefined" ? raw : "";
   })();
-  const joined = new Set(); // game rooms this socket is in
+  const { joined, enterRoom, exitRoom } = createWatchedRooms(socket, room); // the games this socket is in
   const ctx = { socketId: socket.id };
 
   if (pid) {
@@ -144,15 +145,6 @@ function ludoSocket(io, socket, profileId) {
     }
   };
 
-  const enterRoom = (gameId) => {
-    socket.join(room(gameId));
-    joined.add(gameId);
-  };
-  const exitRoom = (gameId) => {
-    socket.leave(room(gameId));
-    joined.delete(gameId);
-  };
-
   const call = (action, gameId, payload) =>
     runtime.cluster.call(gameId, action, pid, { ...(payload || {}), gameId }, ctx);
 
@@ -165,9 +157,10 @@ function ludoSocket(io, socket, profileId) {
   // Opening a board: join the room first so no broadcast is missed, then ask
   // the game host; a game that doesn't exist releases the room again.
   const openBoard = (action) => async (payload = {}, ack) => {
-    const gameId = str(payload?.gameId);
-    if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+    const gameId = gameIdOf(payload?.gameId);
+    if (!gameId) return reply(ack, NO_GAME);
     if (needsAuth(ack)) return undefined;
+    if (!mayOpen(pid)) return reply(ack, TOO_FAST);
     enterRoom(gameId);
     const result = await call(action, gameId, payload);
     if (!result?.ok) {
@@ -182,17 +175,23 @@ function ludoSocket(io, socket, profileId) {
     return reply(ack, result);
   };
 
-  const simple = (action, { requireGame = true } = {}) => async (payload = {}, ack) => {
-    const gameId = str(payload?.gameId);
-    if (requireGame && !gameId) return reply(ack, { ok: false, error: "bad_request" });
+  const simple = (action) => async (payload = {}, ack) => {
+    const gameId = gameIdOf(payload?.gameId);
+    if (!gameId) return reply(ack, NO_GAME);
     if (needsAuth(ack)) return undefined;
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = await call(action, gameId, payload);
     if (!result?.ok) reportError(result, gameId);
     return reply(ack, result);
   };
 
-  socket.on("ludo:create", async (payload = {}, ack) => {
+  socket.on("ludo:create", async (body, ack) => {
+    const payload = body && typeof body === "object" ? body : {};
     if (needsAuth(ack)) return;
+    if (!mayOpen(pid)) {
+      reply(ack, TOO_FAST);
+      return;
+    }
     const gameId = runtime.cluster.newLocalGameId();
     enterRoom(gameId);
     const result = await call("create", gameId, payload);
@@ -223,18 +222,20 @@ function ludoSocket(io, socket, profileId) {
   socket.on("ludo:seat:update", simple("updateSeat"));
 
   socket.on("ludo:leave", async (payload = {}, ack) => {
-    const gameId = str(payload?.gameId);
-    if (!gameId) return reply(ack, { ok: false, error: "bad_request" });
+    const gameId = gameIdOf(payload?.gameId);
+    if (!gameId) return reply(ack, NO_GAME);
     if (needsAuth(ack)) return undefined;
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = await call("leave", gameId, payload);
     exitRoom(gameId);
     return reply(ack, result);
   });
 
   socket.on("ludo:board:closed", async (payload = {}, ack) => {
-    const gameId = str(payload?.gameId);
+    const gameId = gameIdOf(payload?.gameId);
     if (!gameId) return reply(ack, { ok: false });
     exitRoom(gameId);
+    if (!mayAct(pid)) return reply(ack, TOO_FAST);
     const result = pid ? await call("away", gameId, payload) : { ok: true };
     return reply(ack, result);
   });
@@ -247,25 +248,32 @@ function ludoSocket(io, socket, profileId) {
       return;
     }
     reply(ack, { serverTs: Date.now() });
-    const gameId = str(payload?.gameId);
-    if (pid && gameId) {
-      if (!joined.has(gameId)) enterRoom(gameId);
-      call("presence", gameId, {}).catch(() => {});
-    }
+    const gameId = gameIdOf(payload?.gameId);
+    if (!pid || !gameId || !(joined.has(gameId) || mayOpen(pid))) return;
+    if (!joined.has(gameId)) enterRoom(gameId);
+    call("presence", gameId, {})
+      .then((result) => {
+        if (result?.error === "not_found") exitRoom(gameId);
+      })
+      .catch(() => {});
   });
 
   socket.on("ludo:games:get", async (_payload, ack) => {
-    if (!pid) return reply(typeof _payload === "function" ? _payload : ack, { ok: false, games: [] });
+    const answer = typeof _payload === "function" ? _payload : ack;
+    if (!pid) return reply(answer, { ok: false, games: [] });
+    if (!mayOpen(pid)) return reply(answer, { ...TOO_FAST, games: [] });
     const games = await collectGames(runtime, pid);
     socket.emit("ludo:games", { games });
-    return reply(typeof _payload === "function" ? _payload : ack, { ok: true, games });
+    return reply(answer, { ok: true, games });
   });
 
   socket.on("ludo:invites:get", async (_payload, ack) => {
-    if (!pid) return reply(typeof _payload === "function" ? _payload : ack, { ok: false, invites: [] });
+    const answer = typeof _payload === "function" ? _payload : ack;
+    if (!pid) return reply(answer, { ok: false, invites: [] });
+    if (!mayOpen(pid)) return reply(answer, { ...TOO_FAST, invites: [] });
     const invites = await collectInvites(runtime, pid);
     socket.emit("ludo:invites", { invites });
-    return reply(typeof _payload === "function" ? _payload : ack, { ok: true, invites });
+    return reply(answer, { ok: true, invites });
   });
 
   socket.on("disconnect", () => {
@@ -291,7 +299,8 @@ ludoSocket.dispatch = (action, gameId, profileId, payload = {}) => {
   const io = global.io;
   if (!io) return Promise.resolve({ ok: false, error: "unavailable" });
   const runtime = runtimeFor(io);
-  return runtime.cluster.call(str(gameId), action, profileId ? String(profileId) : "", { ...payload, gameId: str(gameId) }, {});
+  const id = gameIdOf(gameId);
+  return runtime.cluster.call(id, action, profileId ? String(profileId) : "", { ...payload, gameId: id }, {});
 };
 
 /** Internal route other API servers use to reach the games this one owns. */

@@ -4,6 +4,7 @@ const {uploadImage} = require('../controllers/uploadControllers')
 const {listResources, deleteResources, migrateResources, migrateConfiguredResources, getMigrationStatus} = require('../controllers/cloudinaryController')
 const isAdminAuth = require('../middlewares/isAdminAuth');
 const isAdminRole = require('../middlewares/isAdminRole');
+const { isModeratorRole } = isAdminRole;
 const canCreateAdmin = require('../middlewares/canCreateAdmin');
 const {
   listPayments,
@@ -33,16 +34,15 @@ Router.post('/login', adminPasswordLimit, login)
 Router.post('/forgot-password', emailLimit(), forgotPassword)
 Router.post('/reset-password/:token', resetLimit(), resetPassword)
 Router.post('/delete', adminPasswordLimit, deleteAccount)
-// Bulk actions (admin token required)
-// Same role as the single-profile edit/delete routes below
+// Bulk actions need the same role as the single edit/delete routes below
 Router.post('/profiles/bulk-update', isAdminRole, bulkUpdateProfiles)
 Router.post('/profiles/bulk-delete', isAdminRole, bulkDeleteProfiles)
-Router.post('/posts/bulk-update', isAdminAuth, bulkUpdatePosts)
-Router.post('/posts/bulk-delete', isAdminAuth, bulkDeletePosts)
-Router.post('/watches/bulk-update', isAdminAuth, bulkUpdateWatches)
-Router.post('/watches/bulk-delete', isAdminAuth, bulkDeleteWatches)
-Router.post('/stories/bulk-delete', isAdminAuth, bulkDeleteStories)
-Router.post('/reports/bulk-status', isAdminAuth, bulkUpdateReportStatus)
+Router.post('/posts/bulk-update', isAdminRole, bulkUpdatePosts)
+Router.post('/posts/bulk-delete', isModeratorRole, bulkDeletePosts)
+Router.post('/watches/bulk-update', isAdminRole, bulkUpdateWatches)
+Router.post('/watches/bulk-delete', isModeratorRole, bulkDeleteWatches)
+Router.post('/stories/bulk-delete', isModeratorRole, bulkDeleteStories)
+Router.post('/reports/bulk-status', isModeratorRole, bulkUpdateReportStatus)
 Router.get('/profiles', isAdminAuth, getProfiles)
 Router.get('/profile/:id', isAdminAuth, getProfile)
 Router.put('/profile/:id', isAdminRole, updateProfile)
@@ -51,36 +51,27 @@ Router.post('/profile/:id/set-password', isAdminRole, setUserPassword)
 Router.delete('/profile/:id', isAdminRole, deleteProfile)
 Router.get('/posts', isAdminAuth, getPosts)
 Router.get('/posts/:id', isAdminAuth, getPost)
-Router.put('/posts/:id', isAdminAuth, updatePost)
-Router.delete('/posts/:id', isAdminAuth, deletePost)
+Router.put('/posts/:id', isAdminRole, updatePost)
+Router.delete('/posts/:id', isModeratorRole, deletePost)
 Router.get('/watches', isAdminAuth, getWatches)
 Router.get('/watches/:id', isAdminAuth, getWatch)
-Router.put('/watches/:id', isAdminAuth, updateWatch)
-Router.delete('/watches/:id', isAdminAuth, deleteWatch)
+Router.put('/watches/:id', isAdminRole, updateWatch)
+Router.delete('/watches/:id', isModeratorRole, deleteWatch)
 Router.get('/stories', isAdminAuth, getStories)
-Router.delete('/stories/:id', isAdminAuth, deleteStory)
-Router.post('/upload', isAdminAuth, upload.single('image'), uploadImage)
+Router.delete('/stories/:id', isModeratorRole, deleteStory)
+Router.post('/upload', isAdminRole, upload.single('image'), uploadImage)
 // Admin summary stats and recent activities
 Router.get('/stats', isAdminAuth, getStats)
-Router.get('/cloudinary/resources', isAdminAuth, listResources)
+// Lists private chat files too
+Router.get('/cloudinary/resources', isAdminRole, listResources)
 Router.post('/cloudinary/resources/delete', isAdminRole, deleteResources)
-Router.post('/cloudinary/migrate', isAdminAuth, (req, res, next) => {
-  if (!['superAdmin', 'admin'].includes(req.admin.role)) {
-    return res.status(403).json({ message: 'Only administrators can migrate Cloudinary assets' });
-  }
-  return migrateResources(req, res, next);
-})
-Router.post('/cloudinary/migrate-configured', isAdminAuth, (req, res, next) => {
-  if (!['superAdmin', 'admin'].includes(req.admin.role)) {
-    return res.status(403).json({ message: 'Only administrators can migrate Cloudinary assets' });
-  }
-  return migrateConfiguredResources(req, res, next);
-})
-Router.get('/cloudinary/migrate/:jobId', isAdminAuth, getMigrationStatus)
+Router.post('/cloudinary/migrate', isAdminRole, migrateResources)
+Router.post('/cloudinary/migrate-configured', isAdminRole, migrateConfiguredResources)
+Router.get('/cloudinary/migrate/:jobId', isAdminRole, getMigrationStatus)
 // Reports
 Router.get('/reports/posts', isAdminAuth, getReportedPosts)
 Router.get('/reports/profiles', isAdminAuth, getReportedProfiles)
-Router.put('/reports/:id/status', isAdminAuth, updateReportStatus)
+Router.put('/reports/:id/status', isModeratorRole, updateReportStatus)
 Router.get('/payments', isAdminRole, listPayments)
 Router.post('/payments/:id/approve', isAdminRole, approvePayment)
 Router.post('/payments/:id/reject', isAdminRole, rejectPayment)
@@ -153,7 +144,7 @@ const apk = require('../controllers/apkController');
 Router.post('/apk/upload-session', isAdminRole, apk.startApkUpload);
 Router.post('/apk/complete', isAdminRole, apk.finishApkUpload);
 Router.post('/apk/from-url', isAdminRole, apk.copyApkFromUrl);
-Router.get('/apk/status', isAdminAuth, apk.getApkJob);
+Router.get('/apk/status', isAdminRole, apk.getApkJob);
 // Every uploaded version; the latest is the one Android apps update to
 Router.get('/apk/versions', isAdminAuth, apk.listVersionsAdmin);
 Router.post('/apk/versions/:id/latest', isAdminRole, apk.makeVersionLatest);

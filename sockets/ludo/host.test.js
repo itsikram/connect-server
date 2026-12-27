@@ -347,10 +347,8 @@ test("lobby: start with computers, decline, re-invite and leaving", async () => 
   assert.equal(s.players[2].invited, null);
   assert.equal(s.status, "lobby");
 
-  // Re-invite repeats the pending invite.
-  const before = io.emitted.filter((e) => e.event === "ludo:invite").length;
+  // Re-invite repeats the pending invite (how often it rings: guard.test.js).
   assert.equal((await host.handle("reinvite", HOST, { gameId })).sent, 1);
-  assert.equal(io.emitted.filter((e) => e.event === "ludo:invite").length, before + 1);
 
   await host.handle("accept", GUEST, { gameId }, { socketId: "g1" });
   const started = await host.handle("start", HOST, { gameId });

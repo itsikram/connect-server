@@ -35,6 +35,19 @@ const logOnlyNotable = () =>
 const isNotable = (req, res) =>
     res.statusCode >= 400 || Number(morgan["response-time"](req, res)) >= SLOW_REQUEST_MS;
 
+// Requests are small; only these carry pictures inside the JSON (AI photos,
+// face capture) or whole tables (the data import).
+const BIG_JSON = /^\/api\/(ai-chat|auth\/face|data-import)(\/|$)/;
+const smallJson = bodyParser.json({limit: '2mb'});
+const bigJson = bodyParser.json({limit: '25mb'});
+const jsonBody = (req, res, next) => (BIG_JSON.test(req.path) ? bigJson : smallJson)(req, res, next);
+
+// Addresses can carry secrets (reset links, passwords, positions), so the log
+// gets only the page.
+const logAddress = (url) =>
+    String(url || "").split("?")[0].replace(/(\/reset-password\/)[^/]+/, "$1***");
+morgan.token("url", (req) => logAddress(req.originalUrl || req.url));
+
 const middilewares = [
     morgan("dev", {
         skip: (req, res) => {
@@ -42,7 +55,9 @@ const middilewares = [
             if (
                 url.startsWith("/health") ||
                 url.startsWith("/api/health") ||
+                // The address carries a sign-in code
                 url.startsWith("/api/personal-drive/callback") ||
+                url.startsWith("/api/admin/gdrive/callback") ||
                 url.startsWith("/__internal/")
             ) {
                 return true;
@@ -53,8 +68,8 @@ const middilewares = [
     noCacheForLocalhost, // Add no-cache headers for localhost before static files
     staticExceptApi(express.static('public')),
     staticExceptApi(express.static(path.join(__dirname, "/routes/build"))),
-    bodyParser.urlencoded({extended: true, limit: '25mb'}),
-    bodyParser.json({limit: '25mb'}),
+    bodyParser.urlencoded({extended: true, limit: '2mb'}),
+    jsonBody,
     cors({
         origin: '*',
         
@@ -68,3 +83,4 @@ module.exports = app => {
     })
     
 }
+module.exports.logAddress = logAddress;

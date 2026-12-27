@@ -20,7 +20,12 @@ const {
 } = require("../services/ai/chatLocationService");
 const { isValidLocation } = require("../services/ai/locationService");
 const { viewableLocationIds } = require("../utils/locationPrivacy");
+const { personId, blockedIds } = require("../utils/chatRules");
 const { translate } = require("../utils/localization/translations");
+
+// A question is one sentence, and nobody opens a hundred people at once.
+const MAX_QUESTION = 1000;
+const MAX_DETAILS = 100;
 
 /**
  * POST /api/location/chat
@@ -47,7 +52,7 @@ exports.chatLocationQuery = async (req, res, next) => {
       });
     }
 
-    if (latitude === undefined || longitude === undefined || !message) {
+    if (latitude === undefined || longitude === undefined || !message || typeof message !== "string") {
       return res.status(400).json({
         error: true,
         message:
@@ -87,12 +92,16 @@ exports.chatLocationQuery = async (req, res, next) => {
     // Update user's location
     await saveLastLocation(profileId, lat, lon);
 
+    // A block leaves the connection in place: those people are left out here.
+    const blocked = await blockedIds(String(profileId));
+    userProfile.connects = (userProfile.connects || []).filter((id) => !blocked.has(String(id)));
+
     // Process the chat query
     const chatResponse = await processLocationChatQuery(
       userProfile,
       lat,
       lon,
-      message,
+      message.slice(0, MAX_QUESTION),
       lang,
     );
 
@@ -161,7 +170,8 @@ exports.getBulkConnectDetails = async (req, res, next) => {
 
     const allDetails = [];
 
-    for (const connectId of connectIds) {
+    // Every person costs a few queries.
+    for (const connectId of [...new Set(connectIds.map(personId).filter(Boolean))].slice(0, MAX_DETAILS)) {
       const details = await getFullConnectDetails(connectId, profileId, lang);
       if (details.success) {
         allDetails.push(details);
@@ -223,8 +233,6 @@ exports.getChatConnectsList = async (req, res, next) => {
                 displayName: true,
                 profilePic: true,
                 lastLocation: true,
-                presentAddress: true,
-                permanentAddress: true,
                 isActive: true,
               },
             },
@@ -233,7 +241,10 @@ exports.getChatConnectsList = async (req, res, next) => {
       },
     });
     if (userProfile) {
-      userProfile.connects = userProfile.connects.map((row) => row.connectDoc).filter(Boolean);
+      const blocked = await blockedIds(String(profileId));
+      userProfile.connects = userProfile.connects
+        .map((row) => row.connectDoc)
+        .filter((connect) => connect && !blocked.has(String(connect.id)));
     }
 
     if (!userProfile || !userProfile.connects) {
@@ -304,7 +315,6 @@ exports.getChatConnectsList = async (req, res, next) => {
           name: connect.fullName || connect.displayName,
           profilePic: connect.profilePic,
           isActive: connect.isActive,
-          address: connect.presentAddress || connect.permanentAddress,
           distance: distanceInfo,
           emoji: getEmojiForDistance(distanceInfo),
           relationshipTypes: relationshipMap.get(String(connect._id)) || [],
@@ -335,12 +345,6 @@ exports.getChatConnectsList = async (req, res, next) => {
           lang === "bn"
             ? `   ⚠️ অবস্থান শেয়ার করেননি\n`
             : `   ⚠️ Location not shared\n`;
-      }
-      if (connect.address) {
-        message +=
-          lang === "bn"
-            ? `   📌 ${connect.address}\n`
-            : `   📌 ${connect.address}\n`;
       }
       if (connect.relationshipTypes?.length) {
         message += `   🤝 ${connect.relationshipTypes.join(", ")}\n`;

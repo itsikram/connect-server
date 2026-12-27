@@ -1,4 +1,5 @@
 const axios = require("axios");
+const { publicGet } = require("../utils/publicFetch");
 const {
   loadServerSettings,
   updateServerSettings,
@@ -37,6 +38,11 @@ exports.updateAdminServerSettings = async (req, res) => {
   }
 };
 
+// The live server only asks public addresses; a server on this machine or its
+// network can be checked in development.
+const askServer = (url, options) =>
+  process.env.NODE_ENV === "production" ? publicGet(url, { ...options, maxRedirects: 0 }) : axios.get(url, options);
+
 /** Pings each server's public config endpoint and reports reachability and latency. */
 exports.checkAdminServers = async (req, res) => {
   const requested = Array.isArray(req.body?.urls) ? req.body.urls : null;
@@ -56,8 +62,9 @@ exports.checkAdminServers = async (req, res) => {
     urls.map(async (url) => {
       const started = Date.now();
       try {
-        const response = await axios.get(`${url}/api/connect/server-config`, {
+        const response = await askServer(`${url}/api/connect/server-config`, {
           timeout: HEALTH_TIMEOUT_MS,
+          maxContentLength: 1024 * 1024,
           validateStatus: () => true,
           maxRedirects: 0,
         });
@@ -76,7 +83,7 @@ exports.checkAdminServers = async (req, res) => {
           ok: false,
           status: null,
           ms: Date.now() - started,
-          error: error.code === "ECONNABORTED" ? "timed out" : error.message,
+          error: error.code === "ECONNABORTED" ? "timed out" : "not reachable",
         };
       }
     }),

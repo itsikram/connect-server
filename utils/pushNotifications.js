@@ -12,10 +12,16 @@ const fs = require('fs');
 const path = require('path');
 const { prisma, jsonArray, editProfileJsonArray, toId } = require('./db');
 
+// Every address costs a request of its own (sendExpoPushBatch). Registering a
+// phone keeps 10; lists from before that limit can be longer.
+const MAX_PUSH_ADDRESSES = 30;
+
 /** Profile by its id or its User id (the old { $or: [{ _id }, { user }] } lookup). */
-const findProfileByIdOrUser = (id, select) => {
+const findProfileByIdOrUser = async (id, select) => {
   const key = toId(id);
-  return prisma.profile.findFirst({ where: { OR: [{ id: key }, { user: key }] }, select });
+  const profile = await prisma.profile.findFirst({ where: { OR: [{ id: key }, { user: key }] }, select });
+  if (profile && select.deviceTokens) profile.deviceTokens = jsonArray(profile.deviceTokens).slice(-MAX_PUSH_ADDRESSES);
+  return profile;
 };
 const { getIncomingCallAlertForProfile } = require('./ringtone');
 const { getMessageAlertConfig, normalizeNotificationSoundId } = require('./connectSounds');

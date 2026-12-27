@@ -53,7 +53,7 @@ const readPhotos = async (files, urls) => {
  * Answers { caption, photos } or an error with a message to show.
  */
 exports.captionPhotos = async (req, res) => {
-    const draft = String(req.body?.draft ?? '')
+    const draft = typeof req.body?.draft === 'string' ? req.body.draft : ''
     const files = Array.isArray(req.files) ? req.files : []
     const urls = readGallery(req.body?.urls)
     if (!urls) return res.status(400).json({ message: 'Invalid photo address.' })

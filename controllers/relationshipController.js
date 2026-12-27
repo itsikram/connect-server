@@ -3,6 +3,7 @@ const {
   findProfileWithGraph,
   graphIds,
   shapeProfile,
+  forViewer,
   LISTED_CONNECTS,
   GRAPH_INCLUDE,
   PRIVATE_OMIT,
@@ -25,11 +26,24 @@ const { normalizeVisibility } = require("../utils/settingVisibility");
 const { withoutOfficial, connectWithOfficial } = require("../utils/officialConnect");
 const { ensureOfficialAccount } = require("../utils/connectOfficialAccount");
 const { requestContact } = require("../utils/requestContacts");
+const { blockReason } = require("../utils/chatRules");
+const { createLimit } = require("../utils/limits");
 
+// Both people see the labels. The clients offer about thirty ("Friend",
+// "Business Partner"), and a field for one of your own; people pick one to three.
+const MAX_RELATION_TYPES = 10;
+const MAX_RELATION_LENGTH = 40;
 const normalizeRelationTypes = (value) => {
-  const values = Array.isArray(value) ? value : [value];
-  return [...new Set(values.map((item) => String(item || "").trim()).filter((item) => item && item.length <= 80))];
+  const types = new Map(); // the table does not tell capitals apart
+  for (const item of (Array.isArray(value) ? value : [value]).slice(0, 100)) {
+    const type = typeof item === "string" ? item.trim().slice(0, MAX_RELATION_LENGTH).trim() : "";
+    if (type && !types.has(type.toLowerCase())) types.set(type.toLowerCase(), type);
+  }
+  return [...types.values()].slice(0, MAX_RELATION_TYPES);
 };
+
+// Asking, taking it back and asking again alerts the person once a day.
+const requestNews = createLimit({ windowMs: 24 * 60 * 60 * 1000, max: 1 });
 
 const saveRelationships = async (first, second, relationTypes, createdBy) => {
   const [userA, userB] = [String(first), String(second)].sort();
@@ -136,6 +150,8 @@ exports.postConnectReq = async (req, res, next) => {
         .status(400)
         .json({ message: "Cannot send connect request to yourself" });
     }
+    const blocked = await blockReason(me, profile);
+    if (blocked) return res.status(403).json({ message: blocked });
 
     if (listHasId(myProfile.connects, profile)) {
       return res.json({
@@ -228,7 +244,8 @@ exports.postConnectReq = async (req, res, next) => {
     emitRelationshipUpdate(io, receiverId, senderId, receiverId, "incoming", aboutSender);
     emitRelationshipUpdate(io, senderId, senderId, receiverId, "incoming", aboutReceiver);
 
-    try {
+    // The request is on their screen either way; only the alerts are left out.
+    if (requestNews(`${me}:${connectProfile.id}`)) try {
       let { isActive } = await checkIsActive(profile);
       const activeBrowserIds =
         connectProfile.browserIds
@@ -299,8 +316,14 @@ exports.postBlockConnect = async (req, res, next) => {
     let profile = req.profile;
 
     let updateProfile = null;
-    if (connectId && isValidId(connectId)) {
-      await addEdge(() =>
+    let added = false;
+    if (
+      connectId &&
+      isValidId(connectId) &&
+      connectId !== String(profile._id) &&
+      (await prisma.profile.findUnique({ where: { id: connectId }, select: { id: true } }))
+    ) {
+      added = await addEdge(() =>
         prisma.block.create({ data: { profile: String(profile._id), blocked: String(connectId) } }),
       );
       updateProfile = { _id: profile._id };
@@ -310,7 +333,7 @@ exports.postBlockConnect = async (req, res, next) => {
       // Emit real-time block to both users (personal rooms + shared chat room)
       try {
         const io = req.app.get("io");
-        if (io) {
+        if (io && added) {
           const by = String(profile._id);
           const target = String(connectId);
           const payload = { by, target };
@@ -383,10 +406,11 @@ exports.postUnblockConnect = async (req, res, next) => {
     let profile = req.profile;
 
     let updateProfile = null;
+    let removed = 0;
     if (connectId != null) {
-      await prisma.block.deleteMany({
+      ({ count: removed } = await prisma.block.deleteMany({
         where: { profile: String(profile._id), blocked: String(connectId) },
-      });
+      }));
       updateProfile = { _id: profile._id };
     }
 
@@ -394,7 +418,7 @@ exports.postUnblockConnect = async (req, res, next) => {
       // Emit real-time unblock to both users (personal rooms + shared chat room)
       try {
         const io = req.app.get("io");
-        if (io) {
+        if (io && removed) {
           const by = String(profile._id);
           const target = String(connectId);
           const payload = { by, target };
@@ -453,13 +477,13 @@ exports.getSentConnectReq = async (req, res, next) => {
         username: true,
         user: true,
         userDoc: { select: { id: true, firstName: true, surname: true } },
-        connectReqs: { select: { requester: true }, orderBy: { createdAt: "asc" } },
       },
       orderBy: { createdAt: "desc" },
     });
     const sentRequests = populated(rows, "user").map((row) => ({
       ...row,
-      connectReqs: row.connectReqs.map((item) => item.requester),
+      // The clients look for themselves here; who else asked is private.
+      connectReqs: [String(myProfileId)],
     }));
     return res.status(200).json(sentRequests);
   } catch (error) {
@@ -479,6 +503,7 @@ exports.getProfileConnect = async (req, res, next) => {
     // A position (`lastLocation`) is sent only for the people whose position
     // the asker may see: see utils/locationPrivacy.js. The list can be anyone's.
     const viewerId = req.profile?._id;
+    const isOwnList = String(viewerId) === String(profileId);
     const isSingle = Boolean(req.query.single);
     if (isSingle) {
       const connectData = await prisma.profile.findUnique({
@@ -486,8 +511,13 @@ exports.getProfileConnect = async (req, res, next) => {
         omit: PRIVATE_OMIT,
         include: GRAPH_INCLUDE,
       });
-      if (connectData) await attachVisibleLocations(viewerId, connectData);
-      return res.json(shapeProfile(connectData));
+      const seen = forViewer(shapeProfile(connectData), viewerId);
+      if (seen) await attachVisibleLocations(viewerId, seen);
+      return res.json(seen);
+    }
+    // Whom somebody knows is not for the people they blocked.
+    if (!isOwnList && (await prisma.block.count({ where: { profile: String(profileId), blocked: String(viewerId) } }))) {
+      return res.json([]);
     }
 
     const connectRows = await prisma.profileConnect.findMany({
@@ -505,11 +535,11 @@ exports.getProfileConnect = async (req, res, next) => {
             username: true,
             banglaName: true,
             isActive: true,
-            presentAddress: true,
-            permanentAddress: true,
             user: true,
-            // gender lets the AI Agent tell "call my mom" from "call my dad".
-            userDoc: { select: { id: true, firstName: true, surname: true, profile: true, gender: true } },
+            // My own connects only: gender lets the AI Agent tell "call my mom"
+            // from "call my dad", and the addresses answer "who lives in Dhaka?".
+            ...(isOwnList ? { presentAddress: true, permanentAddress: true } : {}),
+            userDoc: { select: { id: true, firstName: true, surname: true, profile: true, ...(isOwnList ? { gender: true } : {}) } },
           },
         },
       },
@@ -573,7 +603,7 @@ exports.getProfileSuggetions = async (req, res, next) => {
         orderBy: [{ lastActive: "desc" }, { createdAt: "desc" }],
         take: 50,
       })
-    ).map(shapeProfile);
+    ).map((row) => forViewer(shapeProfile(row), myId));
 
     res.json(getConnectSuggetions);
   } catch (error) {
@@ -600,6 +630,8 @@ exports.postConnectAccept = async (req, res, next) => {
     if (!connectProfile) {
       return res.status(404).json({ message: "Profile not found" });
     }
+    const blocked = await blockReason(String(myProfile._id), profile);
+    if (blocked) return res.status(403).json({ message: blocked });
     const myRow = await prisma.profile.findUnique({
       where: { id: String(myProfile._id) },
       select: { pendingConnectRelations: true },
@@ -770,6 +802,8 @@ exports.updateRelationships = async (req, res, next) => {
     if (!isConnected) {
       return res.status(403).json({ message: "Only connected profiles can edit this relationship" });
     }
+    const blocked = await blockReason(String(req.profile._id), String(targetId));
+    if (blocked) return res.status(403).json({ message: blocked });
 
     const [userA, userB] = [String(req.profile._id), String(targetId)].sort();
     await prisma.relationship.deleteMany({ where: { userA, userB } });
@@ -791,12 +825,13 @@ exports.postConnectDelete = async (req, res, next) => {
       return res.status(400).json({ message: "Invalid or missing profile id" });
     }
 
-    await prisma.connectRequest.deleteMany({
+    const { count: removed } = await prisma.connectRequest.deleteMany({
       where: { profile: String(myProfile._id), requester: String(connectProfileId) },
     });
+    if (removed) await editPendingRelations(myProfile._id, (list) => withoutRequester(list, connectProfileId));
     let updateMyProfile = await loadGraphProfile(myProfile._id);
 
-    if (updateMyProfile) {
+    if (updateMyProfile && removed) {
       const io = req.app.get("io");
       emitConnectCacheUpdate(io, myProfile._id, "requests", "remove", connectProfileId);
       emitConnectCacheUpdate(io, connectProfileId, "suggestions", "refresh");
@@ -817,11 +852,12 @@ exports.postRemoveConnectReq = async (req, res, next) => {
       return res.status(400).json({ message: "Invalid or missing profile id" });
     }
 
-    await prisma.connectRequest.deleteMany({
+    const { count: removed } = await prisma.connectRequest.deleteMany({
       where: { profile: String(connectProfileId), requester: String(myProfile._id) },
     });
-    let updateConnect = await loadGraphProfile(connectProfileId);
-    if (updateConnect) {
+    if (removed) await editPendingRelations(connectProfileId, (list) => withoutRequester(list, myProfile._id));
+    const updateConnect = forViewer(await loadGraphProfile(connectProfileId), myProfile._id);
+    if (updateConnect && removed) {
       const io = req.app.get("io");
       emitConnectCacheUpdate(io, connectProfileId, "suggestions", "refresh");
       emitConnectCacheUpdate(io, myProfile._id, "suggestions", "refresh");
@@ -846,7 +882,7 @@ exports.postDisconnect = async (req, res, next) => {
     connectProfile = String(connectProfile);
     const myId = String(myProfile._id);
 
-    await prisma.profileConnect.deleteMany({
+    const { count: removed } = await prisma.profileConnect.deleteMany({
       where: {
         OR: [
           { profile: myId, connect: connectProfile },
@@ -855,7 +891,7 @@ exports.postDisconnect = async (req, res, next) => {
       },
     });
     let updateMyProfile = await loadGraphProfile(myId);
-    let updateConnectProfile = await loadGraphProfile(connectProfile);
+    const updateConnectProfile = forViewer(await loadGraphProfile(connectProfile), myId);
 
     if (updateMyProfile && updateConnectProfile) {
       await prisma.relationship.deleteMany({
@@ -868,9 +904,11 @@ exports.postDisconnect = async (req, res, next) => {
       });
       const io = req.app.get("io");
       emitConnectCacheUpdate(io, myProfile._id, "suggestions", "refresh");
-      emitConnectCacheUpdate(io, connectProfile, "suggestions", "refresh");
       emitRelationshipUpdate(io, myProfile._id, myProfile._id, connectProfile, "none");
-      emitRelationshipUpdate(io, connectProfile, myProfile._id, connectProfile, "none");
+      if (removed) {
+        emitConnectCacheUpdate(io, connectProfile, "suggestions", "refresh");
+        emitRelationshipUpdate(io, connectProfile, myProfile._id, connectProfile, "none");
+      }
       return res.json({
         message: "Disconnected from your profile",
         myProfile: updateMyProfile,

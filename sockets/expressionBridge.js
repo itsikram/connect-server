@@ -14,8 +14,12 @@ const TOKEN_PURPOSE = "expressions";
 const TOKEN_TTL = "7d";
 // Same cap as the face service: about 12 frames per second per socket.
 const MIN_FRAME_INTERVAL_MS = 80;
+// Frames of one person at the face service at the same time, over all their
+// sockets. A device sends one and waits for its answer, so this is two devices.
+const MAX_BUSY_PER_PERSON = 2;
 const MAX_IMAGE_CHARS = 3 * 1024 * 1024;
 const ANALYZE_TIMEOUT_MS = 8000;
+const CHECK_TTL_MS = 30 * 1000;
 
 const normalizeUrl = (value) => String(value || "").trim().replace(/\/+$/, "");
 
@@ -94,11 +98,7 @@ const callFaceApi = async (fetchImpl, body) => {
   return { status: response.status, ok: response.ok, data };
 };
 
-/**
- * Reachability and key check for the hosted face service, without a frame.
- * Returns { enabled, url, reachable, authorized, status, ms }.
- */
-const checkFaceApi = async (fetchImpl = fetch) => {
+const runCheck = async (fetchImpl) => {
   const startedAt = Date.now();
   const result = { enabled: isBridgeEnabled(), url: getFaceApiUrl() };
   try {
@@ -109,8 +109,24 @@ const checkFaceApi = async (fetchImpl = fetch) => {
   }
 };
 
+const checks = new WeakMap(); // fetchImpl -> { at, result }
+
+/**
+ * Reachability and key check for the hosted face service, without a frame.
+ * Returns { enabled, url, reachable, authorized, status, ms }. Anybody can ask
+ * for it, so everyone within half a minute gets the answer of one check.
+ */
+const checkFaceApi = (fetchImpl = fetch) => {
+  const last = checks.get(fetchImpl);
+  if (last && Date.now() - last.at < CHECK_TTL_MS) return last.result;
+  const result = runCheck(fetchImpl);
+  checks.set(fetchImpl, { at: Date.now(), result });
+  return result;
+};
+
 function attachExpressionBridge(io, { fetchImpl = fetch, log = console } = {}) {
   const namespace = io.of("/expressions");
+  const busy = new Map(); // user id -> frames at the face service
 
   namespace.use((socket, next) => {
     if (!isBridgeEnabled()) return next(new Error("expression bridge disabled"));
@@ -121,13 +137,15 @@ function attachExpressionBridge(io, { fetchImpl = fetch, log = console } = {}) {
   });
 
   namespace.on("connection", (socket) => {
+    const person = socket.data.userId || socket.id;
     let inFlight = false;
     let lastFrameAt = 0;
     let frames = 0;
 
     socket.on("frame", async (payload) => {
       const now = Date.now();
-      if (inFlight || now - lastFrameAt < MIN_FRAME_INTERVAL_MS) {
+      const running = busy.get(person) || 0;
+      if (inFlight || now - lastFrameAt < MIN_FRAME_INTERVAL_MS || running >= MAX_BUSY_PER_PERSON) {
         // Clients wait for a reply before capturing the next frame.
         socket.emit("expression_skipped", { reason: "busy" });
         return;
@@ -138,6 +156,7 @@ function attachExpressionBridge(io, { fetchImpl = fetch, log = console } = {}) {
         return;
       }
       inFlight = true;
+      busy.set(person, running + 1);
       lastFrameAt = now;
       try {
         const { ok, status, data } = await callFaceApi(fetchImpl, { sessionId: socket.id, image });
@@ -161,6 +180,8 @@ function attachExpressionBridge(io, { fetchImpl = fetch, log = console } = {}) {
         socket.emit("expression_error", { message: "face service unavailable" });
       } finally {
         inFlight = false;
+        if (busy.get(person) > 1) busy.set(person, busy.get(person) - 1);
+        else busy.delete(person);
       }
     });
 

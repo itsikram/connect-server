@@ -1,4 +1,5 @@
 const { Adapter } = require("socket.io-adapter");
+const { sameSecret } = require("./syncSecret");
 
 const INTERNAL_PATH = "/__internal/socket-broadcast";
 
@@ -103,7 +104,7 @@ const attachPeerRelayRoute = (app, io) => {
     return;
   }
   app.post(INTERNAL_PATH, (req, res) => {
-    if (req.get("x-connect-internal-secret") !== secret) {
+    if (!sameSecret(req.get("x-connect-internal-secret"), secret)) {
       return res.status(403).json({ ok: false });
     }
 

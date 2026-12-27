@@ -1,4 +1,5 @@
 const { prisma } = require('../utils/db');
+const { createLimit } = require('../utils/limits');
 const { withAiMetadata, aiMetadataData } = require('./contentShape');
 
 const delegateFor = (kind) => (kind === 'watch' ? prisma.watch : prisma.post);
@@ -9,6 +10,13 @@ const setAiColumns = (kind, id, meta) =>
     delegateFor(kind).updateMany({ where: { id: String(id) }, data: aiMetadataData(meta) });
 const { categorizeContent, contentText, contentHash, mediaUrlFor } = require('./aiCategorizationService');
 const { updateInterestProfile } = require('./recommendationService');
+
+// Every job asks an AI that is paid per question. People post a few times an
+// hour; posts beyond this many are sorted by their words alone.
+const mayAskAi = createLimit({ windowMs: 60 * 60 * 1000, max: 20 });
+// Jobs are done one by one. Past this the line is not normal, and a post
+// without a job is only missing its topics in the feed.
+const MAX_WAITING = 1000;
 
 const queue = [];
 let running = false;
@@ -35,7 +43,7 @@ const processNext = async () => {
             ) {
                 return;
             }
-            const result = await categorizeContent({ content, kind: job.kind });
+            const result = await categorizeContent({ content, kind: job.kind, withAi: mayAskAi(String(content.author || '')) });
             await setAiColumns(job.kind, job.id, result);
             if (result.categories?.length && Array.isArray(content.reacts)) {
                 await Promise.all(content.reacts
@@ -45,7 +53,7 @@ const processNext = async () => {
             }
         }
     } catch (error) {
-        await setAiColumns(job.kind, job.id, { status: 'failed', error: String(error.message || error).slice(0, 300) }).catch((updateError) => {
+        await setAiColumns(job.kind, job.id, { status: 'failed', error: 'Categorization failed' }).catch((updateError) => {
             console.error('[ai-categorization] failed to persist job error:', updateError.message || updateError);
         });
         console.error('[ai-categorization] job failed:', error.message || error);
@@ -59,6 +67,7 @@ const enqueueCategorization = (id, kind) => {
     if (process.env.AI_CATEGORIZATION_ENABLED === 'false') return;
     const key = `${kind}:${String(id)}`;
     if (queuedKeys.has(key)) return;
+    if (queue.length >= MAX_WAITING) return console.warn(`[ai-categorization] too many waiting, skipped ${key}`);
     queuedKeys.add(key);
     queue.push({ id, kind });
     console.log(`[ai-categorization] queued ${key}`);

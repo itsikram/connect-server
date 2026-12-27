@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const {
   ACCOUNT_NAME_PATTERN,
@@ -21,6 +22,18 @@ const {
 const SECRET_KEY = process.env.JWT_SECRET_KEY;
 const STATE_PURPOSE = "gdrive-connect";
 const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
+
+// The state travels in web addresses, which end up in logs and the browser's
+// history. So each one works once, and only until it runs out.
+const STATE_TTL_MS = 15 * 60 * 1000;
+const openStates = new Map(); // id -> until
+const newStateId = () => {
+  const now = Date.now();
+  for (const [id, until] of openStates) if (until <= now) openStates.delete(id);
+  const id = crypto.randomBytes(16).toString("base64url");
+  openStates.set(id, now + STATE_TTL_MS);
+  return id;
+};
 
 // Google sends the admin back here; it must be listed as an authorized
 // redirect URI on the OAuth client (type "Web application").
@@ -104,14 +117,15 @@ exports.startConnect = async (req, res) => {
     const state = jwt.sign(
       {
         purpose: STATE_PURPOSE,
+        jti: newStateId(),
         name,
         pool,
-        admin_id: req.admin?.id,
+        startedBy: req.admin?.id,
         returnTo: String(req.body?.returnTo || ""),
         redirectUri,
       },
       SECRET_KEY,
-      { expiresIn: "15m" },
+      { expiresIn: STATE_TTL_MS / 1000 },
     );
     const url = createOAuthClient(config.clientId, config.clientSecret, redirectUri).generateAuthUrl({
       access_type: "offline",
@@ -153,7 +167,7 @@ exports.connectCallback = async (req, res) => {
   let state;
   try {
     state = jwt.verify(String(req.query.state || ""), SECRET_KEY);
-    if (state?.purpose !== STATE_PURPOSE) throw new Error("bad state");
+    if (state?.purpose !== STATE_PURPOSE || !openStates.delete(state.jti)) throw new Error("bad state");
   } catch {
     return finish(res, null, { gdrive: "error", message: "Sign-in link expired. Start again from the admin panel." });
   }
@@ -173,7 +187,7 @@ exports.connectCallback = async (req, res) => {
     const { data } = await createDrive({ version: "v3", auth: client }).about.get({ fields: "user(emailAddress)" });
     const email = data.user?.emailAddress || "";
     await saveAccount({ name: state.name, email, refreshToken: tokens.refresh_token, pool: normalizePool(state.pool) });
-    console.log("[gdrive] account connected", { name: state.name, pool: normalizePool(state.pool), email, admin: state.admin_id });
+    console.log("[gdrive] account connected", { name: state.name, pool: normalizePool(state.pool), email, admin: state.startedBy });
     return finish(res, returnTo, { gdrive: "connected", account: state.name, email });
   } catch (error) {
     const message = getGoogleErrorReason(error);

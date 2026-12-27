@@ -25,18 +25,37 @@ const {
   deleteSecureContent,
 } = require("../utils/secureMessages");
 const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
+const { parseDriveMediaUrl, resolveMediaBase, mediaUrlFor } = require("../utils/googleDrive");
+const { getAccountConfig } = require("../utils/cloudinary");
+const { requestOrigin } = require("../utils/requestOrigin");
+const {
+  REMINDER_OMIT,
+  personId,
+  blockReason,
+  blockedIds,
+  mayReach,
+  areConnected,
+  knowEachOther,
+  sendLimitReason,
+  aiLimitReason,
+  maySpeak,
+  readMessage,
+  isReaction,
+  readMood,
+} = require("../utils/chatRules");
 const { findConversationPage, latestMessageIdsByPeer } = require("../utils/conversationPage");
 const { createConnectCache, createThrottledWriter } = require("../utils/emotionRelay");
 const { createLiveMoods } = require("../utils/liveMoods");
 
 // Message rows with `parent` populated (Mongoose .populate("parent")).
+const WITH_PARENT = { parentDoc: { omit: REMINDER_OMIT } };
 const findMessageWithParent = async (where) =>
-  populated(await prisma.message.findFirst({ where, include: { parentDoc: true } }), "parent");
+  populated(await prisma.message.findFirst({ where, omit: REMINDER_OMIT, include: WITH_PARENT }), "parent");
 const findMessage = async (id) =>
-  (isValidObjectId(id) ? prisma.message.findUnique({ where: { id: String(id) } }) : null);
+  (isValidObjectId(id) ? prisma.message.findUnique({ where: { id: String(id) }, omit: REMINDER_OMIT }) : null);
 // Newest-first page of a conversation, read in index order (utils/conversationPage.js).
 const findConversationPageWithParent = async (a, b, { skip, take }) =>
-  populated(await findConversationPage(a, b, { skip, take, include: { parentDoc: true } }), "parent");
+  populated(await findConversationPage(a, b, { skip, take, omit: REMINDER_OMIT, include: WITH_PARENT }), "parent");
 // Sender profile sent along with a new message to the receiver, who may be a
 // stranger: public fields only (no tokens, location, addresses or account data).
 const SENDER_PROFILE_SELECT = {
@@ -73,6 +92,35 @@ const findReplyParent = async (parent, a, b) =>
         select: { id: true },
       })
     : null;
+
+// Nobody shares a mood with more people at once than this, by name.
+const MAX_MOOD_TARGETS = 500;
+const MAX_SPOKEN_TEXT = 500;
+const isAudioAddress = (address) =>
+  /\.(mp3|wav|ogg|webm|m4a)|\/audio\/|voice-/i.test(String(address || ""));
+/**
+ * The address of a voice note as another phone may play it, or "". The stored
+ * one came from a client: a path like ours is put on our own address, so that
+ * the sound can never come from somebody else's server.
+ */
+const ownSoundAddress = async (stored, request) => {
+  const address = String(stored || "");
+  // Checked when it was sent (utils/personalDriveMessage.js).
+  if (address.startsWith("drive-chat:")) return address;
+  try {
+    const { protocol, hostname, pathname } = new URL(address);
+    const file = parseDriveMediaUrl(address);
+    if (file) {
+      const base = await resolveMediaBase().catch(() => requestOrigin(request));
+      return base ? mediaUrlFor(base, { ...file, name: decodeURIComponent(pathname.split("/").pop()) }) : "";
+    }
+    const cloud = getAccountConfig().cloud_name;
+    const isOurs = Boolean(cloud) && hostname === "res.cloudinary.com" && pathname.split("/")[1] === cloud;
+    return protocol === "https:" && isOurs ? address : "";
+  } catch (_e) {
+    return "";
+  }
+};
 
 // emotion_change: connect lists cached across sockets, "last emotion"
 // writes coalesced per profile (see utils/emotionRelay.js).
@@ -118,13 +166,13 @@ module.exports = function messageSocket(io, socket, profileId) {
   // listen in on, or load, other people's conversations.
   const isOwnChatRoom = (roomId) => {
     if (typeof roomId !== "string" || !me) return false;
-    const ids = roomId.split("_");
-    return ids.length === 2 && ids.every(isValidObjectId) && ids.includes(me);
+    const ids = roomId.split("_").map(personId);
+    return ids.length === 2 && ids.every(Boolean) && ids.includes(me);
   };
   const roomWith = (otherId) => [me, String(otherId)].sort().join("_");
-  // The other profile of one of my 1:1 rooms (already checked by isOwnChatRoom).
+  // The other profile of one of my 1:1 rooms (null for a chat with myself).
   const peerOfRoom = (roomId) =>
-    isOwnChatRoom(roomId) ? roomId.split("_").find((id) => id !== me) || null : null;
+    isOwnChatRoom(roomId) ? roomId.split("_").map(personId).find((id) => id !== me) || null : null;
 
   // Delivery status (utils/messageStatus.js): messages waiting for this
   // profile count as delivered once its app is open - when this socket
@@ -170,8 +218,8 @@ module.exports = function messageSocket(io, socket, profileId) {
   // Room management for real-time messaging
   socket.on("joinRoom", (roomId) => {
     if (!isOwnChatRoom(roomId)) return;
-    socket.join(roomId);
     const peer = peerOfRoom(roomId);
+    socket.join(roomWith(peer || me));
     if (!peer) return;
     liveMoods.joined(me, peer, socket.id);
     showLiveMoodOf(peer);
@@ -179,8 +227,8 @@ module.exports = function messageSocket(io, socket, profileId) {
 
   socket.on("leaveRoom", (roomId) => {
     if (typeof roomId !== "string" || roomId === me) return;
-    socket.leave(roomId);
     const peer = peerOfRoom(roomId);
+    socket.leave(peer ? roomWith(peer) : roomId);
     if (peer) liveMoods.left(me, peer, socket.id);
   });
 
@@ -189,7 +237,11 @@ module.exports = function messageSocket(io, socket, profileId) {
   async function showLiveMoodOf(peer) {
     if (!liveMoods.get(peer, me)) return;
     try {
-      const connectSet = await emotionConnectCache.get(peer, { mustInclude: [me] });
+      const [connectSet, reachable] = await Promise.all([
+        emotionConnectCache.get(peer, { mustInclude: [me] }),
+        mayReach(peer, me),
+      ]);
+      if (!reachable) return;
       const mood = liveMoods.get(peer, me);
       // `current`: shown because the chat opened, not a change of their face.
       // Without it the apps would play it as one (web/src/utils/moodRainbow.js).
@@ -201,8 +253,8 @@ module.exports = function messageSocket(io, socket, profileId) {
 
   // Camera off (a call, the setting, a hidden tab) while the chat stays open.
   socket.on("emotion_stop", (payload) => {
-    const connectId = payload?.connectId;
-    if (me && isValidObjectId(connectId)) liveMoods.stop(me, String(connectId), socket.id);
+    const connectId = personId(payload?.connectId);
+    if (me && connectId) liveMoods.stop(me, connectId, socket.id);
   });
   socket.on("presence:away", () => liveMoods.away(socket.id));
   socket.on("disconnect", () => liveMoods.disconnected(socket.id));
@@ -212,13 +264,17 @@ module.exports = function messageSocket(io, socket, profileId) {
     if (!isValidObjectId(profileId)) return;
     const myProfileRow = await prisma.profile.findUnique({
       where: { id: String(profileId) },
-      // Push tokens and browser ids belong to the connect, not to us.
+      // The fields of the chat list only (getChatList): not the addresses,
+      // moods and everything else on the profile of a connect.
       select: {
         id: true,
         connects: {
           select: {
             connectDoc: {
-              omit: { deviceTokens: true, browserIds: true, webPushSubscriptions: true, pendingConnectRelations: true, settings: true },
+              select: {
+                id: true, _id: true, fullName: true, displayName: true, username: true, nickname: true,
+                profilePic: true, isActive: true, lastActive: true, user: true,
+              },
             },
           },
         },
@@ -235,7 +291,7 @@ module.exports = function messageSocket(io, socket, profileId) {
       // frontend doesn't show notification
       const latestIds = await latestMessageIdsByPeer(String(profileId), "received");
       const latestRows = latestIds.length
-        ? await prisma.message.findMany({ where: { id: { in: latestIds } } })
+        ? await prisma.message.findMany({ where: { id: { in: latestIds } }, omit: REMINDER_OMIT })
         : [];
       const latestBySender = new Map();
       for (const row of latestRows) {
@@ -262,10 +318,10 @@ module.exports = function messageSocket(io, socket, profileId) {
 
   socket.on("startChat", async ({ user1, user2 } = {}) => {
     try {
-      const ids = [String(user1 || ""), String(user2 || "")];
-      if (!ids.includes(me)) return;
+      const ids = [personId(user1), personId(user2)];
+      if (!me || !ids.includes(me)) return;
       const otherId = ids[0] === me ? ids[1] : ids[0];
-      if (!isValidObjectId(otherId)) return;
+      if (!otherId) return;
       const room = roomWith(otherId); // Ensures consistent room ID
       socket.join(room);
 
@@ -279,16 +335,17 @@ module.exports = function messageSocket(io, socket, profileId) {
     }
   });
 
-  socket.on("loadMessages", async ({ connectId, skip } = {}) => {
+  socket.on("loadMessages", async ({ connectId: requestedId, skip } = {}) => {
     let limit = 20;
-    if (!me || !isValidObjectId(connectId)) return;
+    const connectId = personId(requestedId);
+    if (!me || !connectId) return;
     if (skip < 1) {
       return io
         .to(me)
         .emit("loadMessages", { loadedMessages: [], hasNewMessage: false });
     }
     const loadedMessages = await withSecureState(
-      await findConversationPageWithParent(me, connectId, { skip: Number(skip) || 0, take: limit }),
+      await findConversationPageWithParent(me, connectId, { skip: Math.trunc(Number(skip)) || 0, take: limit }),
     );
     // (Same skip as above, as before: true whenever this page had rows.)
     let messagesLeft = loadedMessages;
@@ -309,20 +366,23 @@ module.exports = function messageSocket(io, socket, profileId) {
           return;
         }
 
-        // Parse the room to get both user IDs
-        const [user1, user2] = room.split("_");
+        // The two people of the room
+        const user1 = me;
+        const user2 = peerOfRoom(room) || me;
 
-        // Calculate skip based on page
-        const skip = (page - 1) * limit;
+        // Calculate skip based on page. A negative limit would load everything.
+        const size = Math.min(Math.max(Math.trunc(Number(limit)) || 20, 1), 100);
+        const skip = Math.trunc((page - 1) * size);
 
         // Fetch old messages: between these users, before the given timestamp
         const oldMessages = await withSecureState(
           populated(
             await findConversationPage(user1, user2, {
               before: new Date(beforeTimestamp),
-              skip: Math.max(0, Number(skip) || 0),
-              take: Math.min(Number(limit) || 20, 100),
-              include: { parentDoc: true },
+              skip: Math.max(0, skip || 0),
+              take: size,
+              omit: REMINDER_OMIT,
+              include: WITH_PARENT,
             }),
             "parent",
           ),
@@ -361,9 +421,9 @@ module.exports = function messageSocket(io, socket, profileId) {
           deleted.room,
           String(deleted.senderId),
           String(deleted.receiverId),
-        ].filter(Boolean)).emit("deleteMessage", String(messageId));
+        ].filter(Boolean)).emit("deleteMessage", String(deleted.id));
         // Same cleanup as POST /message/delete.
-        await deleteCloudinaryResources([deleted.attachment]);
+        await deleteCloudinaryResources([deleted.attachment], { owner: deleted.senderId, since: deleted.timestamp });
         await deleteSecureContent([deleted.id]);
       }
     } catch (error) {
@@ -390,9 +450,20 @@ module.exports = function messageSocket(io, socket, profileId) {
         if (typeof ack === "function") ack({ ok: false, error: "Message access denied" });
         return;
       }
+      const type = reactType || "👍";
+      if (!remove && !isReaction(type)) {
+        if (typeof ack === "function") ack({ ok: false, error: "Invalid reaction type" });
+        return;
+      }
+      const peer = String(message.senderId) === me ? message.receiverId : message.senderId;
+      const reason = await blockReason(me, String(peer || ""));
+      if (reason) {
+        if (typeof ack === "function") ack({ ok: false, blocked: true, error: reason, reason });
+        return;
+      }
       const reactions = normalizeReactions(message.reacts)
         .filter((reaction) => String(reaction.profile) !== String(profileId));
-      if (!remove) reactions.push({ profile: String(profileId), type: reactType || "👍" });
+      if (!remove) reactions.push({ profile: String(profileId), type });
       message.reacts = reactions;
       await prisma.message.update({ where: { id: message.id }, data: { reacts: reactions } });
       const payload = { message, reactions };
@@ -410,142 +481,62 @@ module.exports = function messageSocket(io, socket, profileId) {
   socket.on("reactMessage", (data, ack) => updateReaction(data?.messageId, data?.reactType, false, ack));
   socket.on("removeReactMessage", (data, ack) => updateReaction(data?.messageId, null, true, ack));
 
-  socket.on(
-    "speak_message",
-    async ({ msgId, connectId, message, attachment, messageType } = {}) => {
+  // Reads a message out, or plays a voice note, on the other person's phone at
+  // once. So only between two connects, only what is in their chat already
+  // (the text and the address in the event are not used), and not without end.
+  socket.on("speak_message", async ({ msgId, connectId } = {}) => {
+    try {
+      const target = personId(connectId);
+      if (!me || !target || target === me) return;
+
+      // A message that was just sent is still known by its temporary id.
+      const stored =
+        (await findMessage(msgId)) ||
+        (typeof msgId === "string" && msgId && msgId.length <= 191
+          ? await prisma.message.findFirst({ where: { senderId: me, tempId: msgId } })
+          : null);
+      const people = [String(stored?.senderId), String(stored?.receiverId)];
+      // Secure messages are never read out.
+      if (!stored || isSecureMessage(stored) || !people.includes(me) || !people.includes(target)) return;
+      const allowed = await Promise.all([areConnected(me, target, { peopleOnly: true }), mayReach(me, target)]);
+      if (!allowed.every(Boolean)) return;
+
+      const isAudio = stored.messageType === "audio" || isAudioAddress(stored.attachment);
+      const speakPayload = {
+        type: "speak_message",
+        messageType: isAudio ? "audio" : "text",
+        message: String(stored.message || "").slice(0, MAX_SPOKEN_TEXT),
+        attachment: isAudio ? await ownSoundAddress(stored.attachment, socket.request) : "",
+      };
+      if (isAudio ? !speakPayload.attachment : !speakPayload.message.trim()) return;
+      if (!maySpeak(me, target)) return;
+
+      // Emit over socket for online clients (web/android).
+      io.to(target).emit("speak_message", { ...speakPayload, senderId: me, targetProfileId: target });
+
+      // Also send a data-only FCM push.
       try {
-        const targetProfileId = connectId ? String(connectId) : "";
-        const senderProfileId = profileId ? String(profileId) : "";
-        if (!targetProfileId || !senderProfileId) return;
-        if (targetProfileId === senderProfileId) {
-          console.warn(
-            `Ignoring self-targeted speak_message request from ${senderProfileId}`,
-          );
-          return;
-        }
-
-        const isAudioAttachmentUrl = (url) => {
-          if (!url || typeof url !== "string") return false;
-          const lower = url.toLowerCase();
-          return (
-            lower.includes(".mp3") ||
-            lower.includes(".wav") ||
-            lower.includes(".ogg") ||
-            lower.includes(".webm") ||
-            lower.includes(".m4a") ||
-            lower.includes("/audio/") ||
-            lower.includes("voice-")
-          );
-        };
-
-        // Prefer payload values from client, fallback to DB values by msgId.
-        let msgData = null;
-        if (msgId) {
-          try {
-            msgData = await findMessage(msgId);
-          } catch (_e) {
-            msgData = null;
-          }
-        }
-        // Only a message between the sender and the target can be read out.
-        if (msgData) {
-          const participants = [String(msgData.senderId), String(msgData.receiverId)];
-          if (!participants.includes(senderProfileId) || !participants.includes(targetProfileId)) {
-            msgData = null;
-          }
-        }
-
-        // Secure messages are never read out (the client may still hold the
-        // plaintext after opening it).
-        if (isSecureMessage(msgData) || messageType === "secure") return;
-
-        const resolvedMessageType =
-          messageType ||
-          msgData?.messageType ||
-          (isAudioAttachmentUrl(attachment || msgData?.attachment)
-            ? "audio"
-            : "text");
-
-        const resolvedAttachment =
-          (typeof attachment === "string" && attachment) ||
-          (typeof msgData?.attachment === "string" ? msgData.attachment : "");
-
-        if (resolvedAttachment.startsWith('drive-chat:')) {
-          const participants = [String(msgData?.senderId), String(msgData?.receiverId)];
-          if (msgData?.attachment !== resolvedAttachment ||
-              !participants.includes(senderProfileId) || !participants.includes(targetProfileId)) return;
-        }
-
-        const resolvedMessage =
-          (typeof message === "string" && message) ||
-          (typeof msgData?.message === "string" ? msgData.message : "");
-
-        const isAudioMessage =
-          resolvedMessageType === "audio" ||
-          isAudioAttachmentUrl(resolvedAttachment);
-
-        if (!isAudioMessage && !resolvedMessage.trim()) return;
-        if (isAudioMessage && !resolvedAttachment) return;
-
-        const speakPayload = {
-          type: "speak_message",
-          messageType: isAudioMessage ? "audio" : "text",
-          message: String(resolvedMessage || ""),
-          attachment: String(resolvedAttachment || ""),
-        };
-
-        // Emit over socket for online clients (web/android).
-        io.to(targetProfileId).emit("speak_message", {
-          ...speakPayload,
-          senderId: senderProfileId,
-          targetProfileId,
-        });
-
-        // Also send a data-only FCM push.
-        try {
-          await sendDataPushToProfile(targetProfileId, {
-            type: "speak_message",
-            messageType: speakPayload.messageType,
-            message: speakPayload.message,
-            attachment: speakPayload.attachment,
-            priority: "high",
-            interrupt: true,
-          });
-        } catch (e) {
-          console.error("FCM speak_message send failed:", e?.message || e);
-        }
+        await sendDataPushToProfile(target, { ...speakPayload, priority: "high", interrupt: true });
       } catch (e) {
-        console.error("Error in speak_message handler:", e?.message || e);
+        console.error("FCM speak_message send failed:", e?.message || e);
       }
-    },
-  );
+    } catch (e) {
+      console.error("Error in speak_message handler:", e?.message || e);
+    }
+  });
 
   socket.on("sendMessage", async (payload = {}, ack) => {
-    const {
-      room,
-      senderId: payloadSenderId,
-      receiverId,
-      message,
-      attachment,
-      parent,
-      isAi = false,
-      messageType = "text",
-      duration,
-      callType,
-      callEvent,
-      tempId,
-    } = payload;
-    // The authenticated socket identity is the sender; never trust the payload
-    // over it (the payload value is only a fallback for legacy clients).
-    const senderId = String(profileId || payloadSenderId || "");
+    const { parent, isAi = false } = payload || {};
+    const { error: refused, message, attachment, messageType, duration, tempId } = readMessage(payload || {});
+    // The authenticated socket identity is the sender; the one in the payload
+    // is not looked at.
+    const senderId = me;
+    const receiverId = personId(payload?.receiverId);
     const secure = isSecureRequest(payload);
     // Web and Expo both derive the room as the sorted pair of profile ids.
     // Recompute it server-side so a client with a stale/malformed room can
     // never send a message the other side doesn't receive.
-    const chatRoom =
-      senderId && receiverId
-        ? [senderId, String(receiverId)].sort().join("_")
-        : room;
+    const chatRoom = roomWith(receiverId);
 
     const reply = (data) => {
       if (typeof ack === "function") {
@@ -564,6 +555,11 @@ module.exports = function messageSocket(io, socket, profileId) {
     };
 
       if (isAi) {
+        const wait = refused || aiLimitReason(senderId);
+        if (wait) {
+          reply({ ok: false, error: wait, tempId });
+          return;
+        }
         try {
           const { completeForFeature } = require("../controllers/aiCompleteController");
           const { text: aiReply, provider } = await completeForFeature({
@@ -577,11 +573,11 @@ module.exports = function messageSocket(io, socket, profileId) {
             senderPP: config?.logo,
             tempId,
           };
-          io.to(chatRoom).emit("newMessage", aiPayload);
+          // Only to the one who asked: a room could be somebody else's chat.
           reply({ ok: true, ...aiPayload });
           return;
         } catch (error) {
-          reply({ ok: false, error: error.message });
+          reply({ ok: false, error: "The AI could not answer. Please try again later.", tempId });
           return console.error("AI chat failed:", error?.status || "", String(error?.message || error).slice(0, 200));
         }
       }
@@ -589,20 +585,10 @@ module.exports = function messageSocket(io, socket, profileId) {
       // The block check, duplicate (tempId) lookup and sender profile don't
       // depend on each other: start them together instead of one after
       // another. allSettled keeps each failure reported where it was before.
-      const checkBlocks = senderId && receiverId && String(senderId) !== String(receiverId);
-      const validTarget = Boolean(senderId) && isValidObjectId(receiverId);
-      const [blocksResult, existingResult, senderResult, parentResult] = await Promise.allSettled([
-        checkBlocks
-          ? prisma.block.findMany({
-              where: {
-                OR: [
-                  { profile: String(senderId), blocked: String(receiverId) },
-                  { profile: String(receiverId), blocked: String(senderId) },
-                ],
-              },
-              select: { profile: true },
-            })
-          : [],
+      const validTarget = Boolean(senderId && receiverId);
+      const [blocksResult, knownResult, existingResult, senderResult, parentResult] = await Promise.allSettled([
+        validTarget ? blockReason(senderId, receiverId) : "",
+        validTarget ? knowEachOther(senderId, receiverId) : false,
         validTarget && tempId ? findMessageWithParent({ senderId, tempId: String(tempId) }) : null,
         validTarget ? findSenderProfile(senderId) : null,
         validTarget ? findReplyParent(parent, senderId, receiverId) : null,
@@ -610,25 +596,13 @@ module.exports = function messageSocket(io, socket, profileId) {
 
       // Prevent messaging if either user has blocked the other
       try {
-        if (checkBlocks) {
-          if (blocksResult.status === "rejected") throw blocksResult.reason;
-          const blocks = blocksResult.value;
-          const senderBlockedReceiver = blocks.some((b) => b.profile === String(senderId));
-          const receiverBlockedSender = blocks.some((b) => b.profile === String(receiverId));
-          if (senderBlockedReceiver || receiverBlockedSender) {
-            const blockedPayload = {
-              room: chatRoom,
-              senderId,
-              receiverId,
-              tempId,
-              reason: senderBlockedReceiver
-                ? "You blocked this user"
-                : "You are blocked by this user",
-            };
-            io.to(String(senderId)).emit("message_blocked", blockedPayload);
-            reply({ ok: false, blocked: true, ...blockedPayload });
-            return;
-          }
+        if (blocksResult.status === "rejected") throw blocksResult.reason;
+        const reason = blocksResult.value;
+        if (reason) {
+          const blockedPayload = { room: chatRoom, senderId, receiverId, tempId, reason };
+          io.to(String(senderId)).emit("message_blocked", blockedPayload);
+          reply({ ok: false, blocked: true, ...blockedPayload });
+          return;
         }
       } catch (e) {
         console.error("block check failed", e?.message || e);
@@ -638,6 +612,10 @@ module.exports = function messageSocket(io, socket, profileId) {
 
       if (!validTarget) {
         reply({ ok: false, error: "senderId and receiverId are required", tempId });
+        return;
+      }
+      if (refused) {
+        reply({ ok: false, error: refused, tempId });
         return;
       }
 
@@ -680,6 +658,13 @@ module.exports = function messageSocket(io, socket, profileId) {
         return;
       }
 
+      if (knownResult.status === "rejected") throw knownResult.reason;
+      const wait = sendLimitReason(senderId, receiverId, knownResult.value);
+      if (wait) {
+        reply({ ok: false, error: wait, tempId });
+        return;
+      }
+
       const newMessage = secureContent
         ? await createSecureMessage({
             room: chatRoom,
@@ -694,18 +679,17 @@ module.exports = function messageSocket(io, socket, profileId) {
           room: chatRoom,
           senderId,
           receiverId: String(receiverId),
-          message: message == null ? undefined : String(message),
-          attachment: attachment || undefined,
+          message,
+          attachment,
           ...(replyTo ? { parent: replyTo } : {}),
           messageType,
-          duration: duration == null || Number.isNaN(Number(duration)) ? undefined : Number(duration),
-          callType,
-          callEvent,
+          duration,
           tempId: tempId == null ? undefined : String(tempId),
           reacts: [],
         },
         // Returned with its reply parent, so it needs no second read.
-        include: { parentDoc: true },
+        omit: REMINDER_OMIT,
+        include: WITH_PARENT,
       });
 
       let updatedMessage = await withSecureState(
@@ -775,7 +759,7 @@ module.exports = function messageSocket(io, socket, profileId) {
 
       } catch (error) {
         console.error("sendMessage failed:", error?.message || error);
-        reply({ ok: false, error: error?.message || "Failed to send message", tempId });
+        reply({ ok: false, error: "Failed to send message", tempId });
       }
   });
 
@@ -784,11 +768,9 @@ module.exports = function messageSocket(io, socket, profileId) {
   // ignored), and only its connects receive it.
   async function handleEmotionChange(payload, ack) {
     const receivedAt = Date.now();
+    // Passed on to friends and saved: short texts and plain numbers only.
     const {
       emotion,
-      connectId,
-      connectIds,
-      broadcast,
       emotionText,
       emoji,
       confidence,
@@ -797,9 +779,15 @@ module.exports = function messageSocket(io, socket, profileId) {
       expressionData,
       detectedExpressions,
       emotionScores,
-    } = payload || {};
+    } = readMood(payload);
+    const { connectId, connectIds, broadcast } = payload || {};
+    const requested = Array.isArray(connectIds) && connectIds.length > 0
+      ? [...new Set(connectIds.slice(0, MAX_MOOD_TARGETS).map(personId))]
+      : connectId && connectId !== "all"
+        ? [personId(connectId)]
+        : [];
     const targetDescription =
-      connectId || connectIds || (broadcast ? "broadcast" : null);
+      requested.length ? requested.slice(0, 5) : (broadcast || connectId ? "broadcast" : null);
 
     console.info("[realtime_detection_received]", {
       socketId: socket.id,
@@ -827,23 +815,14 @@ module.exports = function messageSocket(io, socket, profileId) {
       // Resolve target recipients (always among this profile's connects).
       // The list is cached briefly: expressions change several times a
       // second and must not wait on the database each time.
-      const requested = Array.isArray(connectIds) && connectIds.length > 0
-        ? connectIds.map(String)
-        : connectId && connectId !== "all"
-          ? [String(connectId)]
-          : [];
-      const connectSet = await emotionConnectCache.get(String(profileId), {
-        mustInclude: requested,
-      });
-      let targets = [];
-      if (Array.isArray(connectIds) && connectIds.length > 0) {
-        targets = [...new Set(connectIds.map(String))].filter((id) => connectSet.has(id));
-      } else if (connectId && connectId !== "all") {
-        targets = connectSet.has(String(connectId)) ? [String(connectId)] : [];
-      } else {
-        // broadcast to all connects
-        targets = [...connectSet];
-      }
+      // A blocked connect is still in that list, so the blocks are asked too.
+      const [connectSet, blocked] = await Promise.all([
+        emotionConnectCache.get(String(profileId), { mustInclude: requested }),
+        blockedIds(me),
+      ]);
+      // Without anyone named: broadcast to all connects.
+      const targets = (requested.length ? requested : [...connectSet])
+        .filter((id) => connectSet.has(id) && !blocked.has(id));
 
       if (!targets || targets.length === 0) {
         console.warn("[realtime_detection_no_targets]", {
@@ -958,7 +937,7 @@ module.exports = function messageSocket(io, socket, profileId) {
     } catch (error) {
       console.error("Error in emotion_change handler:", error);
       if (typeof ack === "function") {
-        ack({ ok: false, error: error?.message || "Emotion broadcast failed" });
+        ack({ ok: false, error: "Emotion broadcast failed" });
       }
     }
   }
@@ -969,11 +948,12 @@ module.exports = function messageSocket(io, socket, profileId) {
 
   socket.on(
     "typing",
-    async ({ room: requestedRoom, isTyping, type, receiverId } = {}) => {
-      const room = isValidObjectId(receiverId) ? roomWith(receiverId) : requestedRoom;
-      if (!isOwnChatRoom(room)) return;
+    async ({ room: requestedRoom, isTyping, type, receiverId: requestedId } = {}) => {
+      const receiverId = personId(requestedId) || peerOfRoom(requestedRoom);
+      if (!me || !receiverId || !(await mayReach(me, receiverId))) return;
+      const room = roomWith(receiverId);
       // The live-typing preview is plain text; cap it.
-      type = typeof type === "string" ? type.slice(0, 500) : type;
+      type = typeof type === "string" ? type.slice(0, 500) : undefined;
       if (isTyping) {
         socket.to(room).emit("typing", {
           receiverId,
@@ -994,10 +974,11 @@ module.exports = function messageSocket(io, socket, profileId) {
     },
   );
 
-  socket.on("update_type", (payload) => {
+  socket.on("update_type", async (payload) => {
     const { room, type } = payload || {};
-    if (!isOwnChatRoom(room)) return;
-    io.to(room).emit("update_type", { type });
+    const peer = peerOfRoom(room);
+    if (!peer || typeof type !== "string" || !(await mayReach(me, peer))) return;
+    io.to(roomWith(peer)).emit("update_type", { type: type.slice(0, 500) });
   });
 
   socket.on("seenMessage", async (message) => {
@@ -1014,8 +995,10 @@ module.exports = function messageSocket(io, socket, profileId) {
       await markDeliveredWithSeen([messageId]);
       const msg = await findMessage(messageId);
       if (!msg) return;
-      // Deliver to both participants on every device, once per socket.
-      io.to([msg.room, String(msg.senderId), String(msg.receiverId)].filter(Boolean))
+      // Deliver to both participants on every device, once per socket; across a
+      // block only to my own.
+      const sender = String(msg.senderId);
+      io.to((await mayReach(me, sender)) ? [msg.room, sender, me].filter(Boolean) : [me])
         .emit("seenMessage", msg);
       await updateLastActive(profileId);
     } catch (error) {
@@ -1023,15 +1006,22 @@ module.exports = function messageSocket(io, socket, profileId) {
     }
   });
 
-  socket.on("last_emotion", async ({ connectId } = {}) => {
-    if (!isValidObjectId(connectId) || !me) return;
+  // Moods are for connects, the last one as well as the live one, and only
+  // while the person has "Share emotion" on.
+  socket.on("last_emotion", async ({ connectId: requestedId } = {}) => {
+    const connectId = personId(requestedId);
+    if (!me || !connectId) return;
+    const [connectSet, reachable, setting] = await Promise.all([
+      emotionConnectCache.get(connectId, { mustInclude: [me] }),
+      mayReach(me, connectId),
+      prisma.setting.findFirst({ where: { profile: connectId }, select: { isShareEmotion: true } }),
+    ]);
+    if (!reachable || !connectSet.has(me) || !setting?.isShareEmotion) return;
 
-    let profileData = isValidObjectId(connectId)
-      ? await prisma.profile.findUnique({
-          where: { id: String(connectId) },
-          select: { id: true, _id: true, lastEmotion: true },
-        })
-      : null;
+    const profileData = await prisma.profile.findUnique({
+      where: { id: connectId },
+      select: { id: true, _id: true, lastEmotion: true },
+    });
     if (profileData) {
       io.to(me).emit("last_emotion", profileData);
     }

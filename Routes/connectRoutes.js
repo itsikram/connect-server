@@ -19,15 +19,16 @@ Router.get('/quick-apps', require('../controllers/quickAppsController').getPubli
 Router.get('/apk-versions', require('../controllers/apkController').listVersionsPublic)
 
 // GET /ios-profile is mounted in index.js (utils/iosProfile.js), before the database check.
-// Places a paid phone call, so admins only.
-Router.get('/phone-call', isAdminRole, (req, res) => {
+// Places a paid phone call: admins only, and never by just opening an address.
+Router.post('/phone-call', isAdminRole, (req, res) => {
     if (!phoneCall.isConfigured()) {
         return res.status(503).json({ message: 'Phone calls are not configured (INFOBIP_API_KEY)' })
     }
-    if (!req.query.to) {
+    const { to, from, text } = req.body || {}
+    if (typeof to !== 'string' || !/^\+?\d{6,16}$/.test(to)) {
         return res.status(400).json({ message: 'to is required' })
     }
-    phoneCall.phoneCall(req.query.to, req.query.from || null, req.query.text)
+    phoneCall.phoneCall(to, typeof from === 'string' ? from : null, String(text || '').slice(0, 500))
     return res.status(200).json({message: 'Phone call sent'})
 });
 Router.get("/passcheck", passcheckLimit(), async (req, res) => {

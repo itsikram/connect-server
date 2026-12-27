@@ -96,22 +96,22 @@ exports.startDownload = async (req, res) => {
       note: "Job started. Poll progress_url until status=completed to get file_url.",
     });
   } catch (error) {
+    if (error.forPerson) return res.status(error.status || 400).json({ error: error.message });
     console.error("startDownload error:", error);
-    return res
-      .status(500)
-      .json({ error: error.message || "Failed to start download" });
+    return res.status(500).json({ error: "Failed to start download" });
   }
 };
 
 exports.searchVideos = async (req, res) => {
   try {
+    if (!req.profile?._id) return res.status(401).json({ error: "Please log in to search YouTube" });
     const query = String(req.query.q || req.query.query || "").trim();
     if (!query) {
       return res.status(400).json({ error: "q query parameter is required" });
     }
 
     const maxResults = req.query.maxResults;
-    const result = await searchYouTubeVideos(query, maxResults, req.profile?._id);
+    const result = await searchYouTubeVideos(query, maxResults, req.profile._id);
     return res.json(result);
   } catch (error) {
     const status = error.status || 500;

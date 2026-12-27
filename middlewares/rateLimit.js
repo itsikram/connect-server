@@ -4,14 +4,28 @@
 // Mobile carriers put many people behind one address, so the per-address
 // limits are generous and sign-in only counts *failed* attempts. The tight
 // limit is the one per address + account.
-const MAX_KEYS = 20000;
+const net = require("net");
+const { createCounter } = require("../utils/limits");
 
 // Cloudflare sets CF-Connecting-IP itself and overwrites any value a client
 // sends; req.ip would be a shared Cloudflare edge address on the live host.
-const clientIp = (req) =>
-  String(req.headers["cf-connecting-ip"] || req.ip || req.socket?.remoteAddress || "unknown")
+const clientIp = (req) => {
+  const address = String(req.headers["cf-connecting-ip"] || req.ip || req.socket?.remoteAddress || "unknown")
     .trim()
-    .slice(0, 64);
+    .slice(0, 64)
+    .replace(/^::ffff:(?=\d+\.)/i, "");
+  return net.isIPv6(address) ? ipv6Network(address) : address;
+};
+
+// Every home or phone connection owns a whole IPv6 network (/64) and can use
+// any address in it, so all of them count as one.
+const ipv6Network = (address) => {
+  const [head, tail] = address.split("::");
+  const groups = head.split(":").filter(Boolean);
+  const rest = (tail || "").split(":").filter(Boolean);
+  if (tail !== undefined) while (groups.length + rest.length < 8) groups.push("0");
+  return `${[...groups, ...rest].slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(":")}::/64`;
+};
 
 const accountOf = (req) => {
   const email = req.body?.email;
@@ -26,30 +40,7 @@ const accountOf = (req) => {
  * @param {() => number} [options.now]
  */
 const rateLimit = ({ windowMs, limits, countStatuses, message = "Too many attempts.", now = Date.now }) => {
-  const buckets = new Map(); // key -> { count, resetAt }
-
-  const sweep = (time) => {
-    for (const [key, bucket] of buckets) if (bucket.resetAt <= time) buckets.delete(key);
-    // Still full of live entries: drop the oldest rather than grow without end.
-    for (const key of buckets.keys()) {
-      if (buckets.size < MAX_KEYS) break;
-      buckets.delete(key);
-    }
-  };
-  const read = (key, time) => {
-    const bucket = buckets.get(key);
-    return bucket && bucket.resetAt > time ? bucket : null;
-  };
-  const add = (key, amount) => {
-    const time = now();
-    const bucket = read(key, time);
-    if (bucket) {
-      bucket.count += amount;
-    } else if (amount > 0) {
-      if (buckets.size >= MAX_KEYS) sweep(time);
-      buckets.set(key, { count: amount, resetAt: time + windowMs });
-    }
-  };
+  const { read, add } = createCounter({ windowMs, now });
 
   return (req, res, next) => {
     const time = now();
@@ -83,6 +74,8 @@ const rateLimit = ({ windowMs, limits, countStatuses, message = "Too many attemp
 
 const MINUTE = 60 * 1000;
 const byIp = (req) => clientIp(req);
+/** The signed-in person; use it after isAuth. */
+const byProfile = (req) => String(req.profile?._id || req.profile?.id || "");
 const byIpAndAccount = (req) => accountOf(req) && `${clientIp(req)}|${accountOf(req)}`;
 
 /** Password checks: 401 = wrong password, 404 = no such account. */
@@ -118,4 +111,4 @@ const resetLimit = () =>
 const passcheckLimit = () =>
   rateLimit({ windowMs: 15 * MINUTE, countStatuses: [401], limits: [{ max: 15, key: byIp }], message: "Too many attempts." });
 
-module.exports = { rateLimit, clientIp, passwordLimit, signupLimit, emailLimit, resetLimit, passcheckLimit };
+module.exports = { rateLimit, clientIp, byIp, byProfile, byIpAndAccount, passwordLimit, signupLimit, emailLimit, resetLimit, passcheckLimit };
