@@ -393,6 +393,11 @@ async function sendPushToTokensNow(tokens = [], notification = {}) {
         message.mutableContent = false;
         message.badge = 1;
       }
+      if (stringData.callHandled) {
+        // Answered or declined on another device: for the app only, nothing to
+        // show (an iPhone's notification rang once and has nothing to stop).
+        return { to, data: stringData, priority: 'high', ttl: RING_SECONDS, _contentAvailable: true };
+      }
       return message;
     });
     const expoResult = await sendExpoPushBatch(messages);
@@ -493,10 +498,16 @@ async function sendPushToTokensNow(tokens = [], notification = {}) {
       tokens: fcmTokens,
       android: {
         priority: 'high',
-        ttl: 60 * 60 * 1000,
+        // Answered or declined on another device: pointless once the ringing
+        // would have ended anyway.
+        ttl: stringData.callHandled ? RING_SECONDS * 1000 : 60 * 60 * 1000,
         directBootOk: true,
       },
-      apns: {
+      apns: stringData.callHandled ? {
+        // An iPhone has nothing to stop here: its notification rang once.
+        headers: { 'apns-priority': '5', 'apns-push-type': 'background' },
+        payload: { aps: { 'content-available': 1 } },
+      } : {
         headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
         payload: {
           aps: {
@@ -603,7 +614,10 @@ async function sendPushToProfile(profileId, notification = {}) {
   if (skipWhileFocused(profile?.id || profileId, notification)) {
     return { successCount: 0, failureCount: 0, skipped: 'focused' };
   }
-  const { ordinary: tokens, voip } = apnsVoip.splitDeviceTokens(jsonArray(profile?.deviceTokens));
+  const { ordinary, voip } = apnsVoip.splitDeviceTokens(jsonArray(profile?.deviceTokens));
+  // `exceptToken`: the phone that caused this push does not need it.
+  const except = String(notification.exceptToken || '').trim();
+  const tokens = except ? ordinary.filter((token) => String(token || '').trim() !== except) : ordinary;
 
   let nextNotification = {
     ...notification,

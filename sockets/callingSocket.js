@@ -59,6 +59,8 @@ const recentCallLogs = new Map();
 // channelName -> timestamp for calls that already finished, so a late
 // duplicate cancel/end (some clients send both) does not re-push or re-log.
 const finishedCalls = new Map();
+// Calls whose other phones were told to stop ringing (channel -> when).
+const stoppedElsewhere = new Map();
 
 const callTypeOf = (isAudio) => (isAudio ? 'audio' : 'video');
 const getRoomKey = (a, b) => [String(a), String(b)].sort().join('_');
@@ -77,6 +79,9 @@ const pruneStaleCalls = () => {
     }
     for (const [key, ts] of finishedCalls.entries()) {
         if (now - ts > FINISHED_CALL_MEMORY_MS) finishedCalls.delete(key);
+    }
+    for (const [key, ts] of stoppedElsewhere.entries()) {
+        if (now - ts > FINISHED_CALL_MEMORY_MS) stoppedElsewhere.delete(key);
     }
 };
 
@@ -234,6 +239,47 @@ async function sendMissedCallPush(calleeId, callerId, isAudio, channelName) {
     } catch (e) { }
 }
 
+// Someone answered or declined on one of their devices. Where Connect is open
+// the others hear it over the socket; a phone where it is closed rings because
+// of a push and only another push stops it (it rang on through the whole call).
+// It goes out as a missed_call, the one push every installed app stops ringing
+// for: those show "Call answered", newer ones read `callHandled` and show
+// nothing. `pushToken` is the answering phone's own push address, so that it is
+// left out: '' from a website, undefined from an app too old to say, and then
+// nothing is sent (its own screen would show "Call answered" in every call).
+async function stopRingingElsewhere(calleeId, callerId, isAudio, channelName, how, pushToken, callerName) {
+    if (!channelName || typeof pushToken !== 'string') return;
+    const key = String(channelName);
+    if (stoppedElsewhere.has(key)) return;
+    stoppedElsewhere.set(key, Date.now());
+    const label = isAudio ? 'Audio' : 'Video';
+    let name = callerName;
+    if (!name) name = (await findCallProfile(callerId).catch(() => null))?.fullName;
+    const title = how === 'declined' ? 'Call declined' : 'Call answered';
+    const body = name ? `${label} call from ${name}` : `${label} call`;
+    const data = {
+        type: 'missed_call',
+        callHandled: how,
+        isVideo: isAudio ? 'false' : 'true',
+        callerId: String(callerId),
+        senderId: String(callerId),
+        channelName: key,
+    };
+    await Promise.all([
+        sendPushToProfile(calleeId, { title, body, data, exceptToken: pushToken }),
+        sendWebPushToProfile(calleeId, {
+            title,
+            body,
+            type: 'missed_call',
+            tag: `missed-call-${key}`,
+            link: `/message/${callerId}`,
+            silent: true,
+            ttl: 60, // pointless once the ringing would have ended anyway
+            data: { ...data, url: `/message/${callerId}` },
+        }),
+    ].map((sending) => Promise.resolve(sending).catch(() => {})));
+}
+
 // Persist a call-log chat message and deliver it to both participants on
 // every device. io.to([...rooms]) delivers once per socket even when a
 // socket is in several of the rooms.
@@ -377,7 +423,7 @@ const listenForCallSync = (io) => {
 // The callee declines (or auto-declines because they are busy). `socket` is
 // the declining device's socket, or null when the decline came over HTTP
 // from a push notification's Decline button.
-async function rejectCallAs(io, me, { to, channelName, reason } = {}, isAudioHint, socket = null) {
+async function rejectCallAs(io, me, { to, channelName, reason, pushToken } = {}, isAudioHint, socket = null) {
     if (!to) return;
     const call = findCall(channelName, me, to);
     if (!call && isOthersCall(channelName, me)) return;
@@ -405,6 +451,13 @@ async function rejectCallAs(io, me, { to, channelName, reason } = {}, isAudioHin
     (socket ? socket.to(me) : io.to(me)).emit(`${type}-call-cancelled`, {
         ...payload, connectId: String(to), reason: 'rejected_elsewhere',
     });
+    if (reason !== 'busy') {
+        stopRingingElsewhere(me, String(to), isAudio, channel, 'declined', pushToken, call?.callerInfo?.fullName);
+    } else if (call) {
+        // Nobody declined: that device is in another call. It is a missed call
+        // for them, which also stops their closed phones.
+        sendMissedCallPush(me, call.callerId, isAudio, call.channelName);
+    }
     if (call) {
         await logCallMessage(io, { callerId: call.callerId, calleeId: call.calleeId, isAudio, callEvent: 'missed', call });
     } else if (channel) {
@@ -687,7 +740,7 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
     socket.on('video-call-end', (data) => endCall(data, false));
     socket.on('audio-call-end', (data) => endCall(data, true));
 
-    socket.on('answer-call', async ({ to, channelName, isAudio: isAudioHint = false } = {}) => {
+    socket.on('answer-call', async ({ to, channelName, isAudio: isAudioHint = false, pushToken } = {}) => {
         try {
             if (!to) return;
             const callerId = String(to);
@@ -765,6 +818,7 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
             socket.to(me).emit(`${type}-call-cancelled`, {
                 to: me, connectId: callerId, channelName: channel, reason: 'answered_elsewhere',
             });
+            stopRingingElsewhere(me, callerId, isAudio, channel, 'answered', pushToken, callerProfileData?.fullName);
         } catch (err) {
             console.error('Error handling answer-call:', err, { to, channelName });
         }
@@ -846,8 +900,8 @@ module.exports = function callingSocket(io, socket, profileId, onlineUsers) {
 // Decline pressed on an incoming-call push (app in the background, often no
 // socket): same as the socket `*-call-reject`, so the call record is closed,
 // the callee's other devices stop ringing and the missed call is logged.
-module.exports.rejectCallFromPush = (io, calleeId, { callerId, channelName }, isAudio) =>
-    rejectCallAs(io, String(calleeId), { to: String(callerId), channelName }, !!isAudio, null);
+module.exports.rejectCallFromPush = (io, calleeId, { callerId, channelName, pushToken }, isAudio) =>
+    rejectCallAs(io, String(calleeId), { to: String(callerId), channelName, pushToken }, !!isAudio, null);
 
 // Exposed for tests.
 module.exports.applyCallSync = applyCallSync;

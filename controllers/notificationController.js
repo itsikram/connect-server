@@ -509,7 +509,9 @@ exports.rejectIncomingCallFromPush = async (req, res, next) => {
     if (io) {
       // Required here: callingSocket loads push helpers this module also uses.
       const { rejectCallFromPush } = require("../sockets/callingSocket");
-      await rejectCallFromPush(io, calleeId, { callerId, channelName }, isAudio);
+      // Which phone declined, so that only the others are told to stop ringing.
+      const pushToken = typeof req.body?.pushToken === "string" ? req.body.pushToken : undefined;
+      await rejectCallFromPush(io, calleeId, { callerId, channelName, pushToken }, isAudio);
     }
     return res.status(200).json({ ok: true });
   } catch (err) {
