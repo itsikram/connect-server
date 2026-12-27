@@ -9,17 +9,21 @@ const cache = require('../utils/cache')
 const { LISTED_CONNECTS } = require('../utils/profileGraph')
 const { normalizeVisibility, RESTRICTED_VALUES } = require('../utils/settingVisibility')
 
-// Never send these when a user row is populated onto a profile.
-const USER_OMIT = { password: true, resetPasswordToken: true, resetPasswordExpire: true }
+// What anyone may see of a post's, video's or story's author. A list of what is
+// allowed, never of what is left out: the rows also hold e-mail, birth date,
+// addresses, coin balances and push tokens, and new columns must stay private.
+const AUTHOR_FIELDS = [
+    'fullName', 'displayName', 'username', 'nickname', 'banglaName', 'profilePic', 'coverPic', 'bio',
+    'isOfficial', 'isVerified', 'isActive', 'lastActive',
+]
+const AUTHOR_USER_FIELDS = ['firstName', 'surname']
 
 const select = (...fields) => Object.fromEntries(['id', ...fields].map((field) => [field, true]))
 
-/** Profile include: full profile (+ user) or a select list (+ user select list). */
-const profileArgs = (profileFields, userFields) => {
-    const userDoc = userFields ? { select: select(...userFields) } : { omit: USER_OMIT }
-    if (!profileFields) return { include: { userDoc } }
-    return { select: { ...select(...profileFields), user: true, userDoc } }
-}
+/** Author select: the public fields, or the given profile (+ user) field lists. */
+const profileArgs = (profileFields = AUTHOR_FIELDS, userFields = AUTHOR_USER_FIELDS) => ({
+    select: { ...select(...profileFields), user: true, userDoc: { select: select(...userFields) } },
+})
 
 const shapeProfile = (profile) => {
     if (!profile) return profile
@@ -311,7 +315,6 @@ const removeContent = async (kind, id) => {
 
 module.exports = {
     removeContent,
-    USER_OMIT,
     profileArgs,
     shapeProfile,
     COMMENT_AUTHOR,

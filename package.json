@@ -14,7 +14,7 @@
     "test:call-recording": "node --test sockets/callRecording.test.js controllers/callRecordingSetting.test.js",
     "test:walkie": "node --test sockets/walkieSocket.test.js",
     "test:share": "node --test sockets/shareSocket.test.js",
-    "test:socket-auth": "node --test sockets/socketAuth.test.js",
+    "test:socket-auth": "node --test sockets/socketAuth.test.js sockets/guardListeners.test.js",
     "test:session": "node --test controllers/session.test.js controllers/deviceLogin.test.js",
     "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js utils/requestOrigin.test.js middlewares/rateLimit.test.js middlewares/errorHandler.test.js utils/iosProfile.test.js",
     "test:secure-messages": "node --test utils/secureMessages.test.js utils/securePushAvatar.test.js utils/securePushName.test.js",
@@ -41,7 +41,7 @@
     "test:media": "node --test Routes/mediaRoutes.test.js",
     "test:posts": "node --test utils/postInput.test.js",
     "test:audio-only": "node --test utils/audioOnly.test.js",
-    "test:privacy": "node --test services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js utils/locationPrivacy.test.js config/prismaLocationOmit.test.js",
+    "test:privacy": "node --test services/contentShape.privacy.test.js services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js utils/locationPrivacy.test.js config/prismaLocationOmit.test.js",
     "test:nearby": "node --test utils/nearbyPeople.test.js Routes/nearbyRoutes.test.js controllers/nearbySetting.test.js"
   },
   "keywords": [],

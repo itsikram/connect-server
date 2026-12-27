@@ -13,6 +13,7 @@ const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
 const presence = require('./presence');
 const { createSocketAuth } = require('./socketAuth');
+const { guardListeners } = require('./guardListeners');
 const { locationAudienceIds } = require('../utils/locationPrivacy');
 
 // Profile.connects (join table) -> profile ids of the people who get this
@@ -37,6 +38,9 @@ module.exports = function socketHandler(io) {
     const profileSockets = new Map();
 
     io.on('connection', async (socket) => {
+        // First, so that it covers every listener added below.
+        guardListeners(socket);
+
         // Set by the auth middleware: the verified profile (or, in grace
         // mode, the claimed one); null for anonymous sockets.
         const profileId = socket.data?.profileId || null;
