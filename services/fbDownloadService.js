@@ -91,10 +91,13 @@ const extractFacebookVideoId = (value) => {
   return m ? m[1] : null;
 };
 
+// Cut first, and no pattern for the spaces: on a very long text that took hours.
 const cleanCaption = (value) =>
   String(value || "")
-    .replace(/\r\n/g, "\n")
-    .replace(/[ \t]+\n/g, "\n")
+    .slice(0, MAX_CAPTION * 2)
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim()
     .slice(0, MAX_CAPTION);
@@ -105,7 +108,7 @@ const captionFromYtDlpInfo = (info) => {
   const description = cleanCaption(info.description);
   if (description) return description;
   // "1.2K views · 30 reactions | caption | Page name"
-  const parts = String(info.title || "").split(/\s+\|\s+/);
+  const parts = String(info.title || "").slice(0, 1000).split(/\s+\|\s+/);
   if (parts.length > 1 && /\b(views?|reactions?|plays?)\b/i.test(parts[0])) parts.shift();
   if (parts.length > 1) parts.pop();
   const title = parts.join(" | ");

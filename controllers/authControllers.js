@@ -430,12 +430,13 @@ exports.changeEmail = async (req, res, next) => {
             return res.status(401).json({ message: 'You are not authenticated' });
         }
 
-        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-            return res.status(400).json({ message: 'Please enter a valid email address' });
+        // The length first: on a very long text the pattern alone takes hours.
+        if (email && (email.length < 10 || email.length > 40)) {
+            return res.status(400).json({ message: 'Email must be between 10 and 40 characters' });
         }
 
-        if (email.length < 10 || email.length > 40) {
-            return res.status(400).json({ message: 'Email must be between 10 and 40 characters' });
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ message: 'Please enter a valid email address' });
         }
 
         const currentEmail = String(req.profile?.user?.email || '').trim().toLowerCase();

@@ -53,6 +53,9 @@ exports.startDownload = async (req, res) => {
         message: "Please log in to download videos",
       });
     }
+    if (!youtubeId) {
+      return res.status(400).json({ error: "This is not a link to a YouTube video." });
+    }
 
     if (postAsWatch && youtubeId) {
       const existingWatch = await prisma.watch.findFirst({

@@ -103,7 +103,8 @@ exports.sendContactMessage = async (req, res, next) => {
       });
     }
 
-    const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    // The length first: on a very long text the pattern alone takes hours.
+    const emailOk = email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
     if (!emailOk) {
       return res.status(400).json({
         success: false,
@@ -115,6 +116,12 @@ exports.sendContactMessage = async (req, res, next) => {
       return res.status(400).json({
         success: false,
         message: 'Message is too long (max 5000 characters)',
+      });
+    }
+    if (name.length > 100 || subjectInput.length > 200) {
+      return res.status(400).json({
+        success: false,
+        message: 'Name or subject is too long',
       });
     }
 

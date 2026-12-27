@@ -18,6 +18,7 @@ const {
 } = require("./ytDlpRunner");
 const { downloadViaCobalt } = require("./ytCobaltFallback");
 const { getCobaltUrl } = require("../utils/cobaltTunnelSync");
+const { youtubeVideoId } = require("../utils/youtubeLink");
 
 const DOWNLOAD_DIR = path.join(require("os").tmpdir(), "connect-yt-downloads");
 const JOB_PROGRESS = new Map();
@@ -186,18 +187,6 @@ const shouldUseYtdlCore = () => {
   if (process.env.YT_DL_USE_YTDL_CORE === "false") return false;
   if (process.env.NODE_ENV === "production") return false;
   return true;
-};
-
-const isValidYouTubeUrl = (url) =>
-  ytdl.validateURL(url) ||
-  url.includes("youtube.com") ||
-  url.includes("youtu.be");
-
-const extractYouTubeVideoId = (url) => {
-  const match = String(url || "").match(
-    /(?:youtube\.com\/(?:watch\?.*v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/,
-  );
-  return match ? match[1] : null;
 };
 
 const downloadToFileYtdlCore = (info, format, filePath, agent, onProgress) =>
@@ -656,9 +645,6 @@ const runDownloadJob = async ({
     });
 
     const normalizedUrl = normalizeYouTubeUrl(url);
-    if (!isValidYouTubeUrl(normalizedUrl)) {
-      throw new Error("Invalid YouTube URL");
-    }
 
     // Always post to Watch when the user is authenticated (audio-only downloads never post to Watch)
     const shouldPostWatch =
@@ -940,7 +926,7 @@ module.exports = {
   getProgress,
   isRenderHost,
   searchYouTubeVideos,
-  extractYouTubeVideoId,
+  extractYouTubeVideoId: youtubeVideoId,
   downloadViaLiveYtServer,
   // Shared with the Facebook downloader (fbDownloadService)
   updateProgress,

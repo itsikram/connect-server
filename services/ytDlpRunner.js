@@ -3,6 +3,7 @@ const path = require("path");
 const os = require("os");
 const { spawn } = require("child_process");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
+const { youtubeVideoId, youtubeWatchUrl } = require("../utils/youtubeLink");
 
 const FFMPEG_DIR = path.dirname(ffmpegInstaller.path);
 const LOCAL_BIN_DIR = path.join(__dirname, "..", "bin");
@@ -311,24 +312,11 @@ const isRetryableDownloadError = (message) => {
   );
 };
 
+/** The plain address of the video; throws when the link is not about one. */
 const normalizeYouTubeUrl = (rawUrl) => {
-  const input = String(rawUrl || "")
-    .trim()
-    .replace("m.youtube.com", "www.youtube.com");
-  try {
-    const u = new URL(input);
-    let videoId = u.searchParams.get("v");
-    if (!videoId && u.hostname.includes("youtu.be")) {
-      videoId = u.pathname.replace(/^\//, "").split("/")[0];
-    }
-    if (!videoId && u.pathname.startsWith("/shorts/")) {
-      videoId = u.pathname.split("/")[2];
-    }
-    if (videoId) {
-      return `https://www.youtube.com/watch?v=${videoId}`;
-    }
-  } catch (_) {}
-  return input;
+  const id = youtubeVideoId(rawUrl);
+  if (!id) throw new Error("This is not a link to a YouTube video.");
+  return youtubeWatchUrl(id);
 };
 
 const resolveFfmpegLocation = () => {
@@ -398,6 +386,7 @@ const buildSpawnArgs = (
     "--newline",
     "--print",
     "before_dl:%(title)s",
+    "--", // no options after this
     normalizeYouTubeUrl(url),
   );
   return args;
