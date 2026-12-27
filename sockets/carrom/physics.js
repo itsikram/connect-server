@@ -98,7 +98,9 @@ const RETURN_SPOTS = honeycomb(5, PIECE_R * 2 + 0.6);
 /** Where a piece that comes back is put: the free spot nearest the centre. */
 const returnSpot = (pieces) => {
   const reach = PIECE_R * 2;
-  for (const [x, y] of RETURN_SPOTS) {
+  for (const place of RETURN_SPOTS) {
+    const x = place[0];
+    const y = place[1];
     let free = true;
     for (const spot of pieces) {
       if (!spot) continue;

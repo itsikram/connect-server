@@ -45,7 +45,8 @@ const newTable = (variant, colors) => ({
 
 // Object.assign instead of {...table}: for that the website's build adds an
 // import, and a file with an import loses its module.exports. So no object
-// spread in the files the website shares.
+// spread in the files the website shares, and no array unpacking either
+// (const [x, y] = spot): old browsers need the same kind of help for it.
 const copyTable = (table) =>
   Object.assign({}, table, {
     colors: table.colors.slice(),
@@ -103,7 +104,9 @@ const playShot = (before, shot, options) => {
       const at = list.indexOf(id);
       if (at >= 0) list.splice(at, 1);
     }
-    const [x, y] = returnSpot(table.pieces);
+    const spot = returnSpot(table.pieces);
+    const x = spot[0];
+    const y = spot[1];
     table.pieces[id] = [x, y];
     outcome.returned.push({ id, x, y });
     if (id === QUEEN) {
