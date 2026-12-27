@@ -99,17 +99,26 @@ test("a carrom game spans two servers: invite, aims, shots, pause, a dropped pla
       assert.deepEqual(other.latest.pieces, result.state.pieces);
     };
 
+    // The server passes on one aim every 70 ms and drops the others, so a single
+    // one may be lost: aim again until it is seen, as a player's screen does.
+    const aimUntil = async (socket, aim, seen, label) => {
+      const started = Date.now();
+      while (!seen()) {
+        if (Date.now() - started > 15000) throw new Error(`Timed out waiting for ${label}`);
+        await ask(socket, "carrom:aim", { gameId, ...aim });
+        await pause(100);
+      }
+    };
+
     // The guest sees the host aim, then the shot itself.
-    host.emit("carrom:aim", { gameId, x: 430, dx: 500, dy: -9987, power: 640 });
-    await waitFor(() => guest.aims.length, "the aim on the other server");
+    await aimUntil(host, { x: 430, dx: 500, dy: -9987, power: 640 }, () => guest.aims.length, "the aim on the other server");
     assert.deepEqual(guest.aims[0], { gameId, seat: 0, shots: 0, x: 430, dx: 500, dy: -9987, power: 640 });
     await shoot(host, { x: 430, dx: 500, dy: -9987, power: 640 });
     assert.equal(guest.latest.lastAction.shot.power, 640);
 
     // The guest's aim takes the way through the server that owns the game.
     if (guest.latest.turnSeat !== 1) await shoot(host, miss(0));
-    guest.emit("carrom:aim", { gameId, x: 612 });
-    await waitFor(() => host.aims.find((aim) => aim.x === 612 && aim.seat === 1), "the guest's aim");
+    await aimUntil(guest, { x: 612 }, () => host.aims.find((aim) => aim.x === 612 && aim.seat === 1), "the guest's aim");
 
     // Bad aims, aims out of turn and far too many of them: nobody hears of it.
     host.emit("carrom:aim", { gameId, x: 500 });
