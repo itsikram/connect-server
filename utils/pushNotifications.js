@@ -29,10 +29,11 @@ const RING_SECONDS = Math.round((Number(process.env.CALL_RING_TIMEOUT_MS) || 600
 
 // Calls still ring through push, and `force` (test pushes) always sends;
 // anything else is skipped while the user has the app focused, since they
-// see it in-app already.
+// see it in-app already. missed_call goes with the calls: it is what stops the
+// ringing on their other phones, where Connect is closed.
 const skipWhileFocused = (profileId, notification = {}) =>
   notification.force !== true &&
-  notification.data?.type !== 'incoming_call' &&
+  !['incoming_call', 'missed_call'].includes(notification.data?.type) &&
   isProfileFocused(profileId);
 
 // A phone can be signed in to several accounts and then gets the pushes of all
