@@ -704,6 +704,11 @@ const GEMINI_AGENT_TOOLS = [
         parameters: { type: "OBJECT", properties: {} },
       },
       {
+        name: "start_carrom",
+        description: "Open and start a Carrom game in Connect.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
         name: "start_voice_input",
         description: "Start hands-free voice input for the Connect AI Agent.",
         parameters: { type: "OBJECT", properties: {} },

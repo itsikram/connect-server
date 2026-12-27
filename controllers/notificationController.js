@@ -19,7 +19,7 @@ const NOTIFICATION_SELECT = {
   timestamp: true,
 };
 
-// Ludo / chess invite filter on the Json `data` column ("data.gameId" in Mongo).
+// Ludo / chess / carrom invite filter on the Json `data` column ("data.gameId" in Mongo).
 function inviteFilter(profileId, type, gameId, inviterId) {
   const and = [{ data: { path: "$.gameId", equals: String(gameId) } }];
   if (inviterId) and.push({ data: { path: "$.inviterId", equals: String(inviterId) } });
@@ -328,6 +328,35 @@ exports.resolveChessInviteNotifications = async (req, res, next) => {
     return res
       .status(500)
       .json({ message: "Failed to resolve chess invite notifications" });
+  }
+};
+
+exports.resolveCarromInviteNotifications = async (req, res, next) => {
+  try {
+    const profileId = req.profile?._id;
+    const gameId = req.body?.gameId;
+    const inviterId = req.body?.inviterId;
+
+    if (!profileId) {
+      return res.status(400).json({ message: "Profile required" });
+    }
+    if (!gameId) {
+      return res.status(400).json({ message: "gameId is required" });
+    }
+
+    const filter = inviteFilter(profileId, "carrom_invite", gameId, inviterId);
+    const deleted = await prisma.notification.deleteMany({ where: filter });
+    const result = { deletedCount: deleted.count };
+
+    return res.status(200).json({
+      message: "Carrom invite notifications resolved",
+      deletedCount: result?.deletedCount || 0,
+    });
+  } catch (error) {
+    console.error("Error resolving carrom invite notifications:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to resolve carrom invite notifications" });
   }
 };
 

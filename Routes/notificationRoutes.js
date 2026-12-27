@@ -15,6 +15,7 @@ const {
   incomingCallState,
   resolveLudoInviteNotifications,
   resolveChessInviteNotifications,
+  resolveCarromInviteNotifications,
 } = require("../controllers/notificationController");
 const isAuth = require("../middlewares/isAuth");
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
@@ -40,5 +41,6 @@ Router.post("/delete", isAuth, deleteNotification);
 Router.post("/deleteall", isAuth, deleteAllNotifications);
 Router.post("/resolve-ludo-invite", isAuth, resolveLudoInviteNotifications);
 Router.post("/resolve-chess-invite", isAuth, resolveChessInviteNotifications);
+Router.post("/resolve-carrom-invite", isAuth, resolveCarromInviteNotifications);
 
 module.exports = Router;

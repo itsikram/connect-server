@@ -104,9 +104,9 @@ const TOPIC_DEFS = [
     {
         key: 'gaming',
         label: 'Gaming',
-        words: 'gaming gamer game pubg freefire fortnite minecraft valorant playstation ps5 ps4 xbox nintendo esports ludo chess twitch gameplay gta',
+        words: 'gaming gamer game pubg freefire fortnite minecraft valorant playstation ps5 ps4 xbox nintendo esports ludo chess carrom carom twitch gameplay gta',
         phrases: ['free fire', 'call of duty', 'e-sports'],
-        bn: ['গেম', 'গেমস', 'গেমিং', 'গেমার', 'পাবজি', 'ফ্রি ফায়ার', 'লুডু', 'লুডো', 'দাবা', 'ভিডিও গেম'],
+        bn: ['গেম', 'গেমস', 'গেমিং', 'গেমার', 'পাবজি', 'ফ্রি ফায়ার', 'লুডু', 'লুডো', 'দাবা', 'ক্যারম', 'ক্যারাম', 'ভিডিও গেম'],
     },
     {
         key: 'art',

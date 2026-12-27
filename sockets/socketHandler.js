@@ -11,6 +11,7 @@ const shareSocket = require('./shareSocket');
 const { sendBump } = require('../utils/sendBump');
 const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
+const carromSocket = require('./carromSocket');
 const presence = require('./presence');
 const { createSocketAuth } = require('./socketAuth');
 const { locationAudienceIds } = require('../utils/locationPrivacy');
@@ -37,6 +38,9 @@ module.exports = function socketHandler(io) {
     const profileSockets = new Map();
 
     io.on('connection', async (socket) => {
+        // Every feature below listens for 'disconnect' itself: more than Node's
+        // usual 10, which it would report as a leak for every connection.
+        socket.setMaxListeners(20);
         // Set by the auth middleware: the verified profile (or, in grace
         // mode, the claimed one); null for anonymous sockets.
         const profileId = socket.data?.profileId || null;
@@ -84,6 +88,7 @@ module.exports = function socketHandler(io) {
                 shareSocket(io, socket, profileId);
                 ludoSocket(io, socket, profileId);
                 chessSocket(io, socket, profileId);
+                carromSocket(io, socket, profileId);
             } catch (err) {
                 console.error('Error initializing message/notification sockets:', err);
             }
