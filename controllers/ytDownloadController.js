@@ -4,6 +4,7 @@ const {
   searchYouTubeVideos,
   extractYouTubeVideoId,
 } = require("../services/ytDownloadService");
+const { streamLinkFor, serveStream } = require("../services/ytStreamService");
 const { prisma } = require("../utils/db");
 const { requestOrigin } = require("../utils/requestOrigin");
 
@@ -101,6 +102,41 @@ exports.startDownload = async (req, res) => {
     return res.status(500).json({ error: "Failed to start download" });
   }
 };
+
+/**
+ * The address that plays a YouTube video at once, as a stream, while its
+ * download is still on the way (services/ytStreamService.js).
+ */
+exports.streamLink = async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const profileId = req.profile?._id;
+  if (!profileId) {
+    return res.status(401).json({ error: "Authentication required" });
+  }
+  try {
+    const link = await streamLinkFor({
+      url: typeof req.query.url === "string" ? req.query.url : "",
+      audio: req.query.audio === "true" || req.query.audio === "1",
+      profileId: String(profileId),
+      baseUrl: `${getPublicBaseUrl(req)}${req.baseUrl || ""}`,
+    });
+    return res.json(link);
+  } catch (error) {
+    const status = error.noStream ? error.status || 404 : 502;
+    if (!error.noStream) console.error("streamLink error:", error.message || error);
+    return res.status(status).json({
+      error: status === 404 ? "This video cannot be streamed." : "Streaming is not available right now.",
+      code: status === 404 ? "no_stream" : "stream_unavailable",
+    });
+  }
+};
+
+/** A file of a stream: the sound file, a list of an HLS stream, or a piece. */
+exports.streamFile = (req, res) =>
+  serveStream(req, res, {
+    ticketText: String(req.params.ticket || ""),
+    fileName: String(req.params.file || ""),
+  });
 
 exports.searchVideos = async (req, res) => {
   try {

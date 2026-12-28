@@ -684,9 +684,126 @@ const downloadWithYtDlp = async ({
   throw lastError || new Error("yt-dlp failed for all player clients");
 };
 
+// ---------------------------------------------------------------------------
+// Streaming (ytStreamService.js): what of a video can be played as it is,
+// without downloading it first.
+// ---------------------------------------------------------------------------
+
+const STREAM_LOOKUP_MS = 60000;
+
+const plainFile = (format) => /^https?$/.test(String(format?.protocol || "")) && !!format?.url;
+
+/**
+ * From everything yt-dlp found for a video: the sound alone as one plain AAC
+ * file (kind "file"), or, for the picture, the list of its HLS streams (kind
+ * "hls"). YouTube has no plain file with picture and sound any more. The
+ * sound falls back to the HLS stream, which carries the same song.
+ */
+const pickStreamFormat = (info, audio) => {
+  const formats = Array.isArray(info?.formats) ? info.formats : [];
+  const expiresOf = (address) => {
+    const found = /[?&/]expire[=/](\d{9,11})/.exec(String(address));
+    return found ? Number(found[1]) : Math.floor(Date.now() / 1000) + 3600;
+  };
+  const shared = { title: info?.title || "", duration: info?.duration || null };
+
+  if (audio) {
+    const sound = formats.filter(
+      (format) =>
+        plainFile(format) &&
+        (format.vcodec || "none") === "none" &&
+        (format.acodec || "none") !== "none" &&
+        format.ext === "m4a" &&
+        !/drc/i.test(String(format.format_id)),
+    );
+    const file =
+      sound.find((format) => String(format.format_id) === "140") ||
+      [...sound].sort((a, b) => (b.abr || 0) - (a.abr || 0))[0];
+    if (file) {
+      return {
+        ...shared,
+        kind: "file",
+        url: file.url,
+        user_agent: file.http_headers?.["User-Agent"] || "",
+        size: file.filesize || file.filesize_approx || null,
+        mime: "audio/mp4",
+        has_video: false,
+        expires: expiresOf(file.url),
+      };
+    }
+  }
+
+  const hls = formats.find((format) => /^m3u8/.test(String(format?.protocol || "")) && format.manifest_url);
+  if (!hls) return null;
+  return {
+    ...shared,
+    kind: "hls",
+    url: hls.manifest_url,
+    user_agent: hls.http_headers?.["User-Agent"] || "",
+    size: null,
+    mime: "application/vnd.apple.mpegurl",
+    has_video: true,
+    expires: expiresOf(hls.manifest_url),
+  };
+};
+
+const lookUpStream = (bin, url, useCookies) =>
+  new Promise((resolve, reject) => {
+    const args = ["--no-playlist", "--skip-download", "--no-warnings", "-J", "--socket-timeout", "20", "--force-ipv4", ...getJsRuntimeArgs()];
+    if (process.env.YOUTUBE_EXTRACTOR_ARGS) args.push("--extractor-args", process.env.YOUTUBE_EXTRACTOR_ARGS);
+    if (useCookies) {
+      const cookies = initCookiesFromEnv();
+      if (cookies) args.push("--cookies", cookies);
+    }
+    args.push(normalizeYouTubeUrl(url));
+    const proc = startYtDlp(bin, args, { timeoutMs: STREAM_LOOKUP_MS });
+    const out = [];
+    let size = 0;
+    let stderr = "";
+    proc.stdout.on("data", (chunk) => {
+      size += chunk.length;
+      if (size <= 20 * 1024 * 1024) out.push(chunk);
+    });
+    proc.stderr.on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-2000);
+    });
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      if (proc.timedOut) return reject(new Error("yt-dlp took too long"));
+      if (code !== 0) return reject(new Error(stderr.trim().split("\n").pop() || `yt-dlp exited with code ${code}`));
+      try {
+        resolve(JSON.parse(Buffer.concat(out).toString("utf8")));
+      } catch (_) {
+        reject(new Error("yt-dlp gave no usable answer"));
+      }
+    });
+  });
+
+/** The stream of a YouTube video, found with yt-dlp on this computer, or null. */
+const resolveStreamWithYtDlp = async ({ url, audio }) => {
+  const bin = getStandaloneBinaryPath();
+  if (!bin) return null;
+  // Without cookies first: yt-dlp then uses the clients that give addresses
+  // that play as they are. With them when YouTube wants a sign-in here.
+  const tries = hasCookies() ? [false, true] : [false];
+  let lastError = null;
+  for (const useCookies of tries) {
+    try {
+      const found = pickStreamFormat(await lookUpStream(bin, url, useCookies), audio);
+      if (found) return found;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (lastError) console.warn("[yt-stream] yt-dlp found no stream:", lastError.message.slice(0, 200));
+  return null;
+};
+
 module.exports = {
   isYtDlpAvailable,
   downloadWithYtDlp,
+  pickStreamFormat,
+  resolveStreamWithYtDlp,
   cleanupPartial,
   getBundledYtDlpPath,
   getStandaloneBinaryPath,
