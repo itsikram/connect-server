@@ -885,11 +885,13 @@ app.delete("/api/expo-control-access", isAuth, async (req, res) => {
 });
 
 attachPeerRelayRoute(app, io);
-// Ludo, chess and carrom games run on one owner server; the others forward
-// actions to it here.
+// Games run on one owner server; the others forward actions to it here.
 require("./sockets/ludoSocket").attachRelayRoute(app, io);
 require("./sockets/chessSocket").attachRelayRoute(app, io);
 require("./sockets/carromSocket").attachRelayRoute(app, io);
+require("./sockets/policeSocket").attachRelayRoute(app, io);
+require("./sockets/callbreakSocket").attachRelayRoute(app, io);
+require("./sockets/poolSocket").attachRelayRoute(app, io);
 
 // One-off import used to copy the database onto a new server (off unless
 // DATA_IMPORT_SECRET is set). Mounted before the readiness check so the
