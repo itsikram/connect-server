@@ -163,6 +163,22 @@ const readMessage = ({ message, attachment, messageType, duration, tempId: given
   };
 };
 
+// Two phones on one Wi-Fi without internet send each other messages themselves;
+// the server gets them when one of the two is online again.
+const LATE_MAX_MS = 14 * DAY;
+/**
+ * What a phone says about such a message: `timestamp`, when it was written, and
+ * `received`, that the other phone has it. {} for every other message, and for
+ * a time that cannot be right.
+ */
+const readLate = ({ sentAt, received } = {}) => {
+  if (typeof sentAt !== "string" || sentAt.length > 40) return {};
+  const at = new Date(sentAt);
+  const age = Date.now() - at.getTime();
+  if (!(age >= 0 && age <= LATE_MAX_MS)) return {};
+  return { timestamp: at, received: received === true };
+};
+
 // A reaction is one emoji (those of the chat, and the ones the app puts on from
 // a face), or one of the words that older versions used.
 const ONE_EMOJI =
@@ -214,6 +230,7 @@ module.exports = {
   aiLimitReason,
   maySpeak,
   readMessage,
+  readLate,
   isReaction,
   readMood,
 };

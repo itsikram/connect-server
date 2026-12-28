@@ -35,4 +35,13 @@ function idTimestamp(id) {
   return new Date(parseInt(str.slice(0, 8), 16) * 1000);
 }
 
-module.exports = { newId, isValidId, idTimestamp };
+/**
+ * When a row was really made. The time saved with a message can be the one a
+ * phone gave (readLate in chatRules.js); its id is always made here.
+ */
+function madeAt({ id, timestamp } = {}) {
+  const made = idTimestamp(id);
+  return made && !(new Date(timestamp) > made) ? made : timestamp;
+}
+
+module.exports = { newId, isValidId, idTimestamp, madeAt };
