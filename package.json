@@ -36,7 +36,7 @@
     "db:studio": "node scripts/prisma.js studio",
     "test:expression-bridge": "node --test sockets/expressionBridge.test.js",
     "test:face-login": "node --test controllers/faceLogin.test.js",
-    "test:downloads": "node --test services/fbDownloadService.test.js services/downloads.test.js utils/youtubeLink.test.js controllers/longInput.test.js",
+    "test:downloads": "node --test services/fbDownloadService.test.js services/downloads.test.js utils/youtubeLink.test.js controllers/longInput.test.js services/ytStreamService.test.js",
     "test:tools-money": "node --test controllers/paymentsController.test.js controllers/toolsMoney.test.js",
     "test:fb-download": "node --test services/fbDownloadService.test.js",
     "test:ai-agent": "node --test controllers/aiCompleteController.test.js controllers/photoCaption.test.js controllers/aiFeatures.test.js services/aiAutoPost.test.js utils/claudeClient.test.js utils/aiSettingsStore.test.js utils/cursorAgentClient.test.js services/aiStudioService.test.js",

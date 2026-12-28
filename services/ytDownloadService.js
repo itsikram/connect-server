@@ -964,6 +964,7 @@ module.exports = {
   searchYouTubeVideos,
   extractYouTubeVideoId: youtubeVideoId,
   downloadViaLiveYtServer,
+  shouldUseLiveYtServer,
   // Shared with the Facebook downloader (fbDownloadService)
   updateProgress,
   acquireDownloadSlot,
