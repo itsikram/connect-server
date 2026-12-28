@@ -764,6 +764,21 @@ const GEMINI_AGENT_TOOLS = [
         parameters: { type: "OBJECT", properties: {} },
       },
       {
+        name: "start_chor_police",
+        description: "Open and start a Chor Police game in Connect.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
+        name: "start_call_break",
+        description: "Open and start a Call Break game in Connect.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
+        name: "start_pool",
+        description: "Open and start an 8 Ball Pool game in Connect.",
+        parameters: { type: "OBJECT", properties: {} },
+      },
+      {
         name: "start_voice_input",
         description: "Start hands-free voice input for the Connect AI Agent.",
         parameters: { type: "OBJECT", properties: {} },

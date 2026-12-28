@@ -23,12 +23,12 @@ const KEYTERMS = {
   bn: [
     "কল করো", "কল দাও", "ভিডিও কল", "অডিও কল", "মেসেজ", "মেসেজ পাঠাও", "পাঠান",
     "ডার্ক মোড", "নোটিফিকেশন", "প্রোফাইল", "সেটিংস", "ইউটিউব", "ফেসবুক", "পোস্ট",
-    "স্টোরি", "রিলস", "লুডো", "দাবা", "ক্যারম", "নোট", "টাস্ক", "ক্যালেন্ডার", "ওয়াকি টকি",
+    "স্টোরি", "রিলস", "লুডো", "দাবা", "ক্যারম", "চোর পুলিশ", "কল ব্রেক", "পুল", "নোট", "টাস্ক", "ক্যালেন্ডার", "ওয়াকি টকি",
     "ফ্রেন্ড", "কানেক্ট", "খোলো", "খুলুন", "চালু করো", "বন্ধ করো", "থামো",
   ],
   en: [
     "call", "video call", "message", "dark mode", "notifications", "profile",
-    "settings", "YouTube", "ludo", "chess", "carrom", "walkie-talkie", "Connect",
+    "settings", "YouTube", "ludo", "chess", "carrom", "chor police", "call break", "8 ball pool", "walkie-talkie", "Connect",
   ],
 };
 // Pause after which Deepgram settles its words. Short, because the session

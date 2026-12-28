@@ -7,6 +7,9 @@ const { createCluster } = require('../sockets/ludo/cluster');
 const ludoSocket = require('../sockets/ludoSocket');
 const chessSocket = require('../sockets/chessSocket');
 const carromSocket = require('../sockets/carromSocket');
+const policeSocket = require('../sockets/policeSocket');
+const callbreakSocket = require('../sockets/callbreakSocket');
+const poolSocket = require('../sockets/poolSocket');
 
 // Tokens last at most a day; clients ask again for each call.
 const MAX_TOKEN_SECONDS = 24 * 3600;
@@ -29,11 +32,14 @@ const tokenLimit = rateLimit({
 
 // Voice chat in a game: the channel is the name of the game and the game's id.
 // Another game with voice chat needs a line here and its name in the pattern.
-const GAME_CHANNEL = /^(ludo|chess|carrom)([a-zA-Z0-9]+)$/;
+const GAME_CHANNEL = /^(ludo|chess|carrom|police|callbreak|pool)([a-zA-Z0-9]+)$/;
 const GAMES = {
   ludo: { socket: ludoSocket },
   chess: { socket: chessSocket, path: '/__internal/chess' },
   carrom: { socket: carromSocket, path: '/__internal/carrom' },
+  police: { socket: policeSocket, path: '/__internal/police' },
+  callbreak: { socket: callbreakSocket, path: '/__internal/callbreak' },
+  pool: { socket: poolSocket, path: '/__internal/pool' },
 };
 
 // With a token anybody can listen to a channel and talk in it: only for the
