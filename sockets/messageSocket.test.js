@@ -351,6 +351,23 @@ test('a retried tempId returns the existing message instead of creating another'
     assert.equal(callsOf('message.create').length, 0);
 });
 
+test('a message two phones already passed on without internet keeps its time, and is not announced again', async () => {
+    const written = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    const delivered = once(bob, 'newMessageToUser');
+    const ack = await send(alice, { receiverId: B, message: 'from the train', tempId: 'late-1', sentAt: written.toISOString(), received: true });
+    assert.equal(new Date(ack.updatedMessage.timestamp).getTime(), written.getTime());
+    await delivered; // his website gets it
+    await sleep(QUERY_DELAY_MS * 2);
+    assert.equal(notifications.length, 0);
+    assert.ok(callsOf('message.create')[0].args.data.unseenReminderEmailSentAt instanceof Date);
+
+    // Written without internet, but their phone was not there: they do hear of it.
+    await send(alice, { receiverId: B, message: 'not there yet', tempId: 'late-2', sentAt: written.toISOString(), received: false });
+    await sleep(QUERY_DELAY_MS * 2);
+    assert.equal(notifications.length, 1);
+    assert.equal('unseenReminderEmailSentAt' in callsOf('message.create')[1].args.data, false);
+});
+
 test('blocked users cannot message each other', async () => {
     db.blocks.push({ profile: B, blocked: A });
     const notice = once(alice, 'message_blocked');

@@ -172,3 +172,24 @@ test("moods keep what the clients send and lose everything else", () => {
   });
   assert.deepEqual(huge, rules.readMood({ emotion: "😄 Smiling" }));
 });
+
+test("the time a phone gives is taken only when it can be right", () => {
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  const hour = 60 * 60 * 1000;
+  assert.deepEqual(rules.readLate({ sentAt: ago(hour) }).received, false);
+  assert.equal(rules.readLate({ sentAt: ago(hour), received: true }).received, true);
+  assert.ok(rules.readLate({ sentAt: ago(13 * 24 * hour) }).timestamp instanceof Date);
+  for (const sentAt of [undefined, null, "", "soon", ago(-hour), ago(15 * 24 * hour), "1970-01-01", 5, {}, ["2026-12-29"], "2".repeat(80)]) {
+    assert.deepEqual(rules.readLate({ sentAt, received: true }), {}, String(sentAt));
+  }
+  assert.deepEqual(rules.readLate(), {});
+});
+
+test("a message with an earlier time does not make its file older than it is", () => {
+  const { madeAt, newId } = require("./objectId");
+  const early = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  assert.ok(Date.now() - new Date(madeAt({ id: newId(), timestamp: early })).getTime() < 5000);
+  const usual = new Date();
+  assert.equal(madeAt({ id: newId(), timestamp: usual }), usual);
+  assert.equal(madeAt({ id: "c".repeat(25), timestamp: early }), early);
+});

@@ -1,6 +1,7 @@
 const validDriveAttachment = require('../utils/personalDriveMessage');
 const { prisma, isValidId: isValidObjectId, populated } = require('../utils/db')
 const { deleteCloudinaryResources, deleteFilesLater } = require('../utils/cloudinaryCleanup')
+const { madeAt } = require('../utils/objectId')
 const { notifyNewChatMessage } = require('../utils/chatNotifications')
 const { deliverIfReceiverOnline, markDeliveredWithSeen, markAllSeen } = require('../utils/messageStatus')
 const { senderDisplayName } = require('../utils/messagePreview')
@@ -823,7 +824,7 @@ exports.deleteMessage = async (req, res, next) => {
         
         // Delete the message
         await deleteMessagesWhere({ id: message.id }, [message.id]);
-        await deleteCloudinaryResources([message.attachment], { owner: message.senderId, since: message.timestamp });
+        await deleteCloudinaryResources([message.attachment], { owner: message.senderId, since: madeAt(message) });
         await deleteSecureContent([message.id]);
         
         // Emit real-time event to all users in the chat room
@@ -923,7 +924,7 @@ exports.deleteConversation = async (req, res, next) => {
         const messages = await prisma.message.findMany({ where: conversationQuery, select: { id: true, attachment: true, messageType: true, senderId: true, timestamp: true } });
         const deleted = await deleteMessagesWhere(conversationQuery, messages.map((message) => message.id));
         const result = { deletedCount: deleted.count };
-        deleteFilesLater(messages.map((message) => ({ url: message.attachment, owner: message.senderId, since: message.timestamp })));
+        deleteFilesLater(messages.map((message) => ({ url: message.attachment, owner: message.senderId, since: madeAt(message) })));
         await deleteSecureContent(messages.filter((message) => message.messageType === 'secure').map((message) => message.id));
 
         // After the messages are gone, so that nothing is newer than the moment.

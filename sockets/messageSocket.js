@@ -28,6 +28,7 @@ const { deleteCloudinaryResources } = require("../utils/cloudinaryCleanup");
 const { parseDriveMediaUrl, resolveMediaBase, mediaUrlFor } = require("../utils/googleDrive");
 const { getAccountConfig } = require("../utils/cloudinary");
 const { requestOrigin } = require("../utils/requestOrigin");
+const { madeAt } = require("../utils/objectId");
 const {
   REMINDER_OMIT,
   personId,
@@ -40,6 +41,7 @@ const {
   aiLimitReason,
   maySpeak,
   readMessage,
+  readLate,
   isReaction,
   readMood,
 } = require("../utils/chatRules");
@@ -423,7 +425,7 @@ module.exports = function messageSocket(io, socket, profileId) {
           String(deleted.receiverId),
         ].filter(Boolean)).emit("deleteMessage", String(deleted.id));
         // Same cleanup as POST /message/delete.
-        await deleteCloudinaryResources([deleted.attachment], { owner: deleted.senderId, since: deleted.timestamp });
+        await deleteCloudinaryResources([deleted.attachment], { owner: deleted.senderId, since: madeAt(deleted) });
         await deleteSecureContent([deleted.id]);
       }
     } catch (error) {
@@ -533,6 +535,7 @@ module.exports = function messageSocket(io, socket, profileId) {
     const senderId = me;
     const receiverId = personId(payload?.receiverId);
     const secure = isSecureRequest(payload);
+    const late = secure ? {} : readLate(payload);
     // Web and Expo both derive the room as the sorted pair of profile ids.
     // Recompute it server-side so a client with a stale/malformed room can
     // never send a message the other side doesn't receive.
@@ -686,6 +689,9 @@ module.exports = function messageSocket(io, socket, profileId) {
           duration,
           tempId: tempId == null ? undefined : String(tempId),
           reacts: [],
+          ...(late.timestamp ? { timestamp: late.timestamp } : {}),
+          // They have it already: no reminder mail either.
+          ...(late.received ? { unseenReminderEmailSentAt: new Date() } : {}),
         },
         // Returned with its reply parent, so it needs no second read.
         omit: REMINDER_OMIT,
@@ -744,6 +750,9 @@ module.exports = function messageSocket(io, socket, profileId) {
       deliverIfReceiverOnline(io, updatedMessage).catch((e) =>
         console.error("deliver on send failed:", e?.message || e),
       );
+
+      // Their phone got it over the local network and told them then.
+      if (late.received) return;
 
       // Push (mobile) + bell / Web Push (web). Runs after the ack so sending
       // never waits on notification delivery.

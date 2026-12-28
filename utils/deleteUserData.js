@@ -1,5 +1,6 @@
 const { Prisma, prisma, pluck, jsonArray } = require('./db')
 const { deleteFilesLater } = require('./cloudinaryCleanup')
+const { madeAt } = require('./objectId')
 const { deleteSecureContent } = require('./secureMessages')
 const feedFeedback = require('../services/feed/feedbackStore')
 const watchViews = require('../services/feed/watchViews')
@@ -140,7 +141,7 @@ const deleteUserData = async (profileId) => {
         ...files(posts, 'photos'),
         ...posts.flatMap((post) => jsonArray(post.gallery).map((url) => ({ url, since: post.createdAt }))),
         ...files(watches, 'videoUrl', 'thumbnail'),
-        ...messages.map((message) => ({ url: message.attachment, owner: message.senderId, since: message.timestamp })),
+        ...messages.map((message) => ({ url: message.attachment, owner: message.senderId, since: madeAt(message) })),
         ...commentFiles([...allComments, ...allReplies]),
         settings?.chatBackground,
     ], { owner: profileId })
