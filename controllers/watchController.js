@@ -4,6 +4,7 @@ const { enqueueCategorization } = require('../services/contentCategorizationQueu
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
 const { invalidateFeed } = require('../services/feed/feedService')
 const { forgetWatch } = require('../services/feed/watchViews')
+const { rankedWatchIds, rankFoundWatches } = require('../services/feed/watchFeedService')
 const { parseDriveMediaUrl, ownMediaUrl, getDriveFileMeta } = require('../utils/googleDrive')
 const { createLimit } = require('../utils/limits')
 const { readMediaUrl, readAudience, isAudience, readText, isCloudinaryUrl } = require('../utils/postInput')
@@ -17,6 +18,7 @@ const {
     deleteCommentsWhere,
     removeContent,
     visibleWhere,
+    audienceLists,
     canOpen,
     TOO_LONG,
     isStorableText,
@@ -213,28 +215,52 @@ const listFields = {
     feeling: true, audience: true, author: true, type: true, createdAt: true,
 }
 
+// The lists below are ordered the way the video feed is (services/feed/
+// watchFeedService.js). Should that ever fail they are served newest first,
+// as before, with at most one log line a minute.
+let rankingFailureLoggedAt = 0
+const newestInstead = (error) => {
+    if (Date.now() - rankingFailureLoggedAt >= 60000) {
+        rankingFailureLoggedAt = Date.now()
+        console.error('[watch] personal ranking failed, serving newest first:', error)
+    }
+    return null
+}
+/** `rows` in the order of `ids`; rows the ids do not name are left out. */
+const inOrder = (ids, rows) => {
+    const byId = new Map(rows.map((row) => [String(row.id), row]))
+    return ids.map((id) => byId.get(String(id))).filter(Boolean)
+}
+
+/**
+ * GET /watch/related: videos for the player's Connect playlist. They come in
+ * the order of the person's video feed; when the feed has fewer than asked
+ * for, the newest other videos they may see fill the list up.
+ */
 exports.getRelatedWatchs = async (req, res, next) => {
 
     try {
         const pageSize = pageSizeOf(req.query.limit, 24, 40);
-        const watches = await prisma.watch.findMany({
-            where: await visibleWhere(req.profile),
-            select: {
-                ...listFields,
-                authorDoc: profileArgs(['profilePic', 'fullName', 'displayName'], ['firstName', 'surname']),
-                reacts: { orderBy: { createdAt: 'asc' }, select: { id: true, profile: true, type: true } },
-                shares: { orderBy: { createdAt: 'asc' }, select: { id: true, profile: true } },
-                comments: {
-                    orderBy: { createdAt: 'asc' },
-                    select: {
-                        id: true, body: true, attachment: true, author: true, reacts: true,
-                        authorDoc: profileArgs(['profilePic'], ['firstName', 'surname']),
-                    },
+        // Fresh lists, as GET /feed/watches reads them: both share one ranking.
+        const lists = await audienceLists({ _id: req.profile._id })
+        const visible = await visibleWhere(req.profile, lists)
+        const select = {
+            ...listFields,
+            authorDoc: profileArgs(['profilePic', 'fullName', 'displayName'], ['firstName', 'surname']),
+            reacts: { orderBy: { createdAt: 'asc' }, select: { id: true, profile: true, type: true } },
+            shares: { orderBy: { createdAt: 'asc' }, select: { id: true, profile: true } },
+            comments: {
+                orderBy: { createdAt: 'asc' },
+                select: {
+                    id: true, body: true, attachment: true, author: true, reacts: true,
+                    authorDoc: profileArgs(['profilePic'], ['firstName', 'surname']),
                 },
             },
-            orderBy: { createdAt: 'desc' },
-            take: pageSize,
-        });
+        }
+        const ranked = await rankedWatchIds({ profile: req.profile, lists, visible, limit: pageSize }).catch(newestInstead)
+        const watches = ranked
+            ? inOrder(ranked, ranked.length ? await prisma.watch.findMany({ where: { AND: [{ id: { in: ranked } }, visible] }, select }) : [])
+            : await prisma.watch.findMany({ where: visible, select, orderBy: { createdAt: 'desc' }, take: pageSize })
 
         return res.status(200).json(watches.map((watch) => {
             shapeWatch(watch)
@@ -249,7 +275,8 @@ exports.getRelatedWatchs = async (req, res, next) => {
 }
 
 // Searches every Watch on the server by caption or author name, so clients are
-// not limited to the most recent page returned by /related.
+// not limited to the most recent page returned by /related. What is found
+// comes in the order the video feed would give it, not newest first.
 exports.searchWatches = async (req, res, next) => {
     try {
         const query = String(req.query.q || '').trim().slice(0, 100)
@@ -267,19 +294,20 @@ exports.searchWatches = async (req, res, next) => {
             or.push({ author: { in: matchingProfiles.map((p) => p.id) } })
         }
 
-        const watches = await prisma.watch.findMany({
-            where: {
-                AND: [{ videoUrl: { not: null } }, { videoUrl: { not: '' } }, await visibleWhere(req.profile)],
-                OR: or,
-            },
-            select: {
-                id: true, caption: true, thumbnail: true, videoUrl: true, youtubeId: true,
-                author: true, type: true, createdAt: true,
-                authorDoc: profileArgs(['profilePic', 'fullName', 'displayName'], ['firstName', 'surname']),
-            },
-            orderBy: { createdAt: 'desc' },
-            take: pageSize,
-        })
+        const lists = await audienceLists({ _id: req.profile._id })
+        const where = {
+            AND: [{ videoUrl: { not: null } }, { videoUrl: { not: '' } }, await visibleWhere(req.profile, lists)],
+            OR: or,
+        }
+        const select = {
+            id: true, caption: true, thumbnail: true, videoUrl: true, youtubeId: true,
+            author: true, type: true, createdAt: true,
+            authorDoc: profileArgs(['profilePic', 'fullName', 'displayName'], ['firstName', 'surname']),
+        }
+        const ranked = await rankFoundWatches({ profile: req.profile, lists, where, seed: query.toLowerCase(), limit: pageSize }).catch(newestInstead)
+        const watches = ranked
+            ? inOrder(ranked, ranked.length ? await prisma.watch.findMany({ where: { AND: [{ id: { in: ranked } }, where] }, select }) : [])
+            : await prisma.watch.findMany({ where, select, orderBy: { createdAt: 'desc' }, take: pageSize })
 
         return res.status(200).json(watches.map(shapeWatch))
     } catch (error) {

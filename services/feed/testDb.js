@@ -13,6 +13,8 @@ const OPERATORS = {
     in: (value, list) => list.some((item) => same(value, item)),
     notIn: (value, list) => !list.some((item) => same(value, item)),
     not: (value, other) => !same(value, other),
+    // MySQL compares text without regard to case
+    contains: (value, text) => String(value ?? '').toLowerCase().includes(String(text).toLowerCase()),
     equals: same,
     gte: (value, other) => plain(value) >= plain(other),
     gt: (value, other) => plain(value) > plain(other),
@@ -46,7 +48,9 @@ const newId = () => `f${String((made += 1)).padStart(23, '0')}`;
 const table = (rows, { unique = [], decorate = (row) => row, model = '', relations } = {}) => {
     const touched = () => model && cache.invalidateModels([model]);
     const keyOf = (row) => unique.map((field) => row[field]).join('|');
-    const read = ({ where, orderBy, take, skip, include } = {}) => {
+    // A `select` that names a relation asks for the joined rows, as `include` does.
+    const joins = (select) => Boolean(select) && Object.keys(select).some((key) => key.endsWith('Doc') || select[key] === Object(select[key]));
+    const read = ({ where, orderBy, take, skip, include, select } = {}) => {
         let found = rows.filter((row) => matches(row, where, relations));
         if (orderBy) {
             const [[field, direction]] = Object.entries(orderBy);
@@ -54,7 +58,7 @@ const table = (rows, { unique = [], decorate = (row) => row, model = '', relatio
         }
         if (skip) found = found.slice(skip);
         if (take) found = found.slice(0, take);
-        return found.map((row) => withId(include ? decorate({ ...row }) : { ...row }));
+        return found.map((row) => withId(include || joins(select) ? decorate({ ...row }) : { ...row }));
     };
     return {
         rows,

@@ -14,7 +14,9 @@ Router.post('/create', isAuth, postLimit, createWatch)
 Router.post('/delete', isAuth, deleteWatch)
 Router.post('/update',isAuth, updateWatch)
 Router.get('/myWatchs',isAuth,cacheResponse({ ttl: 30, tags: CONTENT_TAGS }),getMyWatchs)
-Router.get('/related',isAuth,cacheResponse({ ttl: 60, tags: CONTENT_TAGS }),getRelatedWatchs)
+// In the order of the person's video feed: hiding a video or snoozing its
+// author changes this answer too.
+Router.get('/related',isAuth,cacheResponse({ ttl: 60, tags: [...CONTENT_TAGS, 'FeedFeedback'] }),getRelatedWatchs)
 Router.get('/search',isAuth,searchLimit,searchWatches)
 // optionalAuth (before the cache, whose key is per viewer): the audience decides who may see a watch
 Router.get('/profileWatch',optionalAuth,cacheResponse({ ttl: 30, tags: CONTENT_TAGS }),getProfileWatch)
