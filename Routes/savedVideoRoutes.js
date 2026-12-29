@@ -4,17 +4,54 @@ const isAuth = require('../middlewares/isAuth');
 
 const router = express.Router();
 
+// What the column holds. A longer id would only be a database error.
+const MAX_VIDEO_ID = 191;
+const MAX_URL = 2048;
+const MAX_TEXT = 1000;
+// Rows kept per person, the deleted ones included. The history shows them all
+// at once, and nobody has saved more than a few hundred videos.
+const MAX_SAVED = 1000;
+// All that the history can show
+const MAX_BATCH = MAX_SAVED;
+
+const readVideoId = (value) => {
+  const id = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+  return id.length <= MAX_VIDEO_ID ? id : '';
+};
+
+const readText = (value, max = MAX_TEXT) => (typeof value === 'string' ? value.slice(0, max) : '');
+// Half an address opens nothing
+const readUrl = (value) => (typeof value === 'string' && value.length <= MAX_URL ? value : '');
+// The website sends the whole video, where these are lists of people: a count
+// is all that was ever shown of them.
+const readCount = (value) => {
+  if (Array.isArray(value)) return value.length;
+  return typeof value === 'number' ? value : readText(value, 32);
+};
+
+/**
+ * What the Downloads screens of the website and the app show and need to
+ * download a video again. Anything else that came along is not kept.
+ */
 const normalizeMetadata = (metadata) => {
   if (!metadata || typeof metadata !== 'object') return {};
 
-  const safe = { ...metadata };
-
-  // These fields come in different shapes across sources (string/number/array/object)
-  // Keep them flexible to avoid cast failures.
-  safe.likes = safe.likes ?? '';
-  safe.comments = safe.comments ?? '';
-  safe.shares = safe.shares ?? '';
-  safe.playCount = safe.playCount ?? '';
+  const safe = {};
+  if (metadata._id) safe._id = readVideoId(metadata._id);
+  for (const key of ['caption', 'title', 'name', 'source', 'createdAt']) {
+    if (metadata[key]) safe[key] = readText(metadata[key]);
+  }
+  for (const key of ['thumbnail', 'videoURL', 'videoUrl', 'youtubeUrl']) {
+    if (metadata[key]) safe[key] = readUrl(metadata[key]);
+  }
+  const { author } = metadata;
+  if (author && typeof author === 'object') {
+    safe.author = { profilePic: readUrl(author.profilePic) };
+    for (const key of ['_id', 'name', 'fullName', 'displayName', 'username']) {
+      if (author[key]) safe.author[key] = readText(author[key], 191);
+    }
+  }
+  for (const key of ['likes', 'comments', 'shares', 'playCount']) safe[key] = readCount(metadata[key]);
 
   return safe;
 };
@@ -37,15 +74,28 @@ const extractSourceUrl = (metadata, sourceUrl) => {
   return String(candidates.find((v) => typeof v === 'string' && v.trim()) || '').trim();
 };
 
+/** Past MAX_SAVED the oldest leave, those the person deleted first. */
+const dropOldest = async (userId) => {
+  const extra = await prisma.savedVideo.findMany({
+    where: { userId },
+    orderBy: [{ status: 'asc' }, { downloadedAt: 'desc' }], // 'active' before 'deleted'
+    skip: MAX_SAVED,
+    take: 100,
+    select: { id: true },
+  });
+  if (extra.length) await prisma.savedVideo.deleteMany({ where: { id: { in: extra.map((row) => row.id) } } });
+};
+
 /**
  * Save video to database history
  * POST /api/saved-videos/save
  */
 router.post('/save', isAuth, async (req, res) => {
   try {
-    const { videoId, metadata, sourceUrl } = req.body;
+    const { metadata, sourceUrl } = req.body;
+    const videoId = readVideoId(req.body.videoId);
     const safeMetadata = normalizeMetadata(metadata);
-    const canonicalSourceUrl = extractSourceUrl(safeMetadata, sourceUrl);
+    const canonicalSourceUrl = readUrl(extractSourceUrl(metadata, sourceUrl));
     if (canonicalSourceUrl && !safeMetadata.videoURL) {
       safeMetadata.videoURL = canonicalSourceUrl;
     }
@@ -78,10 +128,11 @@ router.post('/save', isAuth, async (req, res) => {
       downloadedAt: new Date(),
     };
     const savedVideo = await prisma.savedVideo.upsert({
-      where: { userId_videoId: { userId, videoId: String(videoId) } },
+      where: { userId_videoId: { userId, videoId } },
       update: fields,
-      create: { userId, videoId: String(videoId), ...fields },
+      create: { userId, videoId, ...fields },
     });
+    await dropOldest(userId);
 
     console.log('[SavedVideo] ✓ Video saved successfully:', {
       videoId: savedVideo.videoId,
@@ -101,7 +152,7 @@ router.post('/save', isAuth, async (req, res) => {
     });
     res.status(500).json({
       success: false,
-      error: error.message || 'Failed to save video',
+      error: 'Failed to save video',
     });
   }
 });
@@ -130,6 +181,7 @@ router.get('/history', isAuth, async (req, res) => {
         where: { userId, status: 'active' },
         include: { userIdDoc: { select: { id: true, email: true, firstName: true, surname: true } } },
         orderBy: { downloadedAt: 'desc' },
+        take: MAX_SAVED,
       }),
       'userId'
     );
@@ -151,7 +203,7 @@ router.get('/history', isAuth, async (req, res) => {
     });
     res.status(500).json({
       success: false,
-      error: error.message || 'Failed to fetch saved videos',
+      error: 'Failed to fetch saved videos',
     });
   }
 });
@@ -188,7 +240,7 @@ router.delete('/clear-all', isAuth, async (req, res) => {
     console.error('[SavedVideo] ❌ Error clearing videos:', error.message);
     res.status(500).json({
       success: false,
-      error: error.message || 'Failed to clear videos',
+      error: 'Failed to clear videos',
     });
   }
 });
@@ -234,7 +286,7 @@ router.delete('/:videoId', isAuth, async (req, res) => {
     console.error('[SavedVideo] ❌ Error deleting video:', error.message);
     res.status(500).json({
       success: false,
-      error: error.message || 'Failed to delete video',
+      error: 'Failed to delete video',
     });
   }
 });
@@ -255,7 +307,7 @@ router.post('/batch-delete', isAuth, async (req, res) => {
       });
     }
 
-    if (!Array.isArray(videoIds) || videoIds.length === 0) {
+    if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > MAX_BATCH) {
       return res.status(400).json({
         success: false,
         error: 'Invalid videoIds',
@@ -263,7 +315,7 @@ router.post('/batch-delete', isAuth, async (req, res) => {
     }
 
     const { count } = await prisma.savedVideo.updateMany({
-      where: { userId, videoId: { in: videoIds.map(String) }, status: { not: 'deleted' } },
+      where: { userId, videoId: { in: videoIds.map(readVideoId).filter(Boolean) }, status: { not: 'deleted' } },
       data: { status: 'deleted' },
     });
     const result = { modifiedCount: count };
@@ -278,7 +330,7 @@ router.post('/batch-delete', isAuth, async (req, res) => {
     console.error('[SavedVideo] ❌ Error batch deleting videos:', error.message);
     res.status(500).json({
       success: false,
-      error: error.message || 'Failed to delete videos',
+      error: 'Failed to delete videos',
     });
   }
 });

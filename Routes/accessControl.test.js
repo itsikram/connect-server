@@ -8,6 +8,7 @@ const isAuth = require("../middlewares/isAuth");
 const isAdminAuth = require("../middlewares/isAdminAuth");
 const isAdminRole = require("../middlewares/isAdminRole");
 const canCreateAdmin = require("../middlewares/canCreateAdmin");
+const { isModeratorRole } = isAdminRole;
 
 const routesOf = (router) =>
   router.stack
@@ -37,7 +38,7 @@ test("every admin API route requires an admin login, except the login and recove
     "POST /delete", // deletes the caller's own admin account; needs its email and password
     "GET /gdrive/callback", // Google redirects here; a signed state authenticates it
   ]);
-  const guards = [isAdminAuth, isAdminRole, canCreateAdmin];
+  const guards = [isAdminAuth, isAdminRole, isModeratorRole, canCreateAdmin];
 
   const routes = routesOf(adminRoutes);
   assert.ok(routes.length > 50, "admin routes should load");
@@ -46,6 +47,24 @@ test("every admin API route requires an admin login, except the login and recove
     .filter((route) => !hasAny(route, guards))
     .map((route) => `${route.method} ${route.path}`);
   assert.deepEqual(unguarded, []);
+});
+
+test("a viewer changes nothing, and a moderator only removes content and handles reports", () => {
+  const changes = routesOf(require("./adminRoutes"))
+    .filter((route) => route.method !== "GET")
+    .map((route) => ({ name: `${route.method} ${route.path}`, route }))
+    .filter(({ name }) => !["POST /login", "POST /forgot-password", "POST /reset-password/:token", "POST /delete"].includes(name));
+  assert.deepEqual(changes.filter(({ route }) => !hasAny(route, [isAdminRole, isModeratorRole, canCreateAdmin])).map(({ name }) => name), []);
+  assert.deepEqual(changes.filter(({ route }) => hasAny(route, [isModeratorRole])).map(({ name }) => name).sort(), [
+    "DELETE /posts/:id",
+    "DELETE /stories/:id",
+    "DELETE /watches/:id",
+    "POST /posts/bulk-delete",
+    "POST /reports/bulk-status",
+    "POST /stories/bulk-delete",
+    "POST /watches/bulk-delete",
+    "PUT /reports/:id/status",
+  ]);
 });
 
 test("account-changing admin routes need the admin role, not just any admin login", () => {
@@ -86,13 +105,13 @@ test("storage, APK, server and AI settings changes need the admin role", () => {
 test("app-wide settings and paid phone calls are admin only", () => {
   const connectRoutes = require("./connectRoutes");
   assert.ok(hasAny(findRoute(connectRoutes, "PUT", "/"), [isAdminRole]), "PUT /api/connect");
-  assert.ok(hasAny(findRoute(connectRoutes, "GET", "/phone-call"), [isAdminRole]), "GET /api/connect/phone-call");
+  assert.ok(hasAny(findRoute(connectRoutes, "POST", "/phone-call"), [isAdminRole]), "POST /api/connect/phone-call");
   assert.ok(!hasAny(findRoute(connectRoutes, "GET", "/"), [isAdminRole]), "reading the app config stays public");
 });
 
 test("call tokens and admin uploads need a login", () => {
   assert.ok(hasAny(findRoute(require("./agoraRoutes"), "POST", "/token"), [isAuth]), "POST /api/agora/token");
-  assert.ok(hasAny(findRoute(require("./uploadRoute"), "POST", "/admin"), [isAdminAuth]), "POST /api/upload/admin");
+  assert.ok(hasAny(findRoute(require("./uploadRoute"), "POST", "/admin"), [isAdminRole]), "POST /api/upload/admin");
 });
 
 test("profile and cover photo uploads check the login before reading the file", () => {

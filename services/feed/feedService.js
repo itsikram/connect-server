@@ -13,7 +13,7 @@ const { prisma } = require('../../utils/db');
 const cache = require('../../utils/cache');
 const { CONTENT_TAGS } = require('../../utils/cacheResponse');
 const { officialIds } = require('../../utils/officialConnect');
-const { profileArgs, commentInclude, postInclude, shapePost, audienceWhere, publicWhere } = require('../contentShape');
+const { profileArgs, commentInclude, postInclude, shapePost, audienceWhere, publicWhere, visibleWhere, hideClosedParents } = require('../contentShape');
 const { rankFeed, recentFeed } = require('./ranker');
 const { explain } = require('./explain');
 const { loadPrefs } = require('./feedbackStore');
@@ -163,16 +163,17 @@ const FEED_POST_INCLUDE = {
         comments: commentInclude(FEED_COMMENT_AUTHOR),
         commentsExtra: { orderBy: { createdAt: 'desc' }, take: FEED_COMMENT_LIMIT },
     }),
-    parentPostDoc: { select: { id: true, author: true, caption: true, photos: true, type: true, createdAt: true } },
+    parentPostDoc: { select: { id: true, author: true, caption: true, photos: true, type: true, location: true, createdAt: true, parentPost: true } },
 };
 
 /**
  * Full posts for `ids`, in that order, each with `feedContext`. The audience
  * rules run again here: a post made private, or by someone blocked, since the
  * ranking was made is left out. So are deleted posts, and posts the person
- * hid or whose author they snoozed after this visit began.
+ * hid or whose author they snoozed after this visit began. `open`: what this
+ * person may open, for the originals of shared posts.
  */
-const loadPage = async ({ ids, where, contexts, prefs }) => {
+const loadPage = async ({ ids, where, open, contexts, prefs }) => {
     if (!ids.length) return [];
     // The connect named on a card ("Karim reacted to this").
     const whoIds = [...new Set(ids.map((id) => contexts.get(id)?.who).filter(Boolean))];
@@ -180,7 +181,7 @@ const loadPage = async ({ ids, where, contexts, prefs }) => {
         prisma.post.findMany({ where: { AND: [{ id: { in: ids } }, where] }, include: FEED_POST_INCLUDE }),
         whoIds.length ? prisma.profile.findMany({ where: { id: { in: whoIds } }, select: { id: true, fullName: true } }) : [],
     ]);
-    const byId = new Map(found.map(shapePost).map((row) => [String(row.id), row]));
+    const byId = new Map((await hideClosedParents(found.map(shapePost), open)).map((row) => [String(row.id), row]));
     const whoNames = new Map(whoRows.map((row) => [String(row.id), row.fullName]));
 
     return ids
@@ -220,8 +221,9 @@ const getFeedPage = async ({ profile, lists, page = 1, limit = 10, visit, refres
     }
 
     const ids = current.ids.slice(start, start + limit);
-    const posts = await cache.wrap(`feedpage:${me}:${current.visit}:${start}:${limit}`, PAGE_TTL_MS, PAGE_TAGS, () =>
-        loadPage({ ids, where, contexts: current.contexts, prefs }),
+    // Past the end there is nothing to load, or to keep
+    const posts = !ids.length ? [] : await cache.wrap(`feedpage:${me}:${current.visit}:${start}:${limit}`, PAGE_TTL_MS, PAGE_TAGS, async () =>
+        loadPage({ ids, where, open: await visibleWhere(profile, lists), contexts: current.contexts, prefs }),
     );
     return {
         posts,

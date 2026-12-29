@@ -40,7 +40,7 @@ const reasonOf = (error) => {
 
 /**
  * verifyToken(token) -> user id (throws when invalid)
- * loadProfileId(userId) -> profile id or null (throws { code: "unavailable" }
+ * loadProfileId(userId, token) -> profile id or null (throws { code: "unavailable" }
  *                          when the database can't answer)
  */
 function createSocketAuth({
@@ -59,7 +59,7 @@ function createSocketAuth({
 
     if (token) {
       try {
-        const profileId = clean(await loadProfileId(verifyToken(token)));
+        const profileId = clean(await loadProfileId(verifyToken(token), token));
         if (profileId) {
           if (claimed && claimed !== profileId) {
             log("[socket-auth] claimed profile ignored; using the token's", { claimed, profileId });
@@ -99,7 +99,7 @@ function createSocketAuth({
   return { middleware };
 }
 
-async function defaultLoadProfileId(userId) {
+async function defaultLoadProfileId(_userId, token) {
   const { isMySQLReady } = require("../config/prisma");
   if (!isMySQLReady()) {
     const error = new Error("database unavailable");
@@ -108,7 +108,8 @@ async function defaultLoadProfileId(userId) {
   }
   const isAuth = require("../middlewares/isAuth");
   try {
-    const profile = await isAuth.loadAuthProfile(userId);
+    // Null as well when the password was changed after this token was made.
+    const profile = await isAuth.profileForToken(token);
     return profile ? String(profile.id || profile._id) : null;
   } catch (cause) {
     const error = new Error("database unavailable");
@@ -124,4 +125,22 @@ const profileIdOf = (socket) => {
   return claimedProfileOf(socket) || null;
 };
 
-module.exports = { createSocketAuth, profileIdOf, claimedProfileOf, tokenOf };
+/** Room of one browser of one person. Browser ids are made up by clients, so alone they say nothing about who is asking. */
+const browserRoom = (profileId, browserId) => `browser_${profileId}_${browserId}`;
+
+/**
+ * After a password change: drop this person's sockets that were opened with an
+ * older token. Closing the transport makes clients reconnect by themselves; the
+ * device that changed the password then sends its new token, others are refused.
+ */
+const closeStaleSockets = async (io, profileId) => {
+  const { profileForToken } = require("../middlewares/isAuth");
+  for (const id of [...(io?.sockets?.adapter?.rooms?.get(String(profileId)) || [])]) {
+    const socket = io.sockets.sockets.get(id);
+    if (!socket?.data?.authenticated) continue;
+    const profile = await profileForToken(tokenOf(socket)).catch(() => null);
+    if (!profile) socket.conn.close();
+  }
+};
+
+module.exports = { createSocketAuth, profileIdOf, claimedProfileOf, tokenOf, browserRoom, closeStaleSockets };

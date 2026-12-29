@@ -1,16 +1,27 @@
 const streamifier = require('streamifier');
 const { withCloudinaryAccount } = require('../utils/cloudinary')
 const { isDriveStorageEnabled, isAdminDriveConnected } = require('../utils/googleDrive')
-const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
+const { uploadUserMediaToDrive, isRunnable } = require('../utils/mediaStorage')
+
+// A web page or script would run on this app's address, as the person who opens it
+const refuseRunnable = (req, res) => {
+    if (!isRunnable(req.file.mimetype, req.file.originalname)) return false;
+    const error = 'This kind of file cannot be used here. Please choose a photo or a video.';
+    res.status(400).json({ error, message: error });
+    return true;
+};
 
 const sendDriveUpload = async (req, res, options, extra = () => ({})) => {
     try {
         const result = await uploadUserMediaToDrive(req, req.file, options);
         return res.status(200).json({ ...extra(result), ...result });
     } catch (error) {
+        if (error?.forPerson) return res.status(error.status).json({ error: error.message, message: error.message });
         const full = error?.code === 'MEDIA_STORAGE_FULL';
         const unavailable = error?.code === 'MEDIA_STORAGE_UNAVAILABLE';
-        console.error('[upload] Google Drive upload failed', error?.message || error);
+        // Accounts and Google's reasons (e.g. invalid_grant) are for the log only
+        console.error('[upload] Google Drive upload failed', error?.message || error,
+            error?.failures?.map((f) => `${f.account}: ${f.reason}`).join('; ') || '');
         if (!res.headersSent) {
             return res.status(full ? 507 : unavailable ? 503 : 502).json({
                 error: full
@@ -19,8 +30,6 @@ const sendDriveUpload = async (req, res, options, extra = () => ({})) => {
                         ? 'Media storage is temporarily unavailable. Please try again later.'
                         : 'Media upload failed',
                 code: full ? 'MEDIA_STORAGE_FULL' : unavailable ? 'MEDIA_STORAGE_UNAVAILABLE' : 'MEDIA_UPLOAD_FAILED',
-                // Google's reason (e.g. invalid_grant), no credentials included
-                detail: error?.failures?.map((f) => `${f.account}: ${f.reason}`).join('; ') || error?.message,
             });
         }
     }
@@ -35,7 +44,7 @@ const getCloudinaryErrorResponse = (error) => {
         body: {
             error: blocked
                 ? 'Media uploads are temporarily unavailable while the media provider reviews this account.'
-                : message,
+                : 'Media upload failed',
             code: blocked ? 'MEDIA_PROVIDER_BLOCKED' : 'MEDIA_UPLOAD_FAILED',
         },
     };
@@ -61,7 +70,12 @@ exports.uploadImage = async (req, res, next) => {
     if (!req.file.buffer || req.file.buffer.length === 0) {
         return res.status(400).json({ error: 'Uploaded file is empty' });
     }
+    if (refuseRunnable(req, res)) return;
 
+    return storeImage(req, res);
+};
+
+const storeImage = async (req, res) => {
     if (await isDriveStorageEnabled()) {
         return sendDriveUpload(req, res, { kind: 'image' });
     }
@@ -87,11 +101,12 @@ exports.uploadImage = async (req, res, next) => {
         }));
     } catch (error) {
         console.error('[upload] image upload handler failed', error?.message || error);
-        if (!res.headersSent) return res.status(500).json({ error: error?.message || 'Upload failed' });
+        if (!res.headersSent) return res.status(500).json({ error: 'Upload failed' });
     }
 };
 // Admin assets (site logo, portfolio images): the admin Drive when one is
-// connected, otherwise the same storage as user images.
+// connected, otherwise the same storage as user images. An admin's logo may be
+// a drawing (SVG).
 exports.uploadAdminAsset = async (req, res, next) => {
     if (!req.file?.buffer?.length) {
         return res.status(400).json({ error: req.file ? 'Uploaded file is empty' : 'No file uploaded' });
@@ -99,7 +114,7 @@ exports.uploadAdminAsset = async (req, res, next) => {
     if (await isAdminDriveConnected()) {
         return sendDriveUpload(req, res, { kind: 'asset', pool: 'admin' });
     }
-    return exports.uploadImage(req, res, next);
+    return storeImage(req, res);
 };
 exports.uploadVideo = async (req, res, next) => {
 
@@ -116,6 +131,7 @@ exports.uploadVideo = async (req, res, next) => {
     if (fileType !== 'video') {
         return res.status(400).json({ error: 'Uploaded file is not a video' });
     }
+    if (refuseRunnable(req, res)) return;
 
     if (await isDriveStorageEnabled()) {
         return sendDriveUpload(req, res, { kind: 'video' }, (result) => ({
@@ -158,7 +174,7 @@ exports.uploadVideo = async (req, res, next) => {
             inputStream.pipe(uploadStream);
         }));
     } catch (error) {
-        if (!res.headersSent) return res.status(500).json({ error: error?.message || 'Upload failed' });
+        if (!res.headersSent) return res.status(500).json({ error: 'Upload failed' });
     }
 
 };
@@ -183,6 +199,9 @@ exports.uploadFile = async (req, res, next) => {
         const isAudio = mime.startsWith('audio/') ||
             /\.(m4a|mp3|wav|aac|flac|webm|ogg|oga|opus)$/i.test(originalName);
         const needsAudioTranscode = isAudio;
+        // People send any document in a chat. One that a browser would run is
+        // kept as plain data: it can be downloaded, but never opens as a page here.
+        if (isRunnable(mime, originalName)) req.file.mimetype = 'application/octet-stream';
 
         if (await isDriveStorageEnabled()) {
             return sendDriveUpload(req, res, { kind: isAudio ? 'audio' : 'file', transcodeAudio: needsAudioTranscode });
@@ -215,7 +234,7 @@ exports.uploadFile = async (req, res, next) => {
         }));
     } catch (err) {
         console.error('[upload] file upload handler failed', err?.message || err);
-        if (!res.headersSent) return res.status(500).json({ error: err?.message || 'Upload failed' });
+        if (!res.headersSent) return res.status(err?.status || 500).json({ error: err?.status ? err.message : 'Upload failed' });
     }
 
 }

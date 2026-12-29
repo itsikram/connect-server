@@ -4,12 +4,15 @@ const axios = require('axios');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
 const { storeMedia } = require('./mediaStorage');
+const { saveStream } = require('../services/downloadFile');
 const { isCloudinaryUrl } = require('./postInput');
 const { v4: uuidv4 } = require('uuid');
 
 ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 
 const THUMB_WIDTH = 720;
+const FRAME_SECONDS = 60; // ffmpeg is stopped when one frame takes longer
+const COPY_MS = 3 * 60 * 1000;
 
 // Only a video this app stored is read: its own Drive file (straight from
 // Drive, not over the web) or a Cloudinary file. Any other address is refused,
@@ -48,7 +51,7 @@ const openVideoStream = async (videoUrl) => {
 // phone video stays tall). Resolves false when ffmpeg wrote no picture, which
 // is what happens when `second` is past the end of a short clip.
 const grabFrame = (videoPath, thumbnailPath, second) => new Promise((resolve, reject) => {
-  ffmpeg(videoPath)
+  ffmpeg(videoPath, { timeout: FRAME_SECONDS })
     .seekInput(second)
     .outputOptions(['-frames:v', '1', '-vf', `scale='min(${THUMB_WIDTH},iw)':-2`, '-q:v', '4'])
     .output(thumbnailPath)
@@ -63,7 +66,7 @@ const grabFrame = (videoPath, thumbnailPath, second) => new Promise((resolve, re
     .run();
 });
 
-async function generateAndUploadThumbnail(videoUrl) {
+async function generateAndUploadThumbnail(videoUrl, { owner = null } = {}) {
   const tempDir = path.join(__dirname, 'temp');
   fs.mkdirSync(tempDir, { recursive: true });
 
@@ -73,14 +76,7 @@ async function generateAndUploadThumbnail(videoUrl) {
 
   try {
     // Step 1: Copy the video to disk
-    const source = await openVideoStream(videoUrl);
-    const writer = fs.createWriteStream(videoPath);
-    await new Promise((resolve, reject) => {
-      source.on('error', reject);
-      source.pipe(writer);
-      writer.on('finish', resolve);
-      writer.on('error', reject);
-    });
+    await saveStream(await openVideoStream(videoUrl), videoPath, { maxMs: COPY_MS });
 
     // Step 2: A frame one second in; clips shorter than that give their first frame
     let made = false;
@@ -106,6 +102,7 @@ async function generateAndUploadThumbnail(videoUrl) {
       mimeType: 'image/jpeg',
       kind: 'thumbnail',
       folder: 'video-thumbnails',
+      owner,
     });
   } catch (error) {
     throw Object.assign(new Error('Failed to process video: ' + error.message), { code: error.code });

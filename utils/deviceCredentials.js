@@ -112,16 +112,15 @@ async function removeDevice({ userId, credentialId, deviceId }) {
   return count;
 }
 
-/** Signs every device of the account out of device sign-in. Never throws. */
+/** Signs every device of the account out of device sign-in. Throws when that could not be done. */
 async function revokeAllDevices(userId) {
   if (!userId) return 0;
   try {
-    await ensureTable();
     const { count } = await prisma.deviceCredential.deleteMany({ where: { userId: String(userId) } });
     return count;
   } catch (error) {
-    console.warn("[device-auth] could not revoke device sign-ins:", error.message);
-    return 0;
+    if (error?.code === "P2021") return 0; // no such table yet: nobody has enrolled a device
+    throw error;
   }
 }
 

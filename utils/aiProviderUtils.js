@@ -202,7 +202,33 @@ const relaxOpenAiBody = (body, message = "") => {
   return false;
 };
 
+// Models people can pick in the apps and admins in Connect Admin. With the
+// server's key only these and the one the admin configured are used: any other
+// name could cost many times more.
+const OFFERED_MODELS = {
+  gemini: ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"],
+  claude: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"],
+  openai: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "gpt-5-mini", "gpt-5", "o4-mini"],
+  grok: ["grok-3-mini", "grok-3"],
+  groq: ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.6-27b"],
+};
+
+/** A provider's error text for the log: short and without keys. */
+const withoutKeys = (text) =>
+  String(text || "")
+    .slice(0, 400)
+    .replace(/\b(?:sk|gsk|xai|AIza|key|crsr)[-_][\w*.-]{8,}|\bAIza[\w-]{8,}|\bBearer\s+\S+/gi, "[key]")
+    .replace(/([?&]key=)[^&\s]+/gi, "$1[key]");
+
+/** A small memory of things learned: at most `max` entries, the oldest go first. */
+const remember = (map, key, value, max = 200) => {
+  map.delete(key);
+  if (map.size >= max) map.delete(map.keys().next().value);
+  map.set(key, value);
+};
+
 module.exports = {
+  OFFERED_MODELS,
   geminiOutputCap,
   isCompleteJson,
   isConnectionError,
@@ -214,7 +240,9 @@ module.exports = {
   readErrorBody,
   readSse,
   relaxOpenAiBody,
+  remember,
   toGeminiContents,
   toGeminiParts,
   wait,
+  withoutKeys,
 };

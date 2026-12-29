@@ -6,8 +6,12 @@
 const MAX_PHOTOS = 4
 const MAX_DRAFT = 1500
 const MAX_CAPTION = 500
+// Longer than any post; what comes after it is not read
+const MAX_READ = 20000
 
-const MENTION = /@\[([^\]]+)\]\([^)\s]+\)/g
+// Names are at most 191 characters, ids 32. Without the limits and without "["
+// inside a name, a text of thousands of "@[" is searched again from every one.
+const MENTION = /@\[([^\]\[]{1,200})\]\([^)\s]{1,64}\)/g
 
 const oneLine = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 
@@ -26,7 +30,7 @@ const SYSTEM = [
 /** What to send along with the photos. */
 const buildCaptionRequest = ({ draft = '', feeling = '', location = '', language = 'eng', photoCount = 1 } = {}) => {
     // Tagged people are written as @[Name](id): the AI only needs the name.
-    const words = oneLine(String(draft ?? '').replace(MENTION, '$1'), MAX_DRAFT)
+    const words = oneLine(String(draft ?? '').slice(0, MAX_READ).replace(MENTION, '$1'), MAX_DRAFT)
     const place = oneLine(location, 120)
     const mood = oneLine(feeling, 40)
     const lines = [
@@ -64,7 +68,7 @@ const readCaption = (answer, draft = '') => {
     if (quoted && !/["“”]/.test(quoted[1])) text = quoted[1].trim()
     if (!text) return ''
 
-    const tags = [...new Set(String(draft ?? '').match(MENTION) || [])]
+    const tags = [...new Set(String(draft ?? '').slice(0, MAX_READ).match(MENTION) || [])]
     let left = MAX_CAPTION - tags.join(' ').length - 1
     if (left < 80) left = MAX_CAPTION
     text = shorten(text, left)

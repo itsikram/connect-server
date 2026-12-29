@@ -13,7 +13,7 @@
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { Readable, Transform } = require('stream')
+const { Transform } = require('stream')
 const { pipeline } = require('stream/promises')
 const { prisma } = require('../utils/db')
 const {
@@ -25,6 +25,7 @@ const {
     deleteFromDrive,
 } = require('../utils/googleDrive')
 const { getEffectiveDriveConfig } = require('../utils/driveSettingsStore')
+const { publicGet, assertPublicUrl } = require('../utils/publicFetch')
 const {
     cleanVersion,
     isValidVersion,
@@ -110,6 +111,7 @@ exports.startApkUpload = async (req, res) => {
             size,
             origin: req.get('Origin'),
             pool: 'admin',
+            owner: 'admin',
         })
         return res.status(200).json(session)
     } catch (error) {
@@ -151,16 +153,22 @@ const toDirectDownloadUrl = (value) => {
 const runApkUrlJob = async (req, sourceUrl, input) => {
     const tempPath = path.join(os.tmpdir(), `connect-apk-${Date.now()}.part`)
     try {
-        const response = await fetch(toDirectDownloadUrl(sourceUrl), {
-            redirect: 'follow',
+        const response = await publicGet(toDirectDownloadUrl(sourceUrl), {
+            responseType: 'stream',
             signal: AbortSignal.timeout(URL_JOB_TIMEOUT_MS),
+            validateStatus: () => true,
         })
-        if (!response.ok || !response.body) throw new Error(`Download failed (HTTP ${response.status})`)
-        if (/text\/html/i.test(response.headers.get('content-type') || '')) {
+        const isPage = /text\/html/i.test(response.headers['content-type'] || '')
+        if (response.status !== 200 || isPage) response.data.destroy()
+        if (response.status !== 200) throw new Error('The link does not open. Check it in a browser.')
+        if (isPage) {
             throw new Error('The link opened a web page, not an APK. For Google Drive, share the file as "Anyone with the link".')
         }
-        const total = Number(response.headers.get('content-length')) || 0
-        if (total > MAX_APK_BYTES) throw new Error('The APK is larger than 500 MB')
+        const total = Number(response.headers['content-length']) || 0
+        if (total > MAX_APK_BYTES) {
+            response.data.destroy()
+            throw new Error('The APK is larger than 500 MB')
+        }
         const name = apkFileName(input.version)
 
         let written = 0
@@ -172,7 +180,7 @@ const runApkUrlJob = async (req, sourceUrl, input) => {
                 callback(null, chunk)
             },
         })
-        await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(tempPath))
+        await pipeline(response.data, counter, fs.createWriteStream(tempPath))
 
         // An APK is a zip archive
         const handle = await fs.promises.open(tempPath, 'r')
@@ -181,12 +189,14 @@ const runApkUrlJob = async (req, sourceUrl, input) => {
         if (buffer.toString('binary') !== 'PK\x03\x04') throw new Error('The link did not return an APK file')
 
         apkJob = { ...apkJob, state: 'uploading', progress: 100, name, size: written }
-        const stored = await uploadToDrive({ filePath: tempPath, size: written, mimeType: APK_MIME, name, pool: 'admin' })
+        const stored = await uploadToDrive({ filePath: tempPath, size: written, mimeType: APK_MIME, name, pool: 'admin', owner: 'admin' })
         const result = await saveUploadedApk(req, { ...stored, name }, input)
         apkJob = { ...apkJob, state: 'done', apkUrl: result.apkUrl, appVersion: result.appVersion, finishedAt: Date.now() }
     } catch (error) {
         console.error('[apk] copy from link failed', error?.message || error)
-        const message = error?.name === 'TimeoutError' ? 'Download timed out' : error?.message || 'Copy failed'
+        const message = /timed? ?out|canceled/i.test(`${error?.name} ${error?.message}`)
+            ? 'Download timed out'
+            : error?.isAxiosError ? 'The link does not open. Check it in a browser.' : error?.message || 'Copy failed'
         apkJob = { ...apkJob, state: 'failed', message, finishedAt: Date.now() }
     } finally {
         fs.promises.unlink(tempPath).catch(() => {})
@@ -197,12 +207,18 @@ const runApkUrlJob = async (req, sourceUrl, input) => {
 exports.copyApkFromUrl = async (req, res) => {
     try {
         const url = String(req.body?.url || '').trim()
-        if (!/^https?:\/\//i.test(url)) throw httpError(400, 'Enter an http(s) link to the APK')
-        try { new URL(url) } catch (_) { throw httpError(400, 'That link is not valid') }
+        assertPublicUrl(url)
         if (isJobRunning()) throw httpError(409, 'An APK is already being copied')
         const input = readVersionInput(req.body)
-        await assertDriveConnected()
+        // Taken before the first wait, so that two requests can't both start
+        const before = apkJob
         apkJob = { state: 'downloading', progress: 0, url, version: input.version, startedAt: Date.now() }
+        try {
+            await assertDriveConnected()
+        } catch (error) {
+            apkJob = before
+            throw error
+        }
         runApkUrlJob(req, url, input)
         return res.status(202).json(apkJob)
     } catch (error) {

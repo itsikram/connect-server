@@ -1,4 +1,23 @@
 const { prisma, jsonObject } = require('../utils/db');
+const { isText, badRequest } = require('../utils/toolInput');
+
+// Normal use is five to ten habits.
+const MAX_HABITS = 100;
+const MAX_DAYS = 4000; // one record a day: more than ten years
+const MAX_STREAK = 100000;
+
+/** What is wrong with the fields from a client, or null. */
+const inputError = ({ name, color, records }) => {
+    if (name !== undefined && !isText(name, 100)) return 'The habit name can have at most 100 characters';
+    if (color && !isText(color, 32)) return 'The colour is not valid';
+    if (records != null) {
+        if (typeof records !== 'object' || Array.isArray(records)) return 'The habit days are not valid';
+        const days = Object.keys(records);
+        if (days.length > MAX_DAYS || !days.every((day) => /^\d{4}-\d{2}-\d{2}$/.test(day))) return 'The habit days are not valid';
+    }
+    return null;
+};
+const toStreak = (value) => Math.min(MAX_STREAK, Math.max(0, Math.trunc(Number(value)) || 0));
 
 const findOwnHabit = (id, profileId) =>
     prisma.habit.findFirst({ where: { id: String(id), user: String(profileId) } });
@@ -19,7 +38,8 @@ exports.getAllHabits = async (req, res, next) => {
 
         const habits = (await prisma.habit.findMany({
             where: { user: String(profileId) },
-            orderBy: { createdAt: 'desc' }
+            orderBy: { createdAt: 'desc' },
+            take: MAX_HABITS
         })).map(shapeHabit);
 
         return res.status(200).json({
@@ -30,8 +50,7 @@ exports.getAllHabits = async (req, res, next) => {
         console.error('Error getting habits:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -66,8 +85,7 @@ exports.getHabit = async (req, res, next) => {
         console.error('Error getting habit:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -85,11 +103,16 @@ exports.createHabit = async (req, res, next) => {
             });
         }
 
+        const wrong = inputError({ name, color });
+        if (wrong) return badRequest(res, wrong);
         if (!name || !name.trim()) {
             return res.status(400).json({
                 success: false,
                 message: 'Habit name is required'
             });
+        }
+        if (await prisma.habit.count({ where: { user: String(profileId) } }) >= MAX_HABITS) {
+            return badRequest(res, `You can have at most ${MAX_HABITS} habits`);
         }
 
         const savedHabit = shapeHabit(await prisma.habit.create({
@@ -112,8 +135,7 @@ exports.createHabit = async (req, res, next) => {
         console.error('Error creating habit:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -132,6 +154,9 @@ exports.updateHabit = async (req, res, next) => {
             });
         }
 
+        const wrong = inputError({ name, color, records });
+        if (wrong) return badRequest(res, wrong);
+
         const habit = await findOwnHabit(id, profileId);
 
         if (!habit) {
@@ -144,7 +169,7 @@ exports.updateHabit = async (req, res, next) => {
         if (name !== undefined) {
             habit.name = name.trim();
         }
-        if (color !== undefined) {
+        if (color) {
             habit.color = color;
         }
         if (records !== undefined) {
@@ -167,8 +192,8 @@ exports.updateHabit = async (req, res, next) => {
                 name: habit.name,
                 color: habit.color,
                 records: jsonObject(habit.records),
-                streak: Number(habit.streak) || 0,
-                longestStreak: Number(habit.longestStreak) || 0
+                streak: toStreak(habit.streak),
+                longestStreak: toStreak(habit.longestStreak)
             }
         }));
 
@@ -181,8 +206,7 @@ exports.updateHabit = async (req, res, next) => {
         console.error('Error updating habit:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -219,8 +243,7 @@ exports.deleteHabit = async (req, res, next) => {
         console.error('Error deleting habit:', error);
         return res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };

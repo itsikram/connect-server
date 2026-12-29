@@ -13,8 +13,8 @@ const isAdminRole = require("../middlewares/isAdminRole");
 // Save or update game state (requires authentication)
 Router.post("/save", isAuth, saveGameState);
 
-// Get game state by gameId (public, but can be restricted)
-Router.get("/state", getGameState);
+// Get game state by gameId, with the names and photos of its players
+Router.get("/state", isAuth, getGameState);
 
 // Get all games for the authenticated user
 Router.get("/my-games", isAuth, getUserGames);

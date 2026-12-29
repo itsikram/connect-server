@@ -191,12 +191,48 @@ const mayRefresh = (profileId) => {
     return true;
 };
 
+/** The person's connects without the official accounts everyone is connected to. */
+const circleOf = async (lists) => {
+    const official = await officialIds();
+    return { official, connects: lists.connects.map(String).filter((id) => !official.has(id)) };
+};
+
+/**
+ * Orders `rows` (videos read with POOL_SELECT) for one person: the marks of
+ * the ranker, or newest first for people who turned ranking off. Every list
+ * of videos goes through here, so a video has the same standing wherever it
+ * is shown.
+ *
+ * `found`: the person asked for these videos (a search). One they already
+ * watched is then as welcome as any other, where the feed would move it down,
+ * and what they hid from their feed can still be found.
+ */
+const rankRows = async ({ profile, prefs, rows, taste, connects, official, seed, found = false }) => {
+    const me = String(profile._id);
+    const light = rows.map((row) => ({ id: String(row.id), authorId: row.author ? String(row.author) : '' }));
+    const [facts, counts, signals] = await Promise.all([
+        watchFactsFor(rows),
+        loadCounts(light.map((video) => video.id)),
+        loadWatchSignals({ profileId: me, videos: light, connects, taste }),
+    ]);
+    const videos = rows.map((row) => toCandidate(row, facts.get(String(row.id)), counts, official));
+
+    const viewer = {
+        ...taste,
+        ...signals,
+        ...(found ? { seen: new Set(), seenFactors: new Map(), engaged: new Set(), resurfaced: new Set() } : {}),
+        connects: new Set(connects),
+        hidden: new Set(found ? [] : prefs.watchHidden.keys()),
+        snoozed: new Set(found ? [] : prefs.snoozed.keys()),
+    };
+    return prefs.order === 'recent' ? recentFeed(videos, viewer) : rankFeed(videos, viewer, { seed, weights: WATCH_WEIGHTS });
+};
+
 /** Ranks every video on offer for one person: one "visit". */
 const buildVisit = async ({ profile, lists, prefs }) => {
     const me = String(profile._id);
     const where = audienceWhere(me, lists);
-    const official = await officialIds();
-    const connects = lists.connects.map(String).filter((id) => !official.has(id));
+    const { official, connects } = await circleOf(lists);
     const circle = [...new Set([me, ...connects])].slice(0, CIRCLE_MAX);
     const from = (authors) => readPool({ AND: [where, { author: { in: authors } }] }, CIRCLE_VIDEOS);
 
@@ -211,23 +247,8 @@ const buildVisit = async ({ profile, lists, prefs }) => {
         fallback = rows.length > 0;
     }
 
-    const light = rows.map((row) => ({ id: String(row.id), authorId: row.author ? String(row.author) : '' }));
-    const [facts, counts, signals] = await Promise.all([
-        watchFactsFor(rows),
-        loadCounts(light.map((video) => video.id)),
-        loadWatchSignals({ profileId: me, videos: light, connects, taste }),
-    ]);
-    const videos = rows.map((row) => toCandidate(row, facts.get(String(row.id)), counts, official));
-
-    const viewer = {
-        ...taste,
-        ...signals,
-        connects: new Set(connects),
-        hidden: new Set(prefs.watchHidden.keys()),
-        snoozed: new Set(prefs.snoozed.keys()),
-    };
     const visit = crypto.randomBytes(9).toString('base64url');
-    const ranked = prefs.order === 'recent' ? recentFeed(videos, viewer) : rankFeed(videos, viewer, { seed: visit, weights: WATCH_WEIGHTS });
+    const ranked = await rankRows({ profile, prefs, rows, taste, connects, official, seed: visit });
 
     return {
         visit,
@@ -303,7 +324,8 @@ const getWatchFeedPage = async ({ profile, lists, page = 1, limit = 10, visit, r
     }
 
     const ids = current.ids.slice(start, start + limit);
-    const watches = await cache.wrap(`watchpage:${me}:${current.visit}:${start}:${limit}`, PAGE_TTL_MS, PAGE_TAGS, () =>
+    // Past the end there is nothing to load, or to keep
+    const watches = !ids.length ? [] : await cache.wrap(`watchpage:${me}:${current.visit}:${start}:${limit}`, PAGE_TTL_MS, PAGE_TAGS, () =>
         loadPage({ ids, where, contexts: current.contexts, prefs }),
     );
     return {
@@ -316,4 +338,69 @@ const getWatchFeedPage = async ({ profile, lists, page = 1, limit = 10, visit, r
     };
 };
 
-module.exports = { getWatchFeedPage, buildVisit, loadWatchSignals, toCandidate, WATCH_WEIGHTS, VISIT_VIDEOS };
+/**
+ * The person's videos in feed order, best first: the ids only. For the lists
+ * of videos outside the feed (the player's Connect playlist), so they open
+ * with what the feed would show, not with whatever is newest.
+ *
+ * It is the ranking the feed itself holds for 45 seconds, so opening the
+ * player after the video screen costs nothing more. It starts no visit: the
+ * feed's own paging is left alone.
+ *
+ * `visible`: everything the person may see. When the feed has fewer than
+ * `limit` videos for them, the newest of those fill the list up (their own
+ * "connects only" videos are an example: theirs to play, but never offered
+ * to them by the feed). What they hid or snoozed stays out there as well.
+ */
+const rankedWatchIds = async ({ profile, lists, visible, limit = VISIT_VIDEOS }) => {
+    const me = String(profile._id);
+    const prefs = await loadPrefs(me);
+    const current = await cache.wrap(rankKey(me, lists, prefs.order), RANK_TTL_MS, [], () => buildVisit({ profile, lists, prefs }));
+    const ids = current.ids
+        .filter((id) => !prefs.watchHidden.has(String(id)))
+        .slice(0, Math.max(0, limit));
+    if (!visible || ids.length >= limit) return ids;
+
+    const left = [...ids, ...prefs.watchHidden.keys()];
+    const snoozed = [...prefs.snoozed.keys()];
+    const more = await prisma.watch.findMany({
+        where: {
+            AND: [
+                visible,
+                ...(left.length ? [{ id: { notIn: left } }] : []),
+                ...(snoozed.length ? [{ OR: [{ author: null }, { author: { notIn: snoozed } }] }] : []),
+            ],
+        },
+        orderBy: newestFirst,
+        take: limit - ids.length,
+        select: { id: true },
+    });
+    return [...ids, ...more.map((row) => String(row.id))];
+};
+
+/** A search looks at this many of the newest matches. */
+const FOUND_VIDEOS = 200;
+
+/**
+ * Videos a search found, in the order the feed would give them. `where` is
+ * the whole search: what it matched and what this person may see. Returns
+ * ids, best first. The same search gives the same order (the small shuffle is
+ * tied to `seed`, the words searched for).
+ */
+const rankFoundWatches = async ({ profile, lists, where, seed = '', limit = 10 }) => {
+    const me = String(profile._id);
+    const prefs = await loadPrefs(me);
+    const [rows, taste, { official, connects }] = await Promise.all([
+        readPool(where, FOUND_VIDEOS),
+        loadTaste(profile, prefs),
+        circleOf(lists),
+    ]);
+    if (!rows.length) return [];
+    const ranked = await rankRows({ profile, prefs, rows, taste, connects, official, seed: `search:${seed}`, found: true });
+    return ranked.ids.slice(0, Math.max(0, limit));
+};
+
+module.exports = {
+    getWatchFeedPage, buildVisit, rankedWatchIds, rankFoundWatches, loadWatchSignals, toCandidate,
+    WATCH_WEIGHTS, VISIT_VIDEOS, FOUND_VIDEOS,
+};

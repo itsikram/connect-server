@@ -147,13 +147,13 @@ const replaceCloudinaryReferences = async (resources, source, destination) => {
     }
   };
 
+  // Only whole file addresses. Asset names can be any word, and replacing those
+  // would change ordinary values (a role, a status) that happen to be the same.
   resources.forEach((resource) => {
     const sourceResource = resource.source || {};
     const destinationResource = resource.destination || {};
     addReplacement(sourceResource.secure_url, destinationResource.secure_url);
     addReplacement(sourceResource.url, destinationResource.url);
-    addReplacement(sourceResource.public_id, destinationResource.public_id);
-    addReplacement(sourceResource.asset_id, destinationResource.asset_id);
   });
 
   const sourceMarker = `res.cloudinary.com/${source.cloud_name}/`;
@@ -390,7 +390,7 @@ exports.deleteResources = async (req, res, next) => {
   try {
     const assets = Array.isArray(req.body?.assets) ? req.body.assets : [];
     if (!assets.length) return res.status(400).json({ message: 'At least one asset is required' });
-    const results = await deleteCloudinaryResources(assets.map((asset) => asset.secure_url).filter(Boolean));
+    const results = await deleteCloudinaryResources(assets.map((asset) => asset.secure_url).filter(Boolean), { anyOwner: true });
     const failed = results.filter((item) => item.error || !['ok', 'not found'].includes(item.result?.result));
     return res.json({
       deleted: results.length - failed.length,

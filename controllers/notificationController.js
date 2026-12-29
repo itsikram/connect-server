@@ -4,6 +4,18 @@ const { isMySQLReady } = require("../config/prisma");
 const { sendPushToProfile } = require("../utils/pushNotifications");
 const { sendWebPushToProfile } = require("../utils/webPush");
 const { getPostId, postLink } = require("../utils/getPostId");
+const { browserRoom } = require("../sockets/socketAuth");
+const { personId, mayReach } = require("../utils/chatRules");
+const { createLimit } = require("../utils/limits");
+
+// Normal use: two or three phones per person; an iPhone has a second entry for
+// calls (utils/apnsVoip.js). The ones registered first leave.
+const MAX_DEVICE_TOKENS = 10;
+// Firebase tokens have about 200 characters today and may get up to 4096.
+const MAX_TOKEN_LENGTH = 4096;
+// Normal use: a try after setting up a phone.
+const mayTestPush = createLimit({ windowMs: 60 * 60 * 1000, max: 5 });
+const textOf = (value) => (typeof value === "string" ? value.trim() : "");
 
 const NOTIFICATION_SELECT = {
   id: true,
@@ -19,7 +31,7 @@ const NOTIFICATION_SELECT = {
   timestamp: true,
 };
 
-// Ludo / chess invite filter on the Json `data` column ("data.gameId" in Mongo).
+// Game invite filter on the Json `data` column ("data.gameId" in Mongo).
 function inviteFilter(profileId, type, gameId, inviterId) {
   const and = [{ data: { path: "$.gameId", equals: String(gameId) } }];
   if (inviterId) and.push({ data: { path: "$.inviterId", equals: String(inviterId) } });
@@ -47,8 +59,9 @@ function sanitizeNotificationLink(link, data = {}) {
   return link;
 }
 
-exports.notificationSocket = async (io, socket) => {
-  socket.on("fetchNotifications", async (profileId) => {
+exports.notificationSocket = async (io, socket, profileId) => {
+  // Always this socket's own notifications; an id in the event is not looked at.
+  socket.on("fetchNotifications", async () => {
     // Clients can emit this while MongoDB is still connecting; with
     // bufferCommands disabled the query throws, and an unhandled rejection
     // here used to crash the whole API process.
@@ -59,7 +72,7 @@ exports.notificationSocket = async (io, socket) => {
         take: 25,
         orderBy: { timestamp: "desc" },
       });
-      io.to(profileId).emit("oldNotifications", notificaitons.reverse());
+      io.to(String(profileId)).emit("oldNotifications", notificaitons.reverse());
     } catch (err) {
       console.error("[fetchNotifications] failed:", err.message);
     }
@@ -105,7 +118,7 @@ exports.saveNotification = async (io, data) => {
 
       if (browserIds.length > 0) {
         browserIds.forEach((browserId) => {
-          io.to(`browser_${browserId}`).emit(
+          io.to(browserRoom(receiverId, browserId)).emit(
             "browserNotification",
             newNotification,
           );
@@ -195,7 +208,8 @@ exports.getNotifications = async (req, res, next) => {
 
   // Only the signed-in user's own notifications; ids in the query are ignored.
   let receverId = req.profile._id;
-  let limit = Math.min(Number(req.query.limit) || 50, 100);
+  // A negative number would load everything.
+  let limit = Math.min(Math.max(Math.trunc(Number(req.query.limit)) || 50, 1), 100);
   try {
   // Mongo's $ne also matched documents without a type.
   let notifications = await prisma.notification.findMany({
@@ -331,9 +345,71 @@ exports.resolveChessInviteNotifications = async (req, res, next) => {
   }
 };
 
+exports.resolveCarromInviteNotifications = async (req, res, next) => {
+  try {
+    const profileId = req.profile?._id;
+    const gameId = req.body?.gameId;
+    const inviterId = req.body?.inviterId;
+
+    if (!profileId) {
+      return res.status(400).json({ message: "Profile required" });
+    }
+    if (!gameId) {
+      return res.status(400).json({ message: "gameId is required" });
+    }
+
+    const filter = inviteFilter(profileId, "carrom_invite", gameId, inviterId);
+    const deleted = await prisma.notification.deleteMany({ where: filter });
+    const result = { deletedCount: deleted.count };
+
+    return res.status(200).json({
+      message: "Carrom invite notifications resolved",
+      deletedCount: result?.deletedCount || 0,
+    });
+  } catch (error) {
+    console.error("Error resolving carrom invite notifications:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to resolve carrom invite notifications" });
+  }
+};
+
+// The same for Chor Police, Call Break and 8 Ball Pool.
+const resolveParlorInvite = (type, name) => async (req, res) => {
+  try {
+    const profileId = req.profile?._id;
+    const gameId = req.body?.gameId;
+    const inviterId = req.body?.inviterId;
+
+    if (!profileId) {
+      return res.status(400).json({ message: "Profile required" });
+    }
+    if (!gameId) {
+      return res.status(400).json({ message: "gameId is required" });
+    }
+
+    const filter = inviteFilter(profileId, type, gameId, inviterId);
+    const deleted = await prisma.notification.deleteMany({ where: filter });
+
+    return res.status(200).json({
+      message: `${name} invite notifications resolved`,
+      deletedCount: deleted.count,
+    });
+  } catch (error) {
+    console.error(`Error resolving ${name} invite notifications:`, error);
+    return res
+      .status(500)
+      .json({ message: `Failed to resolve ${name} invite notifications` });
+  }
+};
+
+exports.resolvePoliceInviteNotifications = resolveParlorInvite("police_invite", "Chor Police");
+exports.resolveCallbreakInviteNotifications = resolveParlorInvite("callbreak_invite", "Call Break");
+exports.resolvePoolInviteNotifications = resolveParlorInvite("pool_invite", "8 Ball Pool");
+
 exports.deleteAllNotifications = async (req, res, next) => {
   try {
-    const profileId = req.profile?._id || req.body.profile;
+    const profileId = req.profile?._id;
     if (!profileId) {
       return res.status(400).json({ message: "Profile required" });
     }
@@ -374,13 +450,17 @@ async function updateDeviceTokens(profileId, change) {
 // Register a device token to the authenticated profile
 exports.registerDeviceToken = async (req, res, next) => {
   try {
-    const token = (req.body?.token || "").trim();
+    const token = textOf(req.body?.token);
     if (!token) return res.status(400).json({ message: "Token is required" });
+    if (token.length > MAX_TOKEN_LENGTH) return res.status(400).json({ message: "This token is not valid" });
 
     const profileId = String(req.profile._id);
-    const updated = await updateDeviceTokens(profileId, (tokens) =>
-      tokens.includes(token) ? tokens : [...tokens, token],
-    );
+    const updated = await updateDeviceTokens(profileId, (tokens) => {
+      // Usually nothing changes. In a full list the phone in use goes to the
+      // end, so that the next new one pushes out one nobody uses.
+      if (tokens.includes(token) && tokens.length < MAX_DEVICE_TOKENS) return tokens;
+      return [...tokens.filter((other) => other !== token), token].slice(-MAX_DEVICE_TOKENS);
+    });
 
     return res
       .status(200)
@@ -396,7 +476,7 @@ exports.registerDeviceToken = async (req, res, next) => {
 // Unregister a device token from the authenticated profile
 exports.unregisterDeviceToken = async (req, res, next) => {
   try {
-    const token = (req.body?.token || "").trim();
+    const token = textOf(req.body?.token);
     if (!token) return res.status(400).json({ message: "Token is required" });
 
     const profileId = String(req.profile._id);
@@ -419,7 +499,7 @@ exports.unregisterDeviceToken = async (req, res, next) => {
 exports.unregisterAllOtherDeviceTokens = async (req, res, next) => {
   try {
     const profileId = req.profile._id;
-    const currentToken = (req.body?.currentToken || "").trim();
+    const currentToken = textOf(req.body?.currentToken);
 
     const row = await prisma.profile.findUnique({
       where: { id: String(profileId) },
@@ -466,19 +546,19 @@ exports.unregisterAllOtherDeviceTokens = async (req, res, next) => {
   }
 };
 
-// Optional: send a test push to the authenticated user
+// Optional: send a test push to the authenticated user. Always the same words:
+// with a push token that leaked, the text of a request would come up on
+// somebody else's phone as a notification from Connect, or ring it like a call.
 exports.sendTestPush = async (req, res, next) => {
   try {
     const profileId = req.profile._id;
-    const {
-      title = "Test Notification",
-      body = "This is a test",
-      data = {},
-    } = req.body || {};
+    if (!mayTestPush(String(profileId))) {
+      return res.status(429).json({ message: "Too many test notifications. Please try again later." });
+    }
     const result = await sendPushToProfile(profileId, {
-      title,
-      body,
-      data,
+      title: "Test Notification",
+      body: "This is a test",
+      data: {},
       force: true,
     });
     return res.status(200).json({ message: "Sent", result });
@@ -509,7 +589,9 @@ exports.rejectIncomingCallFromPush = async (req, res, next) => {
     if (io) {
       // Required here: callingSocket loads push helpers this module also uses.
       const { rejectCallFromPush } = require("../sockets/callingSocket");
-      await rejectCallFromPush(io, calleeId, { callerId, channelName }, isAudio);
+      // Which phone declined, so that only the others are told to stop ringing.
+      const pushToken = typeof req.body?.pushToken === "string" ? req.body.pushToken : undefined;
+      await rejectCallFromPush(io, calleeId, { callerId, channelName, pushToken }, isAudio);
     }
     return res.status(200).json({ ok: true });
   } catch (err) {
@@ -544,15 +626,13 @@ exports.notifyIncomingCallRingingFromPush = async (req, res, next) => {
   try {
     const io = req.app.get("io");
     const calleeId = String(req.profile._id);
-    const callerId = String(req.body?.callerId || "").trim();
+    const callerId = personId(textOf(req.body?.callerId));
     if (!callerId) {
       return res.status(400).json({ message: "callerId is required" });
     }
-    if (io) {
-      io.to(callerId).emit("updated-call-status", {
-        from: calleeId,
-        status: "Ringing...",
-      });
+    // Only for a call from that person that is really ringing here.
+    if (io && await mayReach(calleeId, callerId)) {
+      require("../sockets/callingSocket").relayCallStatus(io, calleeId, { to: callerId, status: "Ringing..." });
     }
     return res.status(200).json({ ok: true });
   } catch (err) {

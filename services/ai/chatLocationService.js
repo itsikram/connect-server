@@ -16,6 +16,7 @@ const {
 } = require("./locationService");
 const { translate } = require("../../utils/localization/translations");
 const { viewableLocationIds } = require("../../utils/locationPrivacy");
+const { mayReach } = require("../../utils/chatRules");
 
 /**
  * Parse natural language queries
@@ -208,13 +209,6 @@ function getConnectsDetails(connects, lang = "eng") {
           ? `   🧭 দিক: ${connect.direction}\n`
           : `   🧭 Direction: ${connect.direction}\n`;
 
-      if (connect.address) {
-        details +=
-          lang === "bn"
-            ? `   📍 ঠিকানা: ${connect.address}\n`
-            : `   📍 Address: ${connect.address}\n`;
-      }
-
       details +=
         lang === "bn"
           ? `   ℹ️ বর্ণনা: ${connect.message}\n`
@@ -357,7 +351,6 @@ async function processLocationChatQuery(
         lang === "bn"
           ? "❌ অনুরোধ প্রক্রিয়া করতে একটি ত্রুটি ঘটেছে।"
           : "❌ An error occurred while processing your request.",
-      errorDetails: error.message,
     };
   }
 }
@@ -395,12 +388,6 @@ function buildSingleConnectResponse(locationData, query, lang = "eng") {
       lang === "bn"
         ? `   • দিক: ${connect.direction}\n`
         : `   • Direction: ${connect.direction}\n`;
-    if (connect.address) {
-      response +=
-        lang === "bn"
-          ? `   • ঠিকানা: ${connect.address}\n`
-          : `   • Address: ${connect.address}\n`;
-    }
     response += "\n";
   });
 
@@ -412,13 +399,15 @@ function buildSingleConnectResponse(locationData, query, lang = "eng") {
 }
 
 /**
- * Get full connect details for chat display
+ * Get full connect details for chat display. For the eyes of another person:
+ * no e-mail address and no home address, nothing across a block, and the mood
+ * only while the person shares it.
  */
 async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
   try {
     const userConnects = userProfileId ? await graphIds.connects(userProfileId) : [];
 
-    if (!userConnects.includes(String(connectId))) {
+    if (!userConnects.includes(String(connectId)) || !(await mayReach(String(userProfileId), String(connectId)))) {
       return {
         success: false,
         message:
@@ -439,15 +428,13 @@ async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
           profilePic: true,
           bio: true,
           lastLocation: true,
-          presentAddress: true,
-          permanentAddress: true,
           workPlaces: true,
           schools: true,
           isActive: true,
           lastEmotion: true,
           lastEmotionText: true,
           user: true,
-          userDoc: { select: { id: true, firstName: true, surname: true, email: true } },
+          userDoc: { select: { id: true, firstName: true, surname: true } },
         },
       }),
       "user",
@@ -485,10 +472,6 @@ async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
         : `   • Username: ${connect.username || "-"}\n`;
     details +=
       lang === "bn"
-        ? `   • ইমেইল: ${connect.user?.email || "-"}\n`
-        : `   • Email: ${connect.user?.email || "-"}\n`;
-    details +=
-      lang === "bn"
         ? `   • বায়ো: ${connect.bio || "-"}\n`
         : `   • Bio: ${connect.bio || "-"}\n`;
 
@@ -502,22 +485,6 @@ async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
         lang === "bn"
           ? `   • দ্রাঘিমাংশ: ${connect.lastLocation.longitude}\n`
           : `   • Longitude: ${connect.lastLocation.longitude}\n`;
-    }
-
-    if (connect.presentAddress || connect.permanentAddress) {
-      details += lang === "bn" ? `\n**ঠিকানা:**\n` : `\n**Addresses:**\n`;
-      if (connect.presentAddress) {
-        details +=
-          lang === "bn"
-            ? `   • বর্তমান: ${connect.presentAddress}\n`
-            : `   • Present: ${connect.presentAddress}\n`;
-      }
-      if (connect.permanentAddress) {
-        details +=
-          lang === "bn"
-            ? `   • স্থায়ী: ${connect.permanentAddress}\n`
-            : `   • Permanent: ${connect.permanentAddress}\n`;
-      }
     }
 
     if (connect.workPlaces && connect.workPlaces.length > 0) {
@@ -547,7 +514,11 @@ async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
         ? `   • সক্রিয়: ${connect.isActive ? "হ্যাঁ ✓" : "না"}\n`
         : `   • Active: ${connect.isActive ? "Yes ✓" : "No"}\n`;
 
-    if (connect.lastEmotion) {
+    const mood = connect.lastEmotion && await prisma.setting.findFirst({
+      where: { profile: connect.id },
+      select: { isShareEmotion: true },
+    });
+    if (mood?.isShareEmotion) {
       details +=
         lang === "bn"
           ? `   • মেজাজ: ${connect.lastEmotionText || connect.lastEmotion}\n`
@@ -572,7 +543,6 @@ async function getFullConnectDetails(connectId, userProfileId, lang = "eng") {
         lang === "bn"
           ? "বন্ধুর তথ্য সংগ্রহে ত্রুটি ঘটেছে।"
           : "Error retrieving connect details.",
-      error: error.message,
     };
   }
 }

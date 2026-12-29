@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { prisma } = require("./db");
 const config = require("../config/config.json");
@@ -30,7 +31,7 @@ const findOrCreateOfficial = async () => {
   let user = await prisma.user.findFirst({ where: { email: OFFICIAL_EMAIL.toLowerCase() } });
   if (!user) {
     const password = await bcrypt.hash(
-      process.env.CONNECT_OFFICIAL_PASSWORD || `connect-official-${Date.now()}`,
+      process.env.CONNECT_OFFICIAL_PASSWORD || crypto.randomBytes(32).toString("base64url"),
       10,
     );
     user = await prisma.user.create({

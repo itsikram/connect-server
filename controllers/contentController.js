@@ -1,7 +1,7 @@
 const { prisma } = require("../utils/db");
 const { graphIds } = require("../utils/profileGraph");
 const { withoutOfficial } = require("../utils/officialConnect");
-const { audienceLists } = require("../services/contentShape");
+const { audienceLists, audienceWhere } = require("../services/contentShape");
 
 exports.getDigest = async (req, res, next) => {
   try {
@@ -43,14 +43,15 @@ exports.getDigest = async (req, res, next) => {
 
     // People only: the official account's daily posts would always be on top.
     const connectsList = await withoutOfficial(allConnects);
-    const { hidden } = await audienceLists({ _id: me, connects: connectsList });
-    const visibleConnects = connectsList.filter((id) => !hidden.includes(String(id)));
-    const topConnectPost = visibleConnects.length
+    const topConnectPost = connectsList.length
       ? await prisma.post.findFirst({
           where: {
-            author: { in: visibleConnects },
-            audience: { in: [1, 2] },
-            createdAt: { gte: weekAgo },
+            AND: [
+              { author: { in: connectsList }, createdAt: { gte: weekAgo } },
+              // Only what they let this person see: the audience, their
+              // privacy setting, and no block in either direction.
+              audienceWhere(me, await audienceLists({ _id: me, connects: connectsList })),
+            ],
           },
           orderBy: { createdAt: "desc" },
           select: { id: true, caption: true, author: true, createdAt: true },

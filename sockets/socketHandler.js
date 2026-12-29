@@ -1,4 +1,5 @@
 // server/socketHandler.js
+const jwt = require('jsonwebtoken');
 const messageSocket = require('./messageSocket');
 const { notificationSocket } = require('../controllers/notificationController');
 const { prisma, isValidId } = require('../utils/db');
@@ -11,9 +12,32 @@ const shareSocket = require('./shareSocket');
 const { sendBump } = require('../utils/sendBump');
 const ludoSocket = require('./ludoSocket');
 const chessSocket = require('./chessSocket');
+const carromSocket = require('./carromSocket');
+const policeSocket = require('./policeSocket');
+const callbreakSocket = require('./callbreakSocket');
+const poolSocket = require('./poolSocket');
+const roomSocket = require('./roomSocket');
 const presence = require('./presence');
-const { createSocketAuth } = require('./socketAuth');
+const { browserRoom, createSocketAuth, tokenOf } = require('./socketAuth');
+const { guardListeners } = require('./guardListeners');
 const { locationAudienceIds } = require('../utils/locationPrivacy');
+const { isValidLocation } = require('../services/ai/locationService');
+const { canOpen } = require('../services/contentShape');
+const { createLimit } = require('../utils/limits');
+
+// A phone that shares its position live sends one every few seconds.
+const mayUpdateLocation = createLimit({ windowMs: 10 * 1000, max: 20 });
+
+// The longest time setTimeout can wait, about 25 days.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+// A socket ends with the sign-in it was opened with. Clients whose transport
+// closes connect again by themselves, with the token they have now.
+const closeWhenTokenExpires = (socket) => {
+    const expiresAt = socket.data?.authenticated && jwt.decode(tokenOf(socket))?.exp;
+    if (!expiresAt) return null;
+    return setTimeout(() => socket.conn.close(), Math.min(expiresAt * 1000 - Date.now(), MAX_TIMER_MS));
+};
 
 // Profile.connects (join table) -> profile ids of the people who get this
 // person's live location. Not the official account, everyone's connect.
@@ -37,10 +61,16 @@ module.exports = function socketHandler(io) {
     const profileSockets = new Map();
 
     io.on('connection', async (socket) => {
+        // First, so that it covers every listener added below.
+        guardListeners(socket);
+        // Every feature below listens for 'disconnect' itself: more than Node's
+        // usual 10, which it would report as a leak for every connection.
+        socket.setMaxListeners(20);
         // Set by the auth middleware: the verified profile (or, in grace
         // mode, the claimed one); null for anonymous sockets.
         const profileId = socket.data?.profileId || null;
         const browserId = socket.handshake.query?.browserId;
+        const signInTimer = closeWhenTokenExpires(socket);
 
         console.info('[realtime_socket_connected]', {
             socketId: socket.id,
@@ -65,8 +95,8 @@ module.exports = function socketHandler(io) {
             onlineUsers.set(profileId, socket.id);
 
             // Join browser-specific room if browserId is provided
-            if (browserId && browserId !== 'undefined') {
-                socket.join(`browser_${browserId}`);
+            if (typeof browserId === 'string' && browserId && browserId !== 'undefined' && browserId.length <= 100) {
+                socket.join(browserRoom(profileId, browserId));
             }
 
             // Register every event handler synchronously, BEFORE any awaited
@@ -84,6 +114,11 @@ module.exports = function socketHandler(io) {
                 shareSocket(io, socket, profileId);
                 ludoSocket(io, socket, profileId);
                 chessSocket(io, socket, profileId);
+                carromSocket(io, socket, profileId);
+                policeSocket(io, socket, profileId);
+                callbreakSocket(io, socket, profileId);
+                poolSocket(io, socket, profileId);
+                roomSocket(io, socket, profileId);
             } catch (err) {
                 console.error('Error initializing message/notification sockets:', err);
             }
@@ -91,9 +126,6 @@ module.exports = function socketHandler(io) {
             // Realtime presence: per-socket tracking, instant broadcast to
             // connects, initial status snapshot for this client.
             presence.attachSocket(io, socket, profileId);
-        } else {
-            // Anonymous sockets may still subscribe to statuses.
-            presence.attachSocket(io, socket, null);
         }
 
         // View post tracking. The viewer is always this socket's own
@@ -102,14 +134,12 @@ module.exports = function socketHandler(io) {
             const visitorId = profileId;
             if (!visitorId) return;
             try {
-                if (isValidId(postId) && isValidId(visitorId)) {
-                    const postExists = await prisma.post.count({ where: { id: String(postId) } });
-                    if (postExists) {
-                        await prisma.postViewer.createMany({
-                            data: [{ post: String(postId), profile: String(visitorId) }],
-                            skipDuplicates: true,
-                        });
-                    }
+                // The author sees who viewed a post: only people who may open it.
+                if (isValidId(postId) && await canOpen('post', postId, visitorId)) {
+                    await prisma.postViewer.createMany({
+                        data: [{ post: String(postId), profile: String(visitorId) }],
+                        skipDuplicates: true,
+                    });
                 }
                 // Update last active time for viewing posts
                 await updateLastActive(visitorId);
@@ -130,11 +160,10 @@ module.exports = function socketHandler(io) {
         });
 
         // Check active status
-        socket.on('is_active', async ({ profileId: targetProfileId, myId }) => {
-            if (!targetProfileId || targetProfileId.length < 5) return;
+        socket.on('is_active', async ({ profileId: targetProfileId } = {}) => {
+            if (!profileId || typeof targetProfileId !== 'string' || !isValidId(targetProfileId)) return;
             try {
-                const statuses = await presence.getStatuses([targetProfileId]);
-                const status = statuses[String(targetProfileId)] || { isActive: false, lastSeen: null };
+                const status = await presence.getStatusFor(profileId, targetProfileId);
                 const lastSeen = status.lastSeen ? new Date(status.lastSeen).getTime() : null;
                 socket.emit('is_active', status.isActive, lastSeen, targetProfileId);
             } catch (err) {
@@ -146,28 +175,22 @@ module.exports = function socketHandler(io) {
         // Location update handler
         // Only this socket's own profile can update its location; a
         // profileId sent by the client is ignored.
-        socket.on('location_update', async ({ location } = {}) => {
+        socket.on('location_update', async (payload) => {
             const senderProfileId = profileId;
+            const { latitude, longitude, accuracy } = payload?.location || {};
+            if (!senderProfileId || !isValidLocation(latitude, longitude) || !mayUpdateLocation(senderProfileId)) return;
+            const location = {
+                latitude,
+                longitude,
+                timestamp: Date.now(),
+                ...(Number.isFinite(accuracy) ? { accuracy } : {}),
+            };
             try {
-                if (!senderProfileId || !location
-                    || !Number.isFinite(Number(location.latitude))
-                    || !Number.isFinite(Number(location.longitude))) {
-                    console.error('Invalid location_update data:', { senderProfileId, location });
-                    return;
-                }
-
                 // Update profile location in database
                 const updated = isValidId(senderProfileId)
                     ? await prisma.profile.updateMany({
                         where: { id: String(senderProfileId) },
-                        data: {
-                            lastLocation: {
-                                latitude: location.latitude,
-                                longitude: location.longitude,
-                                timestamp: location.timestamp || Date.now(),
-                                accuracy: location.accuracy,
-                            }
-                        },
+                        data: { lastLocation: location },
                     })
                     : { count: 0 };
 
@@ -186,29 +209,9 @@ module.exports = function socketHandler(io) {
                     senderProfileId,
                     await connectIdsOf(senderProfileId),
                 );
-                const profile = { connects: [...audience] };
-                if (profile && profile.connects && profile.connects.length > 0) {
-                    console.log('📍 Broadcasting location update to', profile.connects.length, 'connects');
-                    // Emit location update to all connects
-                    profile.connects.forEach(connectId => {
-                        const connectIdStr = String(connectId);
-                        const locationUpdateData = {
-                            profileId: senderProfileId,
-                            location: {
-                                latitude: location.latitude,
-                                longitude: location.longitude,
-                                timestamp: location.timestamp || Date.now(),
-                                accuracy: location.accuracy,
-                            }
-                        };
-                        io.to(connectIdStr).emit('connect_location_update', locationUpdateData);
-                        console.log('📍 Location update sent to connect room:', connectIdStr, 'for profile:', senderProfileId);
-                    });
-                } else {
-                    console.log('📍 No connects found for profile:', senderProfileId);
-                }
-
-                console.log('📍 Location updated for profile:', senderProfileId);
+                audience.forEach((connectId) => {
+                    io.to(connectId).emit('connect_location_update', { profileId: senderProfileId, location });
+                });
             } catch (err) {
                 console.error('Error handling location_update:', err);
             }
@@ -216,6 +219,7 @@ module.exports = function socketHandler(io) {
 
         // Disconnect
         socket.on('disconnect', async () => {
+            clearTimeout(signInTimer);
             console.log(`🔌 Socket disconnected: ${socket.id}`, {
                 profileId: profileId || null,
                 reason: 'client_or_transport_disconnect',

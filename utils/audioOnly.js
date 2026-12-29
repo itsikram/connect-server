@@ -6,6 +6,8 @@ const { planAudioTrack, readAudioTrack } = require('./mp4Audio')
 // it starts sooner and costs less data. Nothing is converted or stored; only
 // the list of where the sound sits in each file is remembered.
 const MAX_REMEMBERED_BYTES = 32 * 1024 * 1024
+// Lists read at the same time, up to 16 MB each. More get the whole file instead.
+const MAX_PLANNING = 4
 // Reading on this far is quicker than asking storage again.
 const READ_ON_BYTES = 1024 * 1024
 
@@ -114,6 +116,7 @@ const createAudioOnlyHandler = ({ getStream }) => {
             return known
         }
         if (pending.has(key)) return pending.get(key)
+        if (pending.size >= MAX_PLANNING) return { plan: null }
 
         let opened = null
         const job = planAudioTrack(async (start, end) => {

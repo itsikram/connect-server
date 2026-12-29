@@ -12,10 +12,16 @@ const fs = require('fs');
 const path = require('path');
 const { prisma, jsonArray, editProfileJsonArray, toId } = require('./db');
 
+// Every address costs a request of its own (sendExpoPushBatch). Registering a
+// phone keeps 10; lists from before that limit can be longer.
+const MAX_PUSH_ADDRESSES = 30;
+
 /** Profile by its id or its User id (the old { $or: [{ _id }, { user }] } lookup). */
-const findProfileByIdOrUser = (id, select) => {
+const findProfileByIdOrUser = async (id, select) => {
   const key = toId(id);
-  return prisma.profile.findFirst({ where: { OR: [{ id: key }, { user: key }] }, select });
+  const profile = await prisma.profile.findFirst({ where: { OR: [{ id: key }, { user: key }] }, select });
+  if (profile && select.deviceTokens) profile.deviceTokens = jsonArray(profile.deviceTokens).slice(-MAX_PUSH_ADDRESSES);
+  return profile;
 };
 const { getIncomingCallAlertForProfile } = require('./ringtone');
 const { getMessageAlertConfig, normalizeNotificationSoundId } = require('./connectSounds');
@@ -29,10 +35,11 @@ const RING_SECONDS = Math.round((Number(process.env.CALL_RING_TIMEOUT_MS) || 600
 
 // Calls still ring through push, and `force` (test pushes) always sends;
 // anything else is skipped while the user has the app focused, since they
-// see it in-app already.
+// see it in-app already. missed_call goes with the calls: it is what stops the
+// ringing on their other phones, where Connect is closed.
 const skipWhileFocused = (profileId, notification = {}) =>
   notification.force !== true &&
-  notification.data?.type !== 'incoming_call' &&
+  !['incoming_call', 'missed_call'].includes(notification.data?.type) &&
   isProfileFocused(profileId);
 
 // A phone can be signed in to several accounts and then gets the pushes of all
@@ -392,6 +399,11 @@ async function sendPushToTokensNow(tokens = [], notification = {}) {
         message.mutableContent = false;
         message.badge = 1;
       }
+      if (stringData.callHandled) {
+        // Answered or declined on another device: for the app only, nothing to
+        // show (an iPhone's notification rang once and has nothing to stop).
+        return { to, data: stringData, priority: 'high', ttl: RING_SECONDS, _contentAvailable: true };
+      }
       return message;
     });
     const expoResult = await sendExpoPushBatch(messages);
@@ -492,10 +504,16 @@ async function sendPushToTokensNow(tokens = [], notification = {}) {
       tokens: fcmTokens,
       android: {
         priority: 'high',
-        ttl: 60 * 60 * 1000,
+        // Answered or declined on another device: pointless once the ringing
+        // would have ended anyway.
+        ttl: stringData.callHandled ? RING_SECONDS * 1000 : 60 * 60 * 1000,
         directBootOk: true,
       },
-      apns: {
+      apns: stringData.callHandled ? {
+        // An iPhone has nothing to stop here: its notification rang once.
+        headers: { 'apns-priority': '5', 'apns-push-type': 'background' },
+        payload: { aps: { 'content-available': 1 } },
+      } : {
         headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
         payload: {
           aps: {
@@ -602,7 +620,10 @@ async function sendPushToProfile(profileId, notification = {}) {
   if (skipWhileFocused(profile?.id || profileId, notification)) {
     return { successCount: 0, failureCount: 0, skipped: 'focused' };
   }
-  const { ordinary: tokens, voip } = apnsVoip.splitDeviceTokens(jsonArray(profile?.deviceTokens));
+  const { ordinary, voip } = apnsVoip.splitDeviceTokens(jsonArray(profile?.deviceTokens));
+  // `exceptToken`: the phone that caused this push does not need it.
+  const except = String(notification.exceptToken || '').trim();
+  const tokens = except ? ordinary.filter((token) => String(token || '').trim() !== except) : ordinary;
 
   let nextNotification = {
     ...notification,

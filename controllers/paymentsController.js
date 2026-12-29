@@ -1,10 +1,28 @@
-const { prisma, toId, isDuplicate } = require("../utils/db");
+const { Prisma, prisma, toId, isDuplicate } = require("../utils/db");
 const { getPublicMonetizationConfig } = require("./monetizationSettingsController");
+
+// "9h7a5 k2l1m" and "9H7A5K2L1M" are the same payment. Numbers are stored in
+// this form, so the unique index (transactionId, paymentMethod) also refuses a
+// second one that arrives at the same moment.
+const cleanTransactionId = (value) => String(value ?? "").toUpperCase().replace(/[^\p{L}\p{N}]/gu, "");
+
+/**
+ * The payment that already has this number, if any. Older numbers were stored
+ * as typed, so those with other signs in them are compared here.
+ * `extra` is a Prisma.sql piece for the end of the query.
+ */
+const findSamePayment = async (db, { transactionId, paymentMethod }, extra = Prisma.empty) => {
+  const number = cleanTransactionId(transactionId);
+  const rows = await db.$queryRaw`
+    SELECT id, transactionId, reviewedAt FROM transactions
+    WHERE paymentMethod = ${paymentMethod} AND (transactionId = ${number} OR transactionId REGEXP '[^A-Za-z0-9]') ${extra}`;
+  return rows.find((row) => cleanTransactionId(row.transactionId) === number) || null;
+};
 
 // Mongoose-like facade over prisma.transaction so the handler can still take
 // an injectable model (see paymentsController.test.js).
 const Transaction = {
-  findOne: (where) => ({ lean: () => prisma.transaction.findFirst({ where }) }),
+  findOne: (where) => ({ lean: () => findSamePayment(prisma, where) }),
   countDocuments: (where) => prisma.transaction.count({ where }),
   create: (data) => prisma.transaction.create({ data: { auditLog: [], ...data } }),
 };
@@ -30,7 +48,7 @@ const validateSubmission = (body = {}) => {
   const senderMsisdn =
     typeof body.senderMsisdn === "string" ? body.senderMsisdn.trim() : "";
   const transactionId =
-    typeof body.transactionId === "string" ? body.transactionId.trim() : "";
+    typeof body.transactionId === "string" ? cleanTransactionId(body.transactionId.slice(0, 200)) : "";
   const type = typeof body.type === "string" ? body.type.trim() : "";
   const subscriptionTier =
     typeof body.subscriptionTier === "string"
@@ -55,8 +73,9 @@ const validateSubmission = (body = {}) => {
     (!Number.isInteger(coinsAmount) || coinsAmount <= 0)) {
     errors.coinsAmount = "coinsAmount must be a positive integer for wallet top-ups";
   }
-  if (!transactionId || transactionId.length > 100) {
-    errors.transactionId = "transactionId is required and must be 100 characters or fewer";
+  // bKash numbers have 10 letters and digits, Nagad numbers 8.
+  if (!/^[A-Z0-9]{6,40}$/.test(transactionId)) {
+    errors.transactionId = "Please type the transaction ID exactly as in the SMS: English letters and digits only";
   }
   if (!TRANSACTION_TYPES.has(type)) {
     errors.type = "type is not a supported transaction type";
@@ -64,8 +83,8 @@ const validateSubmission = (body = {}) => {
   if (subscriptionTier && !SUBSCRIPTION_TIERS.has(subscriptionTier)) {
     errors.subscriptionTier = "subscriptionTier must be plus_basic or plus_pro";
   }
-  if (coachingPlanId && coachingPlanId.length > 100) {
-    errors.coachingPlanId = "coachingPlanId must be 100 characters or fewer";
+  if (coachingPlanId && coachingPlanId.length > 64) {
+    errors.coachingPlanId = "coachingPlanId must be 64 characters or fewer";
   }
   if (
     typeof amountBDT !== "number" ||
@@ -130,7 +149,8 @@ const createSubmitPaymentHandler = ({ TransactionModel = Transaction, loadConfig
     if (validation.errors) {
       return res.status(400).json({
         success: false,
-        message: "Invalid payment submission",
+        // The clients show only this text.
+        message: validation.errors.transactionId || "Invalid payment submission",
         errors: validation.errors,
       });
     }
@@ -197,6 +217,8 @@ const createSubmitPaymentHandler = ({ TransactionModel = Transaction, loadConfig
   };
 
 module.exports = {
+  cleanTransactionId,
+  findSamePayment,
   createSubmitPaymentHandler,
   submitPayment: createSubmitPaymentHandler(),
   validateSubmission,

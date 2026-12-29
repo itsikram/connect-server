@@ -23,6 +23,7 @@ const settings = {
 stub("utils/aiSettingsStore.js", {
   getProviderKey: async (provider) => settings.keys[provider] || "",
   isProviderEnabled: async () => true,
+  providerForFeature: async () => settings.defaultProvider,
   publicAiStatus: async () => ({
     ...settings,
     configured: Object.fromEntries(Object.entries(settings.keys).map(([name, key]) => [name, Boolean(key)])),
@@ -171,6 +172,16 @@ test("the website sends its request as JSON", async () => {
   assert.equal(response.status, 200);
   assert.equal((await response.json()).photos, 1);
   assert.match(sentParts()[0].text, /hi there/);
+});
+
+test("a draft that is no text does not leave the request without an answer", async () => {
+  const response = await fetch(base, {
+    method: "POST",
+    headers: { authorization: "t", "content-type": "application/json" },
+    body: '{"draft":{"toString":null},"urls":[]}',
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 400);
 });
 
 test("at most four photos are sent", async () => {

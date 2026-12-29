@@ -49,20 +49,30 @@ exports.startFacebookDownload = async (req, res) => {
       progress_url: `/api/fb-download/progress/${progressId}`,
     });
   } catch (error) {
+    if (error.forPerson) return res.status(error.status || 400).json({ error: error.message });
     console.error("[fb-download] start failed:", error);
-    return res.status(500).json({ error: error.message || "Could not start the download" });
+    return res.status(500).json({ error: "Could not start the download" });
   }
 };
+
+const MAX_READING = 2;
+let reading = 0;
 
 /** POST /api/fb-download/info  body: { url } -> caption / thumbnail for public posts. */
 exports.getFacebookInfo = async (req, res) => {
   const url = typeof req.body?.url === "string" ? req.body.url.trim() : "";
   if (!isFacebookPageUrl(url)) return res.status(400).json({ error: "Not a Facebook link" });
+  // Each question starts a program of its own.
+  if (reading >= MAX_READING) return res.status(429).json({ error: "Too many people are doing this right now. Please try again in a moment." });
+  reading += 1;
   try {
     const info = await fetchFacebookInfo(url);
     return res.json(info);
   } catch (error) {
-    return res.status(422).json({ error: error.message || "Could not read this Facebook video" });
+    console.warn("[fb-download] info failed:", error.message);
+    return res.status(422).json({ error: "Could not read this Facebook video" });
+  } finally {
+    reading -= 1;
   }
 };
 

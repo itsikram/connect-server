@@ -16,6 +16,12 @@ const {
 } = require("../services/ai/mapService/mapLocationService");
 const { translate } = require("../utils/localization/translations");
 
+// Names in the page and in the file are what people typed for themselves.
+const escapeMarkup = (value) =>
+  typeof value === "string" ? value.replace(/[&<>"']/g, (sign) => `&#${sign.charCodeAt(0)};`) : value;
+const forKML = (markers) =>
+  markers.map((marker) => Object.fromEntries(Object.entries(marker).map(([key, value]) => [key, escapeMarkup(value)])));
+
 /**
  * GET /api/location/map-data
  * Get map data for connect locations
@@ -187,7 +193,7 @@ exports.getKML = async (req, res, next) => {
       lang,
     );
 
-    const kml = generateKML(mapData.markers, lang);
+    const kml = generateKML(forKML(mapData.markers), lang);
 
     // Return as file
     res.header("Content-Type", "application/vnd.google-earth.kml+xml");
@@ -213,11 +219,12 @@ exports.getMapEmbedHTML = async (req, res, next) => {
       latitude,
       longitude,
       lang = "eng",
-      mapId = "connectsMap",
-      height = 500,
       radius = 100,
     } = req.query;
     const profileId = req.profile?._id;
+    // Both become part of the page.
+    const mapId = /^[A-Za-z][\w-]{0,63}$/.test(req.query.mapId) ? req.query.mapId : "connectsMap";
+    const height = Math.min(Math.max(parseInt(req.query.height, 10) || 500, 100), 4000);
 
     if (!profileId) {
       return res.status(401).json({
@@ -289,7 +296,8 @@ exports.getMapEmbedHTML = async (req, res, next) => {
       <div id="${mapId}"></div>
 
       <script>
-        const mapData = ${JSON.stringify(mapData)};
+        const mapData = ${JSON.stringify(mapData).replace(/</g, "\\u003c")};
+        const plain = (value) => String(value).replace(/[&<>"']/g, (sign) => '&#' + sign.charCodeAt(0) + ';');
 
         // Initialize map
         const map = L.map('${mapId}').setView(
@@ -314,12 +322,12 @@ exports.getMapEmbedHTML = async (req, res, next) => {
           });
 
           let popupContent = '<div style="text-align: center; padding: 10px; min-width: 200px;">';
-          popupContent += '<strong>' + marker.title + '</strong>';
+          popupContent += '<strong>' + plain(marker.title) + '</strong>';
 
           if (marker.type === 'connect') {
             popupContent += '<br/><div style="font-size: 12px; margin: 5px 0;">' + marker.distance.toFixed(2) + ' km away</div>';
-            if (marker.direction) popupContent += '<div style="font-size: 12px;">' + marker.direction + '</div>';
-            if (marker.address) popupContent += '<div style="font-size: 12px;">' + marker.address + '</div>';
+            if (marker.direction) popupContent += '<div style="font-size: 12px;">' + plain(marker.direction) + '</div>';
+            if (marker.address) popupContent += '<div style="font-size: 12px;">' + plain(marker.address) + '</div>';
           }
 
           popupContent += '</div>';

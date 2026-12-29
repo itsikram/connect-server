@@ -22,12 +22,32 @@ require.cache[storePath] = {
   exports: {
     getProviderKey: async (provider) => settings.keys[provider] || "",
     isProviderEnabled: async (provider) => settings.enabled[provider] !== false,
+    providerForFeature: async () => settings.defaultProvider,
     publicAiStatus: async () => ({
       ...settings,
       configured: Object.fromEntries(
         Object.entries(settings.keys).map(([name, key]) => [name, Boolean(key)]),
       ),
     }),
+  },
+};
+
+const cursor = { warmups: 0, asked: [] };
+const cursorPath = path.join(__dirname, "..", "utils", "cursorAgentClient.js");
+require.cache[cursorPath] = {
+  id: cursorPath,
+  filename: cursorPath,
+  loaded: true,
+  exports: {
+    completeCursorAgent: async (request) => {
+      cursor.asked.push(request);
+      return "from Cursor";
+    },
+    listCursorModels: async () => [],
+    warmupCursorAgent: async () => {
+      cursor.warmups += 1;
+      return { started: true };
+    },
   },
 };
 
@@ -287,7 +307,8 @@ test("no fallback to a disabled provider, or past the user's own key", async () 
   settings.enabled = { groq: false };
   const disabled = await withProvider(() => failure(402, "no credit"), () => ask("completeAiChat", { messages: user("x") }));
   assert.equal(disabled.calls.length, 1);
-  assert.equal(disabled.result.statusCode, 402);
+  assert.equal(disabled.result.statusCode, 502);
+  assert.equal(disabled.result.body.message, "AI could not answer right now. Please try again.");
 
   settings.enabled = {};
   const ownKey = await withProvider(
@@ -295,7 +316,8 @@ test("no fallback to a disabled provider, or past the user's own key", async () 
     () => ask("completeAiChat", { messages: user("x"), apiKey: "mine" }),
   );
   assert.equal(ownKey.calls.length, 1);
-  assert.equal(ownKey.result.body.message, "API key not valid");
+  assert.equal(ownKey.result.statusCode, 400);
+  assert.match(ownKey.result.body.message, /^Your AI key was not accepted/);
 });
 
 test("half of a JSON plan followed by an error is reported as an error", async () => {
@@ -306,7 +328,7 @@ test("half of a JSON plan followed by an error is reported as an error", async (
     ]),
     () => ask("streamAiChat", { json: true, messages: user("x") }),
   );
-  assert.deepEqual(result.events.at(-1), { error: "Internal error", done: true });
+  assert.deepEqual(result.events.at(-1), { error: "AI could not answer right now. Please try again.", done: true });
 });
 
 test("a model that refuses a temperature still answers", async () => {
@@ -352,4 +374,198 @@ test("a stream that stops sending is ended", async () => {
   const seen = [];
   await assert.rejects(readSse(stream, (event) => seen.push(event), { idleMs: 60 }), /stopped responding/);
   assert.deepEqual(seen, [{ a: 1 }]);
+});
+
+test("people never read the words of the provider, the log keeps them without keys", async () => {
+  settings.keys = { gemini: "g1" };
+  const shown = async (answer, body = {}) => {
+    const { result } = await withProvider(answer, () => ask("completeAiChat", { messages: user("x"), ...body }));
+    return { status: result.statusCode, message: result.body.message };
+  };
+  for (const status of [400, 401, 402, 403, 404, 500]) {
+    const { status: sent, message } = await shown(() => failure(status, "Project 778 of owner@example.com: see https://console.example/billing"));
+    assert.equal(sent, 502, String(status));
+    assert.equal(message, "AI could not answer right now. Please try again.");
+  }
+  const limited = await shown(() => failure(429, "Quota exceeded for organization org_123, please try again in 40s"));
+  assert.equal(limited.status, 429);
+  assert.match(limited.message, /rate limit/);
+  assert.doesNotMatch(limited.message, /org_/);
+  assert.match((await shown(() => Object.assign(new Error("timeout of 30000ms exceeded"), { code: "ECONNABORTED" }))).message, /timed out/);
+
+  const { withoutKeys } = require("../utils/aiProviderUtils");
+  assert.equal(withoutKeys("Incorrect API key provided: sk-proj-abcdefgh1234 at x"), "Incorrect API key provided: [key] at x");
+  assert.equal(withoutKeys("bad https://x.example/a?key=AIzaSyA1234567890&b=1"), "bad https://x.example/a?key=[key]&b=1");
+});
+
+test("a very long prompt for Groq is shortened in no time, a normal one as before", async () => {
+  settings.keys = { groq: "q1" };
+  const shortened = async (system) => {
+    const { calls, result } = await withProvider(
+      () => ({ status: 200, data: { choices: [{ message: { content: "ok" } }] } }),
+      () => ask("completeAiChat", { provider: "groq", model: "openai/gpt-oss-20b", useTools: true, system, messages: user("x") }),
+    );
+    assert.equal(result.body.text, "ok");
+    return calls[0].body.messages[0].content;
+  };
+  const start = "Always return ONLY strict JSON with this shape:";
+  const end = "Use an empty actions array for questions and normal responses.";
+  const before = (system) =>
+    system.replace(/Always return ONLY strict JSON with this shape:[\s\S]*?Use an empty actions array for questions and normal responses\.\s*/i, "").trim();
+  for (const system of [
+    `You are Connect AI. ${start} {"message":""} ${end}  Be kind.`,
+    `You are Connect AI. ${start.toUpperCase()} {} ${end}\n\n${end} Be kind.`,
+    `You are Connect AI. ${end} ${start} {} never closed`,
+    "You are Connect AI.",
+  ]) {
+    const sent = await shortened(system);
+    assert.ok(sent.startsWith(`${before(system)}\n`), sent);
+  }
+  const startedAt = Date.now();
+  await shortened(start.repeat(Math.floor(60000 / start.length)));
+  assert.ok(Date.now() - startedAt < 1000);
+});
+
+test("a request has a size, and only pictures and text get through", async () => {
+  const picture = { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } };
+  const refused = async (body) => {
+    const { calls, result } = await withProvider(() => gemini("ok"), () => ask("completeAiChat", body));
+    assert.equal(calls.length, 0);
+    return [result.statusCode, result.body.message];
+  };
+  assert.deepEqual(await refused({ messages: user(Array(11).fill(picture)) }), [400, "The AI can look at 10 pictures at a time. Send fewer."]);
+  assert.equal((await refused({ messages: user("x".repeat(100001)) }))[0], 413);
+  assert.equal((await refused({ system: "x".repeat(60001), messages: user("x") }))[0], 413);
+  assert.equal((await refused({ messages: Array(201).fill(user("x")[0]) }))[0], 400);
+
+  const { calls } = await withProvider(() => gemini("ok"), () =>
+    ask("completeAiChat", {
+      temperature: 1e9,
+      system: { toString: "x" },
+      messages: [
+        null,
+        { role: "system", content: { a: 1 } },
+        { role: "user", content: [{ type: "text", text: "Look" }, picture, { type: "image_url", image_url: { url: "http://10.0.0.1/a" } }, { type: "file" }] },
+      ],
+    }));
+  assert.deepEqual(calls[0].body.contents.at(-1).parts, [{ text: "Look" }, { inlineData: { mimeType: "image/png", data: "AAAA" } }]);
+  assert.equal(calls[0].body.generationConfig.temperature, 2);
+});
+
+test("with the server's key only offered models are used, with an own key any", async () => {
+  settings.keys = { openai: "o1" };
+  const modelFor = async (body) => {
+    const { calls } = await withProvider(
+      () => ({ status: 200, data: { choices: [{ message: { content: "ok" } }] } }),
+      () => ask("completeAiChat", { provider: "openai", messages: user("x"), ...body }),
+    );
+    return calls[0].body.model;
+  };
+  assert.equal(await modelFor({ model: "o1-pro" }), "gpt-4o-mini");
+  assert.equal(await modelFor({ model: "gpt-4.1" }), "gpt-4.1");
+  assert.equal(await modelFor({ model: "o1-pro", apiKey: "sk-mine" }), "o1-pro");
+});
+
+test("one person cannot switch a provider off for the others", async () => {
+  settings.keys = { gemini: "g1", groq: "q1" };
+  const controller = loadController();
+  const send = async (body) => {
+    const res = fakeRes();
+    await controller.completeAiChat({ body: { provider: "gemini", model: "gemini-3.8-flash", useTools: false, messages: user("x"), ...body }, profile: { _id: "u1" } }, res);
+    return res.body;
+  };
+  let answer = () => gemini("ok");
+  const { calls } = await withProvider(
+    ({ url, ...rest }) => (url.includes("googleapis") ? answer(rest) : { status: 200, data: { choices: [{ message: { content: "ok" } }] } }),
+    async () => {
+      // Words the person sent, repeated in a refusal.
+      answer = () => failure(400, 'Invalid value "billing credit balance api key not valid"');
+      assert.equal((await send()).provider, "groq");
+      // An own key without credit says nothing about the server's key.
+      answer = () => failure(402, "Your prepayment credits are depleted.");
+      await send({ apiKey: "mine" });
+      // Too fast for a minute; the text names the billing page.
+      answer = () => failure(429, "Rate limit reached. Upgrade at https://console.example/settings/billing");
+      assert.equal((await send()).provider, "groq");
+      answer = () => failure(429, "You exceeded your current quota, please check your plan. Please retry in 17s.");
+      assert.equal((await send()).provider, "groq");
+      answer = () => gemini("ok");
+      assert.equal((await send()).provider, "gemini");
+      // The server's own account has no credit: that does count.
+      answer = () => failure(402, "Your prepayment credits are depleted.");
+      assert.equal((await send()).provider, "groq");
+      answer = () => gemini("ok");
+      assert.equal((await send()).provider, "groq");
+    },
+  );
+  assert.ok(calls.length > 5);
+});
+
+test("what an own key may not do is not remembered for everybody", async () => {
+  settings.keys = { openai: "o1" };
+  const controller = loadController();
+  const send = (body) =>
+    controller.completeAiChat({ body: { provider: "openai", model: "gpt-4o-mini", temperature: 0.2, messages: user("x"), ...body }, profile: { _id: "u1" } }, fakeRes());
+  const { calls } = await withProvider(
+    ({ body, config }) =>
+      config.headers.Authorization === "Bearer sk-mine" && body.temperature !== undefined
+        ? failure(400, "Unsupported value: temperature")
+        : { status: 200, data: { choices: [{ message: { content: "ok" } }] } },
+    async () => {
+      await send({ apiKey: "sk-mine" });
+      await send();
+    },
+  );
+  assert.equal(calls.at(-1).config.headers.Authorization, "Bearer o1");
+  assert.equal(calls.at(-1).body.temperature, 0.2);
+});
+
+test("the provider is no longer asked once the person has left", async () => {
+  const controller = loadController();
+  const res = fakeRes();
+  const { calls } = await withProvider(
+    ({ config }) =>
+      new Promise((resolve) => {
+        config.signal.addEventListener("abort", () => resolve(Object.assign(new Error("canceled"), { code: "ERR_CANCELED" })));
+        res.emit("close");
+      }),
+    () => controller.completeAiChat({ body: { provider: "gemini", model: "gemini-3.8-flash", messages: user("x") }, profile: { _id: "u1" } }, res),
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(res.body, undefined);
+});
+
+test("Cursor's paid agents are only started when Cursor is in use", async () => {
+  settings.keys = { gemini: "g1", cursor: "c1" };
+  const { warmupAiChat, getAiProviders } = loadController();
+  const count = async (handler, body) => {
+    cursor.warmups = 0;
+    await handler({ body, profile: { _id: "u1" } }, fakeRes());
+    return cursor.warmups;
+  };
+  assert.equal(await count(getAiProviders), 0); // Gemini is the default
+  assert.equal(await count(warmupAiChat, {}), 1);
+  settings.enabled = { cursor: false };
+  assert.equal(await count(warmupAiChat, {}), 0);
+  settings.defaultProvider = "cursor";
+  try {
+    assert.equal(await count(getAiProviders), 0);
+    settings.enabled = {};
+    assert.equal(await count(getAiProviders), 1);
+  } finally {
+    settings.defaultProvider = "gemini";
+  }
+});
+
+test("the log has no words of a private message", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (...parts) => lines.push(JSON.stringify(parts)));
+  process.env.AI_CALL_LOGGING = "true";
+  try {
+    await withProvider(() => gemini("the secret answer"), () => ask("completeAiChat", { messages: user("my secret question") }));
+  } finally {
+    process.env.AI_CALL_LOGGING = "false";
+  }
+  assert.ok(lines.length >= 2);
+  assert.doesNotMatch(lines.join("\n"), /secret/);
 });

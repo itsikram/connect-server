@@ -252,8 +252,6 @@ exports.getConnectLocation = async (req, res, next) => {
         fullName: true,
         displayName: true,
         lastLocation: true,
-        presentAddress: true,
-        permanentAddress: true,
         profilePic: true,
       },
     });
@@ -287,7 +285,6 @@ exports.getConnectLocation = async (req, res, next) => {
         name: connectProfile.fullName,
         hasLocation: true,
         location: connectProfile.lastLocation,
-        address: connectProfile.presentAddress || connectProfile.permanentAddress,
         profilePic: connectProfile.profilePic,
       },
     });

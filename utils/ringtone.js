@@ -11,7 +11,7 @@ const RINGTONE_WEB_SRC = {
 
 function normalizeRingtoneId(value) {
   const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 5) return 1;
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5) return 1;
   return parsed;
 }
 

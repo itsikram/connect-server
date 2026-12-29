@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { rulesFor, boardSeatOf, turnOrderFor, FULL_PATH_LENGTH } = require("./engine");
+const { levelOf, rulesFor, boardSeatOf, turnOrderFor, FULL_PATH_LENGTH } = require("./engine");
 
 const rules = rulesFor();
 const seats = (...pieces) => pieces.map((p) => ({ pieces: p }));
@@ -98,4 +98,60 @@ test("the computer prefers a capture and brings pieces home", () => {
 test("identical moves are recognised (any yard piece on a six)", () => {
   assert.equal(rules.distinctMoves([0, 0, 0, 0], [0, 1, 2, 3]), 1);
   assert.equal(rules.distinctMoves([0, 5, 0, 0], [0, 1, 2, 3]), 2);
+});
+
+test("levels: a stronger computer wins more often, and every choice is a legal move", () => {
+  // The same games every time.
+  const stream = (start) => {
+    let a = start;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const rnd = stream(2026);
+  const think = stream(77);
+  const winnerOf = (levels, first) => {
+    const table = levels.map(() => ({ pieces: [0, 0, 0, 0] }));
+    let me = first;
+    let sixes = 0;
+    for (;;) {
+      const dice = 1 + Math.floor(rnd() * 6);
+      sixes = dice === 6 ? sixes + 1 : 0;
+      const legal = rules.legalPieces(table[me].pieces, dice);
+      let again = false;
+      if (sixes < 3 && legal.length) {
+        const piece = rules.pickBotPiece(table, me, dice, 2, legal, levels[me], think);
+        assert.ok(legal.includes(piece));
+        const from = table[me].pieces[piece];
+        const to = rules.targetSteps(from, dice);
+        table[me].pieces[piece] = to;
+        const hits = rules.capturesAfterMove(table, me, from, to, 2);
+        hits.forEach((hit) => (table[hit.seat].pieces[hit.piece] = 0));
+        if (rules.piecesFinished(table[me].pieces)) return me;
+        again = dice === 6 || hits.length > 0;
+      }
+      if (!again) {
+        sixes = 0;
+        me = 1 - me;
+      }
+    }
+  };
+  const share = (level, other, games = 120) => {
+    let won = 0;
+    for (let i = 0; i < games; i += 1) won += winnerOf([level, other], i % 2) === 0 ? 1 : 0;
+    return won / games;
+  };
+  assert.ok(share("medium", "easy") > 0.58);
+  assert.ok(share("hard", "medium") > 0.6);
+  assert.ok(share("hard", "easy") > 0.8);
+});
+
+test("levels: an unknown one plays as medium", () => {
+  assert.equal(levelOf("hard"), "hard");
+  assert.equal(levelOf(undefined), "medium");
+  assert.equal(levelOf("constructor"), "medium");
+  assert.equal(levelOf({ toString: () => "hard" }), "medium");
 });

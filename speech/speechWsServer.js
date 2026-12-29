@@ -1,8 +1,9 @@
-const jwt = require("jsonwebtoken");
 const { spawn } = require("child_process");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
 const { createClient } = require("@deepgram/sdk");
 const { WebSocketServer } = require("ws");
+const isAuth = require("../middlewares/isAuth");
+const { createLimit } = require("../utils/limits");
 const {
   transcribeWithGemini,
   isGeminiRefineReady,
@@ -12,7 +13,6 @@ const { LiveStream } = require("./liveStream");
 const { looksFinished, looksUnfinished, normalizeText, pickSpoken } = require("./spokenText");
 const { VoiceActivity } = require("./voiceActivity");
 
-const JWT_SECRET = process.env.JWT_SECRET_KEY;
 const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
 
 // The pause that ends a sentence depends on how the sentence sounds so far:
@@ -29,6 +29,28 @@ const SURE_CONFIDENCE = 0.6;
 const PREROLL_SECONDS = 0.5;
 const MAX_RECONNECTS = 3;
 
+// Live transcription is paid by the minute. These limits count per person; the
+// usual is one connection at a time, for a voice message of a few seconds or
+// for the captions of a call.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CONNECTIONS = 3;
+const mayStart = createLimit({ windowMs: 60 * 1000, max: 30 });
+const mayListen = createLimit({ windowMs: DAY_MS, max: 120 * 60 }); // seconds of sound
+const mayAskGeminiNow = createLimit({ windowMs: 60 * 1000, max: 30 });
+const mayAskGeminiToday = createLimit({ windowMs: DAY_MS, max: 1000 });
+// A connection without sound for this long is closed. The apps send sound all
+// the time, silence as well.
+const IDLE_MS = 60 * 1000;
+// One that was silent this long makes room for a new one of the same person: it
+// is usually left over from a phone that changed its network.
+const QUIET_MS = 10 * 1000;
+// Sound comes as fast as it is spoken, except what was recorded while the
+// connection was being made: a few seconds, up to 15.
+const MAX_AHEAD_SECONDS = 120;
+// The same sound, waiting here until the token is checked: 0.5 MB at most.
+const MAX_EARLY_BYTES = 2 * 1024 * 1024;
+const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+
 const toWsUrl = (reqUrl = "") => {
   try {
     return new URL(reqUrl, "http://localhost");
@@ -37,29 +59,32 @@ const toWsUrl = (reqUrl = "") => {
   }
 };
 
-const verifyTokenFromRequest = (req) => {
-  if (!JWT_SECRET) {
-    return { ok: true, reason: "JWT secret not configured; auth bypassed" };
-  }
+// Browsers cannot send headers with a WebSocket, so the website puts the token
+// in the list of protocols, next to the real one: "connect-speech, token.<jwt>".
+// The app sends the header. Versions from before 2026-12 have it in the address,
+// where it ends up in log files.
+const PROTOCOL = "connect-speech";
+const TOKEN_PROTOCOL = "token.";
 
-  const parsed = toWsUrl(req.url || "");
-  const tokenFromQuery = parsed?.searchParams?.get("token");
-  const authHeader = req.headers.authorization;
-  const tokenFromHeader =
-    typeof authHeader === "string"
-      ? authHeader.replace(/^Bearer\s+/i, "")
-      : null;
-  const token = tokenFromQuery || tokenFromHeader;
+const tokenFromRequest = (req) => {
+  const offered = String(req.headers["sec-websocket-protocol"] || "")
+    .split(",")
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(TOKEN_PROTOCOL));
+  if (offered) return offered.slice(TOKEN_PROTOCOL.length);
+  return (
+    toWsUrl(req.url || "")?.searchParams.get("token") ||
+    String(req.headers.authorization || "").replace(/^Bearer\s+/i, "")
+  );
+};
 
-  if (!token) {
-    return { ok: false, message: "Missing auth token" };
-  }
-
+/** The profile the token belongs to, null when it is not valid (any more). */
+const profileFromToken = async (token) => {
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    return { ok: true, decoded };
-  } catch {
-    return { ok: false, message: "Invalid or expired token" };
+    return await isAuth.profileForToken(token);
+  } catch (error) {
+    if (/^(JsonWebToken|TokenExpired|NotBefore)Error$/.test(error?.name)) return null;
+    throw error;
   }
 };
 
@@ -101,6 +126,9 @@ const createFfmpegArgs = (mimeType = "audio/webm") => {
     inputFormat === "aac" ? "512" : "16384",
     "-analyzeduration",
     "0",
+    // The sound may not name other files or addresses to read.
+    "-protocol_whitelist",
+    "pipe",
   ];
 
   if (inputFormat) {
@@ -148,7 +176,9 @@ const createDeepgramClient = () => {
   }
 };
 
-const createSpeechSession = (ws, deepgram) => {
+const TOO_LONG_TODAY = "You have used live transcription for 2 hours today. Try again tomorrow.";
+
+const createSpeechSession = (ws, deepgram, personId) => {
   const label = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const log = (message) => console.log(`[speech] session=${label} ${message}`);
 
@@ -158,6 +188,12 @@ const createSpeechSession = (ws, deepgram) => {
 
   const send = (payload) => {
     if (ws.readyState === 1) ws.send(JSON.stringify(payload));
+  };
+
+  /** Ends the recording and tells the person why. */
+  const fail = (rec, message) => {
+    send({ type: "error", message });
+    release(rec);
   };
 
   const release = (rec) => {
@@ -212,8 +248,7 @@ const createSpeechSession = (ws, deepgram) => {
           tryOpenStream(rec, language, rec.audioStart, rec.audio);
         }
         if (!rec.streams.length && !isGeminiRefineReady()) {
-          send({ type: "error", message: "Speech recognition is not available right now." });
-          release(rec);
+          fail(rec, "Speech recognition is not available right now.");
         }
       },
     });
@@ -245,9 +280,10 @@ const createSpeechSession = (ws, deepgram) => {
     if (live.text && live.confidence >= SURE_CONFIDENCE) return live.text;
     // Nobody spoke: a doubtful word in a quiet room is only noise.
     if (!sentence.heardSpeech) return "";
-    if (!isGeminiRefineReady() || !shouldRefine(sentence.pcm, rec.sampleRate)) {
+    if (rec.ended || !isGeminiRefineReady() || !shouldRefine(sentence.pcm, rec.sampleRate)) {
       return live.text;
     }
+    if (!mayAskGeminiNow(personId) || !mayAskGeminiToday(personId)) return live.text;
     send({ type: "status", message: "refining" });
     const second = await transcribeWithGemini(sentence.pcm, {
       sampleRate: rec.sampleRate,
@@ -307,6 +343,15 @@ const createSpeechSession = (ws, deepgram) => {
 
   const handlePcm = (rec, chunk) => {
     if (rec.ended || !chunk.length) return;
+    const seconds = chunk.length / (rec.sampleRate * 2);
+    if (rec.voice.clock + seconds > (Date.now() - rec.startedAt) / 1000 + MAX_AHEAD_SECONDS) {
+      fail(rec, "The sound arrived too fast. Please try again.");
+      return;
+    }
+    if (!mayListen(personId, seconds)) {
+      fail(rec, TOO_LONG_TODAY);
+      return;
+    }
     rec.streams.forEach((stream) => stream.send(chunk));
     rec.audio.push(chunk);
     rec.audioBytes += chunk.length;
@@ -346,16 +391,17 @@ const createSpeechSession = (ws, deepgram) => {
     });
     rec.ffmpeg = ffmpeg;
     ffmpeg.stdout.on("data", (chunk) => handlePcm(rec, chunk));
+    let complaints = 0;
     ffmpeg.stderr.on("data", (chunk) => {
-      const message = chunk.toString().trim();
-      if (message) console.warn(`[speech] session=${label} ffmpeg: ${message}`);
+      const message = chunk.toString().trim().slice(0, 300);
+      // Broken sound gives a line for every packet.
+      if (message && (complaints += 1) <= 5) console.warn(`[speech] session=${label} ffmpeg: ${message}`);
     });
     ffmpeg.stdin.on("error", () => {});
     ffmpeg.on("error", (error) => {
       console.error(`[speech] session=${label} ffmpeg error:`, error.message);
       if (rec.ended) return;
-      send({ type: "error", message: "Speech audio conversion failed on the server." });
-      release(rec);
+      fail(rec, "Speech audio conversion failed on the server.");
     });
     ffmpeg.on("close", () => {
       if (rec.ffmpeg !== ffmpeg) return;
@@ -366,12 +412,23 @@ const createSpeechSession = (ws, deepgram) => {
 
   const startRecording = (payload = {}) => {
     if (recording && !recording.ended) release(recording);
+    if (!mayStart(personId)) {
+      send({ type: "error", message: "You started the microphone very often. Try again in a minute." });
+      return;
+    }
+    // At least a second must be left, or every try would open a paid connection.
+    if (!mayListen(personId, 1)) {
+      send({ type: "error", message: TOO_LONG_TODAY });
+      return;
+    }
 
-    const mimeType = payload.mimeType || "audio/webm";
+    const mimeType = String(payload.mimeType || "audio/webm").slice(0, 100);
     const isPcm = isLinear16Audio(mimeType, payload.encoding);
     // ffmpeg always emits 16 kHz; raw PCM clients declare their own rate.
-    const sampleRate = isPcm ? Number(payload.sampleRate) || 16000 : 16000;
+    const asked = isPcm ? Math.round(Number(payload.sampleRate)) : 16000;
+    const sampleRate = asked >= 8000 && asked <= 48000 ? asked : 16000;
     const rec = {
+      startedAt: Date.now(),
       languages: languagesFor(payload.language),
       hint: String(payload.hint || "").toLowerCase().startsWith("en") ? "en" : "bn",
       sampleRate,
@@ -404,7 +461,7 @@ const createSpeechSession = (ws, deepgram) => {
     }
     if (!isPcm) startTranscoder(rec, mimeType);
 
-    log(`start languages=${rec.languages.join("+")} live=${live} mimeType=${mimeType}`);
+    log(`start languages=${rec.languages.join("+")} live=${live} format=${isPcm ? "pcm" : resolveInputFormatFromMimeType(mimeType) || "unknown"}`);
     // refine: finals are checked sentences, so clients wait for them instead
     // of using the live preview.
     send({
@@ -439,8 +496,15 @@ const createSpeechSession = (ws, deepgram) => {
   const pushChunk = (buffer) => {
     const rec = recording;
     if (!rec || rec.ended || rec.lastSentenceAsked || !buffer?.length) return;
-    if (rec.isPcm) handlePcm(rec, buffer);
-    else if (rec.ffmpeg?.stdin.writable) rec.ffmpeg.stdin.write(buffer);
+    if (rec.isPcm) {
+      handlePcm(rec, buffer);
+    } else if (rec.ffmpeg?.stdin.writable) {
+      if (rec.ffmpeg.stdin.writableLength > MAX_MESSAGE_BYTES) {
+        fail(rec, "The sound arrived too fast. Please try again.");
+        return;
+      }
+      rec.ffmpeg.stdin.write(buffer);
+    }
   };
 
   return {
@@ -453,16 +517,39 @@ const createSpeechSession = (ws, deepgram) => {
   };
 };
 
+// The open connections of each person: profile id -> Set of { lastSoundAt, end }.
+const connections = new Map();
+
+/** Is there room for one more connection of this person? */
+const makeRoom = (personId) => {
+  const open = [...(connections.get(personId) || [])];
+  if (open.length < MAX_CONNECTIONS) return true;
+  const quietest = open.sort((a, b) => a.lastSoundAt - b.lastSoundAt)[0];
+  if (Date.now() - quietest.lastSoundAt < QUIET_MS) return false;
+  quietest.end("Replaced by a newer one");
+  return true;
+};
+
 const initializeSpeechWebSocketServer = (httpServer) => {
   const deepgram = createDeepgramClient();
 
   const speechWss = new WebSocketServer({
     noServer: true,
-    maxPayload: 8 * 1024 * 1024,
+    maxPayload: MAX_MESSAGE_BYTES,
+    // Never the token: the answer is only the name of the protocol.
+    handleProtocols: (offered) => (offered.has(PROTOCOL) ? PROTOCOL : false),
   });
 
   speechWss.on("connection", (ws, req) => {
     let session = null;
+    let personId = "";
+    // Refused, closed or about to be: nothing that still arrives counts.
+    let ended = false;
+    // What arrives while the token is being checked, in order.
+    let early = [];
+    let earlyBytes = 0;
+    let idleTimer = null;
+    let unreadable = 0;
     // First of all, also for strangers: one broken message from a socket that
     // has no error handler stops the whole server.
     ws.on("error", (error) => {
@@ -470,24 +557,47 @@ const initializeSpeechWebSocketServer = (httpServer) => {
       session?.cleanup();
     });
 
-    const auth = verifyTokenFromRequest(req);
-    if (!auth.ok) {
-      ws.send(
-        JSON.stringify({
-          type: "error",
-          message: auth.message || "Unauthorized",
-        }),
-      );
-      ws.close(1008, "Unauthorized");
-      return;
-    }
+    const refuse = (message, code = 1008, reason = "Unauthorized") => {
+      if (ended) return;
+      ended = true;
+      early = [];
+      ws.send(JSON.stringify({ type: "error", message }));
+      ws.close(code, reason);
+    };
 
-    session = createSpeechSession(ws, deepgram);
+    const connection = {
+      lastSoundAt: Date.now(),
+      end: (reason) => {
+        leave();
+        ws.close(1000, reason);
+      },
+    };
+    const join = () => {
+      if (!connections.has(personId)) connections.set(personId, new Set());
+      connections.get(personId).add(connection);
+      idleTimer = setTimeout(() => connection.end("No sound"), IDLE_MS);
+      idleTimer.unref();
+    };
+    const leave = () => {
+      ended = true;
+      early = [];
+      clearTimeout(idleTimer);
+      session?.cleanup();
+      const mine = connections.get(personId);
+      mine?.delete(connection);
+      if (mine && !mine.size) connections.delete(personId);
+    };
+    const pushSound = (sound) => {
+      if (!sound.length) return;
+      connection.lastSoundAt = Date.now();
+      idleTimer.refresh();
+      session.pushChunk(sound);
+    };
 
-    ws.on("message", (raw, isBinary) => {
+    const handleMessage = (raw, isBinary) => {
       try {
         if (isBinary) {
-          session.pushChunk(Buffer.from(raw));
+          pushSound(Buffer.from(raw));
           return;
         }
 
@@ -497,20 +607,60 @@ const initializeSpeechWebSocketServer = (httpServer) => {
         } else if (payload.type === "stop") {
           session.stopRecording();
         } else if (payload.type === "audio") {
-          if (payload.data) session.pushChunk(Buffer.from(payload.data, "base64"));
+          // Only text: from a number or a list this would reserve memory.
+          if (typeof payload.data === "string") pushSound(Buffer.from(payload.data, "base64"));
         } else if (payload.type === "ping") {
           session.send({ type: "pong" });
         }
       } catch (error) {
-        console.error(`[speech] session=${session.label} message error:`, error.message);
+        // Not the text of the error: it can quote the message.
+        console.error(`[speech] session=${session.label} message error:`, error.name);
         session.send({
           type: "error",
-          message: `Malformed speech message: ${error.message}`,
+          message: "This message could not be read.",
         });
+        // The apps never send one.
+        if ((unreadable += 1) >= 10) connection.end("Unreadable messages");
       }
-    });
+    };
 
-    ws.on("close", () => session.cleanup());
+    ws.on("message", (raw, isBinary) => {
+      if (ended) return;
+      if (session) {
+        handleMessage(raw, isBinary);
+        return;
+      }
+      earlyBytes += raw.length + 100; // A message costs memory of its own.
+      if (earlyBytes > MAX_EARLY_BYTES) refuse("The sound arrived too fast. Please try again.");
+      else early.push([raw, isBinary]);
+    });
+    ws.on("close", leave);
+
+    const token = tokenFromRequest(req);
+    if (!token) {
+      refuse("Missing auth token");
+      return;
+    }
+    profileFromToken(token)
+      .then((profile) => {
+        if (ended) return;
+        if (!profile) {
+          refuse("Invalid or expired token");
+          return;
+        }
+        personId = String(profile._id);
+        if (!makeRoom(personId)) {
+          refuse("Live transcription is already running on your other devices.", 1008, "Too many connections");
+          return;
+        }
+        session = createSpeechSession(ws, deepgram, personId);
+        join();
+        early.splice(0).forEach(([raw, isBinary]) => handleMessage(raw, isBinary));
+      })
+      .catch((error) => {
+        console.error("[speech] sign-in check failed:", error?.message || error);
+        refuse("Live transcription is not available right now.", 1011, "Unavailable");
+      });
   });
 
   httpServer.on("upgrade", (request, socket, head) => {

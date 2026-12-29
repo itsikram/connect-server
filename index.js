@@ -20,6 +20,7 @@ if (!String(process.env.JWT_SECRET_KEY || "").trim()) {
   process.exit(1);
 }
 
+require("./utils/asyncRoutes"); // before the first router
 const express = require("express");
 const compression = require("compression");
 const PORT = process.env.PORT || 4000;
@@ -69,6 +70,9 @@ const {
 const isAuth = require("./middlewares/isAuth");
 // Diagnostics and test pushes below need an admin token (Authorization header).
 const isAdminRole = require("./middlewares/isAdminRole");
+const { rateLimit, byProfile } = require("./middlewares/rateLimit");
+const { assertPublicUrl } = require("./utils/publicFetch");
+const { requireSyncSecret } = require("./utils/syncSecret");
 const { sendBump } = require("./controllers/messageController");
 const {
   getCobaltConfig,
@@ -564,6 +568,9 @@ app.use(
   }),
 );
 
+// Failed answers carry no database, network or file details (see errorHandler.js).
+app.use(require("./middlewares/errorHandler").hideInternals);
+
 // Per-request query count / DB time (QUERY_STATS=1), before every route.
 app.use(require("./utils/requestStats").requestStatsMiddleware);
 
@@ -711,44 +718,28 @@ const healthReport = (req, res) => {
 app.get("/health", healthReport);
 app.get("/api/health", healthReport);
 
-app.get("/api/youtube/cobalt-config", (req, res) => {
+// The address of the owner's home PC, so for administrators only.
+app.get("/api/youtube/cobalt-config", isAdminRole, (req, res) => {
   res.json(getCobaltConfig());
 });
 
-app.post("/api/youtube/cobalt-url", (req, res) => {
-  const expectedSecret = String(
-    process.env.COBALT_SYNC_SECRET || process.env.COBALT_API_KEY || "",
-  ).trim();
-  const incomingSecret = String(
-    req.headers["x-cobalt-sync-secret"] ||
-      req.headers.authorization ||
-      req.body?.secret ||
-      "",
-  )
-    .replace(/^Bearer\s+/i, "")
-    .replace(/^Api-Key\s+/i, "")
-    .trim();
-
-  if (!expectedSecret) {
-    return res.status(503).json({ ok: false, error: "Cobalt sync is not configured" });
+// Only an address on the public internet can be published: requests to it
+// carry keys, and its answers name the next address to load.
+const publishedUrl = (req, res) => {
+  try {
+    return assertPublicUrl(String(req.body?.url || req.query?.url || "").trim(), { httpsOnly: true }).href;
+  } catch (error) {
+    res.status(400).json({ ok: false, error: error.message });
+    return null;
   }
-  const given = Buffer.from(incomingSecret);
-  const expected = Buffer.from(expectedSecret);
-  if (given.length !== expected.length || !require("crypto").timingSafeEqual(given, expected)) {
-    return res.status(401).json({
-      ok: false,
-      error: "Invalid cobalt sync secret",
-    });
-  }
+};
 
-  const url = String(req.body?.url || req.query?.url || "").trim();
+app.post("/api/youtube/cobalt-url", requireSyncSecret("x-cobalt-sync-secret", ["COBALT_SYNC_SECRET", "COBALT_API_KEY"]), (req, res) => {
+  const url = publishedUrl(req, res);
+  if (!url) return;
   const result = applyCobaltUrl(url, "home-cobalt-sync");
   if (!result.ok) {
     return res.status(400).json({ ok: false, error: result.error });
-  }
-
-  if (io) {
-    io.emit("youtube-cobalt-url", getCobaltConfig());
   }
 
   return res.json({ ok: true, ...getCobaltConfig() });
@@ -792,36 +783,10 @@ app.get("/api/face-service-status", async (req, res) => {
   });
 });
 
-app.post("/api/face-service-url", (req, res) => {
-  const expectedSecret = String(
-    process.env.FACE_SYNC_SECRET || process.env.COBALT_SYNC_SECRET || process.env.COBALT_API_KEY || "",
-  ).trim();
-  if (!expectedSecret) {
-    return res.status(503).json({ ok: false, error: "Face sync is not configured" });
-  }
-  const incomingSecret = String(
-    req.headers["x-face-sync-secret"] || req.headers.authorization || req.body?.secret || "",
-  )
-    .replace(/^Bearer\s+/i, "")
-    .replace(/^Api-Key\s+/i, "")
-    .trim();
-
-  if (incomingSecret.length !== expectedSecret.length ||
-      !require("crypto").timingSafeEqual(Buffer.from(incomingSecret), Buffer.from(expectedSecret))) {
-    return res.status(401).json({ ok: false, error: "Invalid face sync secret" });
-  }
-
-  const rawUrl = String(req.body?.url || req.query?.url || "").trim();
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(rawUrl);
-  } catch {
-    return res.status(400).json({ ok: false, error: "Face service URL must be a valid HTTPS URL" });
-  }
-  if (parsedUrl.protocol !== "https:") {
-    return res.status(400).json({ ok: false, error: "Face service URL must use HTTPS" });
-  }
-  const result = applyFaceServiceUrl(parsedUrl.toString(), "home-face-sync");
+app.post("/api/face-service-url", requireSyncSecret("x-face-sync-secret", ["FACE_SYNC_SECRET", "COBALT_SYNC_SECRET", "COBALT_API_KEY"]), (req, res) => {
+  const url = publishedUrl(req, res);
+  if (!url) return;
+  const result = applyFaceServiceUrl(url, "home-face-sync");
   if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
   return res.json(result);
 });
@@ -829,27 +794,10 @@ app.post("/api/face-service-url", (req, res) => {
 // Expo control (/expo): the home PC publishes its daemon's tunnel URL here,
 // the same way as face login. Every request through that tunnel also needs
 // the access key kept on the PC, so this URL alone grants nothing.
-app.post("/api/expo-control-url", (req, res) => {
-  const expectedSecret = String(
-    process.env.EXPO_CONTROL_SYNC_SECRET ||
-      process.env.FACE_SYNC_SECRET ||
-      process.env.COBALT_SYNC_SECRET ||
-      process.env.COBALT_API_KEY ||
-      "",
-  ).trim();
-  if (!expectedSecret) {
-    return res.status(503).json({ ok: false, error: "Expo control sync is not configured" });
-  }
-  const incomingSecret = String(
-    req.headers["x-expo-sync-secret"] || req.headers.authorization || req.body?.secret || "",
-  )
-    .replace(/^Bearer\s+/i, "")
-    .trim();
-  if (incomingSecret.length !== expectedSecret.length ||
-      !require("crypto").timingSafeEqual(Buffer.from(incomingSecret), Buffer.from(expectedSecret))) {
-    return res.status(401).json({ ok: false, error: "Invalid expo control sync secret" });
-  }
-  const result = applyExpoControlUrl(req.body?.url, "home-expo-control");
+app.post("/api/expo-control-url", requireSyncSecret("x-expo-sync-secret", ["EXPO_CONTROL_SYNC_SECRET", "FACE_SYNC_SECRET", "COBALT_SYNC_SECRET", "COBALT_API_KEY"]), (req, res) => {
+  const url = publishedUrl(req, res);
+  if (!url) return;
+  const result = applyExpoControlUrl(url, "home-expo-control");
   if (!result.ok) return res.status(400).json(result);
   return res.json(result);
 });
@@ -859,7 +807,7 @@ const editExpoControlUsers = (change, extra = {}, { create = true } = {}) =>
   prisma.$transaction(async (tx) => {
     const row = await tx.expoControlAccess.findUnique({ where: { singletonKey: "default" } });
     if (!row && !create) return;
-    const authorizedUsers = change(jsonArray(row?.authorizedUsers).map(String));
+    const authorizedUsers = change(jsonArray(row?.authorizedUsers).map(String), row);
     await tx.expoControlAccess.upsert({
       where: { singletonKey: "default" },
       update: { ...extra, authorizedUsers },
@@ -889,7 +837,13 @@ app.get("/api/expo-control-config", isAuth, async (req, res) => {
   }
 });
 
-app.post("/api/expo-control-access", isAuth, async (req, res) => {
+const expoKeyLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  countStatuses: [400],
+  limits: [{ max: 10, key: byProfile }],
+  message: "Too many attempts.",
+});
+app.post("/api/expo-control-access", isAuth, expoKeyLimit, async (req, res) => {
   const key = String(req.body?.key || "").trim();
   if (!key || key.length > 256) {
     return res.status(400).json({ ok: false, code: "BAD_KEY", error: "Enter the access key." });
@@ -916,7 +870,11 @@ app.post("/api/expo-control-access", isAuth, async (req, res) => {
     return res.status(503).json({ ok: false, code: "PC_OFFLINE", error: `Your PC answered ${status}; try again.` });
   }
   const accountId = expoControlAccountId(req);
-  await editExpoControlUsers((users) => (users.includes(accountId) ? users : [...users, accountId]), { accessKey: key });
+  // A new key shuts everybody out who only knew the old one.
+  await editExpoControlUsers(
+    (users, row) => (row?.accessKey === key ? [...new Set([...users, accountId])] : [accountId]),
+    { accessKey: key },
+  );
   return res.json({ ok: true });
 });
 
@@ -927,8 +885,13 @@ app.delete("/api/expo-control-access", isAuth, async (req, res) => {
 });
 
 attachPeerRelayRoute(app, io);
-// Ludo games run on one owner server; the others forward actions to it here.
+// Games run on one owner server; the others forward actions to it here.
 require("./sockets/ludoSocket").attachRelayRoute(app, io);
+require("./sockets/chessSocket").attachRelayRoute(app, io);
+require("./sockets/carromSocket").attachRelayRoute(app, io);
+require("./sockets/policeSocket").attachRelayRoute(app, io);
+require("./sockets/callbreakSocket").attachRelayRoute(app, io);
+require("./sockets/poolSocket").attachRelayRoute(app, io);
 
 // One-off import used to copy the database onto a new server (off unless
 // DATA_IMPORT_SECRET is set). Mounted before the readiness check so the
@@ -1121,6 +1084,12 @@ connectMySQL().then((ready) => {
 // process down with every connected socket. Log it instead.
 process.on("unhandledRejection", (reason) => {
   console.error("[unhandledRejection]", reason);
+});
+// The same for an exception thrown in a socket, timer or stream callback. When
+// the server never got to listen (port in use), exit so the host restarts it.
+process.on("uncaughtException", (error) => {
+  console.error("[uncaughtException]", error);
+  if (!httpServer.listening) process.exit(1);
 });
 
 // On a deploy or restart: stop accepting connections, let running requests

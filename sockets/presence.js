@@ -6,7 +6,8 @@
 // broadcast immediately to the `presence:<profileId>` room, which every
 // connect of that profile (and anyone who subscribed, e.g. an open chat)
 // joins, and mirrored to Profile.isActive / lastActive so HTTP endpoints and
-// sibling servers agree.
+// sibling servers agree. Only signed-in sockets take part, and two people with
+// a block between them are offline for each other.
 //
 // Client -> server:
 //   presence:subscribe  { profileIds: [], connects?: true } -> ack/emit presence_snapshot
@@ -22,15 +23,25 @@
 
 const { prisma, isValidId } = require('../utils/db');
 const { isMySQLReady } = require('../config/prisma');
+const { blockedAround } = require('../utils/blocks');
+const { createLimit } = require('../utils/limits');
 
 // A dropped transport (tab closed, page reload, network blip) waits this long
 // before going offline so reloads / quick reconnects don't flicker.
 const DISCONNECT_GRACE_MS = 3000;
+// An app that goes to the background is shown offline a moment later, so
+// switching back and forth is not news for all connects each time.
+const AWAY_GRACE_MS = 1000;
 // Online profiles refresh lastActive this often; a DB "isActive" older than
 // DB_STALE_MS is ignored (covers a server that died without cleanup).
 const HEARTBEAT_MS = 60 * 1000;
 const DB_STALE_MS = 3 * 60 * 1000;
 const MAX_SUBSCRIBE_IDS = 500;
+// People one socket watches: all connects and everybody seen on its screens
+// since it connected, a few hundred on a busy day.
+const MAX_WATCHED = 2000;
+// The website asks once for everything a page shows.
+const maySubscribe = createLimit({ windowMs: 10 * 1000, max: 100 });
 
 const room = (profileId) => `presence:${profileId}`;
 
@@ -102,7 +113,11 @@ async function connectIdsOf(profileId) {
     return rows.map((row) => String(row.connect));
 }
 
-async function getStatuses(profileIds) {
+/** People with a block between them and `viewer`, whoever blocked whom. */
+const hiddenFrom = async (viewer) => new Set(await blockedAround(viewer));
+
+/** Statuses by profile id; the `hidden` ones are offline. */
+async function getStatuses(profileIds, hidden = new Set()) {
     const ids = [...new Set((profileIds || []).map(String).filter((id) => isValidId(id)))];
     const statuses = {};
     if (!ids.length) return statuses;
@@ -119,10 +134,16 @@ async function getStatuses(profileIds) {
     }
     const byId = new Map(rows.map((row) => [String(row.id), row]));
     ids.forEach((id) => {
-        statuses[id] = statusFromProfile(byId.get(id) || { id, isActive: false, lastActive: null });
+        statuses[id] = hidden.has(id)
+            ? { isActive: false, lastSeen: null }
+            : statusFromProfile(byId.get(id) || { id, isActive: false, lastActive: null });
     });
     return statuses;
 }
+
+/** The status of one person as `viewer` sees it. */
+const getStatusFor = async (viewer, profileId) =>
+    (await getStatuses([profileId], await hiddenFrom(viewer)))[profileId];
 
 const writeDb = (profileId, isActive) => {
     if (!isMySQLReady() || !isValidId(profileId)) return;
@@ -139,13 +160,26 @@ const writeDb = (profileId, isActive) => {
     }
 };
 
-const broadcast = (profileId, isActive) => {
+const ASK_AGAIN_MS = 3000;
+const broadcast = async (profileId, again = true) => {
     if (!ioRef) return;
     const id = String(profileId);
+    let blocked;
+    try {
+        blocked = await blockedAround(id);
+    } catch (err) {
+        console.error('[presence] change not sent, blocks unknown:', err.message);
+        if (again) setTimeout(() => broadcast(id, false), ASK_AGAIN_MS).unref();
+        return;
+    }
+    // The state of now: it may have changed again while the blocks were read.
+    const isActive = published.get(id) === true;
     const lastSeen = isActive ? new Date() : (lastSeenAt.get(id) || new Date());
     const payload = { profileId: id, isActive, lastSeen };
-    ioRef.to(room(id)).emit('presence_update', payload);
-    ioRef.to(room(id)).emit(isActive ? 'connect_online' : 'connect_offline', { profileId: id });
+    // Asked here and not when somebody starts watching: a block can come later.
+    const watchers = ioRef.to(room(id)).except(blocked);
+    watchers.emit('presence_update', payload);
+    watchers.emit(isActive ? 'connect_online' : 'connect_offline', { profileId: id });
     // The user's other devices/tabs, so a "you are online" indicator can sync.
     ioRef.to(id).emit('presence_update', payload);
 };
@@ -157,7 +191,7 @@ const publish = (profileId, isActive) => {
     if (!isActive) lastSeenAt.set(id, new Date());
     console.info('[presence]', id, isActive ? 'online' : 'offline');
     writeDb(id, isActive);
-    broadcast(id, isActive);
+    broadcast(id);
     if (!isActive && !localSockets.has(id)) {
         // Nothing left to track for this profile on this server.
         setTimeout(() => {
@@ -199,54 +233,71 @@ const reconcile = (profileId, { graceMs = 0 } = {}) => {
     }
 };
 
-const subscribe = async (socket, profileIds) => {
-    const ids = [...new Set((profileIds || []).map(String).filter((id) => isValidId(id)))]
-        .slice(0, MAX_SUBSCRIBE_IDS);
-    ids.forEach((id) => socket.join(room(id)));
-    const statuses = await getStatuses(ids);
-    return statuses;
-};
-
 function attachSocket(io, socket, profileId) {
+    if (!profileId) return;
     ioRef = io;
-    const id = profileId ? String(profileId) : null;
+    const id = String(profileId);
+    // Everybody this socket watches, whoever was asked for last at the end.
+    const watched = new Set();
 
-    if (id) {
-        if (!localSockets.has(id)) localSockets.set(id, new Map());
-        const initiallyAway = String(socket.handshake.query?.presence || socket.handshake.auth?.presence || '') === 'away';
-        localSockets.get(id).set(socket.id, { away: initiallyAway, focused: false });
-        // This socket learns about its own profile's changes too.
-        socket.join(room(id));
-        reconcile(id);
+    const watch = (profile) => {
+        watched.delete(profile);
+        watched.add(profile);
+        socket.join(room(profile));
+        if (watched.size <= MAX_WATCHED) return;
+        const [oldest] = watched;
+        watched.delete(oldest);
+        socket.leave(room(oldest));
+    };
 
-        // Watch every connect and send the current snapshot.
-        connectIdsOf(id)
-            .then((connectIds) => subscribe(socket, connectIds))
-            .then((statuses) => {
-                if (socket.connected) socket.emit('presence_snapshot', { statuses });
-            })
-            .catch((err) => console.error('[presence] initial snapshot failed:', err.message));
-
-        const setAway = (away) => {
-            const state = localSockets.get(id)?.get(socket.id);
-            if (!state || state.away === away) return;
-            state.away = away;
-            reconcile(id);
-        };
-        socket.on('presence:away', () => setAway(true));
-        socket.on('presence:active', () => setAway(false));
-        socket.on('presence:focus', (payload) => {
-            const state = localSockets.get(id)?.get(socket.id);
-            if (state) state.focused = payload === true || payload?.focused === true;
+    const subscribe = async (profileIds) => {
+        const ids = [...new Set((Array.isArray(profileIds) ? profileIds : []).filter((one) => typeof one === 'string' && isValidId(one)))]
+            .slice(0, MAX_SUBSCRIBE_IDS);
+        if (!ids.length) return {};
+        ids.forEach((one) => {
+            if (one !== id) watch(one);
         });
-    }
+        return getStatuses(ids, await hiddenFrom(id));
+    };
+
+    if (!localSockets.has(id)) localSockets.set(id, new Map());
+    const initiallyAway = String(socket.handshake.query?.presence || socket.handshake.auth?.presence || '') === 'away';
+    localSockets.get(id).set(socket.id, { away: initiallyAway, focused: false });
+    // This socket learns about its own profile's changes too.
+    socket.join(room(id));
+    reconcile(id);
+
+    // Watch every connect and send the current snapshot.
+    connectIdsOf(id)
+        .then(subscribe)
+        .then((statuses) => {
+            if (socket.connected) socket.emit('presence_snapshot', { statuses });
+        })
+        .catch((err) => console.error('[presence] initial snapshot failed:', err.message));
+
+    const setAway = (away) => {
+        const state = localSockets.get(id)?.get(socket.id);
+        if (!state || state.away === away) return;
+        state.away = away;
+        reconcile(id, { graceMs: AWAY_GRACE_MS });
+    };
+    socket.on('presence:away', () => setAway(true));
+    socket.on('presence:active', () => setAway(false));
+    socket.on('presence:focus', (payload) => {
+        const state = localSockets.get(id)?.get(socket.id);
+        if (state) state.focused = payload === true || payload?.focused === true;
+    });
 
     socket.on('presence:subscribe', async (payload, ack) => {
         try {
+            if (!maySubscribe(id)) {
+                if (typeof ack === 'function') ack({ statuses: {} });
+                return;
+            }
             let ids = Array.isArray(payload) ? payload : payload?.profileIds || [payload?.profileId];
             // { connects: true } also (re)watches all of this profile's connects.
-            if (id && payload?.connects) ids = [...(ids || []), ...(await connectIdsOf(id))];
-            const statuses = await subscribe(socket, ids);
+            if (payload?.connects) ids = [...(ids || []), ...(await connectIdsOf(id))];
+            const statuses = await subscribe(ids);
             if (typeof ack === 'function') ack({ statuses });
             else socket.emit('presence_snapshot', { statuses });
         } catch (err) {
@@ -259,12 +310,11 @@ function attachSocket(io, socket, profileId) {
         const ids = Array.isArray(payload) ? payload : payload?.profileIds;
         if (!Array.isArray(ids)) return;
         ids.forEach((pid) => {
-            if (String(pid) !== id) socket.leave(room(String(pid)));
+            if (watched.delete(pid)) socket.leave(room(pid));
         });
     });
 
     socket.on('disconnect', (reason) => {
-        if (!id) return;
         const sockets = localSockets.get(id);
         if (sockets) {
             sockets.delete(socket.id);
@@ -296,6 +346,7 @@ heartbeat.unref?.();
 module.exports = {
     attachSocket,
     getStatuses,
+    getStatusFor,
     statusFromProfile,
     isDbProfileOnline,
     isLocallyOnline,

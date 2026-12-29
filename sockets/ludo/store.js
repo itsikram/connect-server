@@ -29,7 +29,22 @@ const ready = () => {
   }
 };
 
-const isProfileId = (value) => Boolean(getDb()?.isValidId(String(value || "")));
+const isProfileId = (value) => {
+  const id = String(value || "");
+  const db = getDb();
+  return db ? db.isValidId(id) : /^[a-f0-9]{24}$/i.test(id);
+};
+
+// Who blocked whom (utils/blocks.js). Both throw while the database is away:
+// then nobody is invited or let in. Without any database (the page tests of
+// the website play against this host) there are no blocks.
+const hasBlocks = () => {
+  if (ready()) return true;
+  if (process.env.DATABASE_URL) throw new Error("no database");
+  return false;
+};
+const isBlockedBetween = async (a, b) => hasBlocks() && require("../../utils/blocks").isBlockedBetween(a, b);
+const blockedAround = async (id) => (hasBlocks() ? require("../../utils/blocks").blockedAround(id) : []);
 
 const shape = (row) => {
   if (!row) return null;
@@ -107,7 +122,7 @@ const loadProfiles = async (ids = []) => {
 const notifyInvite = async (io, { to, from, gameId, slotIndex, playerCount, reinvite, inviteId }) => {
   if (!ready() || !isProfileId(to)) return;
   try {
-    const { saveNotification } = require("../../controllers/notificationController");
+    const { announceInvite } = require("../rooms/invitation");
     const { prisma } = getDb();
     // One open invite per game in the bell: drop the previous one first.
     await prisma.notification.deleteMany({
@@ -117,30 +132,34 @@ const notifyInvite = async (io, { to, from, gameId, slotIndex, playerCount, rein
         data: { path: "$.gameId", equals: String(gameId) },
       },
     });
-    await saveNotification(io, {
-      receiverId: String(to),
-      title: "Ludo Invitation",
-      text: `${from?.name || "A connect"} invited you to play Ludo`,
-      icon: from?.avatar || null,
-      link: `/ludo-game/${encodeURIComponent(gameId)}`,
-      type: "ludo_invite",
-      pushTag: `ludo-invite-${gameId}`,
-      data: {
-        gameId: String(gameId),
-        slotIndex,
-        playerCount,
-        inviterId: from?.profileId ? String(from.profileId) : undefined,
-        inviterName: from?.name,
-        inviterAvatar: from?.avatar,
-        by: from?.profileId ? String(from.profileId) : undefined,
-        name: from?.name,
-        avatar: from?.avatar,
-        reinvite: Boolean(reinvite),
-        inviteId,
+    await announceInvite(io, {
+      game: "ludo",
+      title: "Ludo",
+      notification: {
+        receiverId: String(to),
+        title: "Ludo Invitation",
+        text: `${from?.name || "A connect"} invited you to play Ludo`,
+        icon: from?.avatar || null,
+        link: `/ludo-game/${encodeURIComponent(gameId)}`,
+        type: "ludo_invite",
+        pushTag: `ludo-invite-${gameId}`,
+        data: {
+          gameId: String(gameId),
+          slotIndex,
+          playerCount,
+          inviterId: from?.profileId ? String(from.profileId) : undefined,
+          inviterName: from?.name,
+          inviterAvatar: from?.avatar,
+          by: from?.profileId ? String(from.profileId) : undefined,
+          name: from?.name,
+          avatar: from?.avatar,
+          reinvite: Boolean(reinvite),
+          inviteId,
+        },
       },
     });
   } catch (_e) {
-    // The live socket invite already went out; the bell entry is a bonus.
+    // The live socket invite already went out; the rest is a bonus.
   }
 };
 
@@ -162,6 +181,8 @@ const clearInviteNotifications = async (profileId, gameId) => {
 module.exports = {
   ready,
   isProfileId,
+  isBlockedBetween,
+  blockedAround,
   loadGame,
   saveGame,
   deleteGame,

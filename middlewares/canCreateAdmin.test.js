@@ -31,14 +31,30 @@ const signedInAs = (role) => async (req, _res, next) => {
   next();
 };
 
-test("the first admin on an empty database can sign up and becomes the bootstrap admin", async () => {
-  const middleware = createCanCreateAdmin({
+const onEmptyDatabase = (setupKey) =>
+  createCanCreateAdmin({
     countAdmins: async () => 0,
     authenticate: () => assert.fail("no login is needed for the first admin"),
+    setupKey: () => setupKey,
   });
-  const { req, nextCalled } = await run(middleware);
-  assert.equal(nextCalled, true);
-  assert.equal(req.bootstrapAdmin, true);
+
+test("the first admin on an empty database needs the setup key and becomes the bootstrap admin", async () => {
+  for (const request of [{ body: { setupKey: " the-key " } }, { headers: { "x-admin-setup-key": "the-key" } }]) {
+    const { req, nextCalled } = await run(onEmptyDatabase("the-key"), request);
+    assert.equal(nextCalled, true);
+    assert.equal(req.bootstrapAdmin, true);
+  }
+});
+
+test("a stranger cannot become the first admin", async () => {
+  const requests = [{}, { body: { setupKey: "wrong" } }, { body: { setupKey: "" } }, { body: { setupKey: ["the-key"] } }, { body: { setupKey: { toString: 1 } } }];
+  for (const [key, request] of [...requests.map((request) => ["the-key", request]), ...requests.map((request) => [undefined, request]), ["", { body: { setupKey: "" } }]]) {
+    const { req, res, nextCalled } = await run(onEmptyDatabase(key), request);
+    assert.equal(nextCalled, false);
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.code, "setup_key_required");
+    assert.equal(req.bootstrapAdmin, undefined);
+  }
 });
 
 test("once an admin exists, only a signed-in superAdmin can create admins", async () => {

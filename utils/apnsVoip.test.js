@@ -100,7 +100,8 @@ stub('./ringtone', {
 stub('./connectSounds', { getMessageAlertConfig: async () => ({}), normalizeNotificationSoundId: (id) => id });
 stub('./messagePreview', { messagePreview: () => '' });
 stub('./pushImage', { resolvePushImageUrl: async () => null, lookupSenderImage: async () => null });
-stub('../sockets/presence', { isProfileFocused: () => false });
+let focused = false;
+stub('../sockets/presence', { isProfileFocused: () => focused });
 
 const apnsVoip = require('./apnsVoip');
 const { sendPushToProfile } = require('./pushNotifications');
@@ -277,6 +278,41 @@ test('incoming call without a key: as before, and the call push address is never
     assert.equal(real.requests.length + sandbox.requests.length, 0);
     assert.deepEqual(expoMessages.map((message) => message.to), [IPHONE]);
     assert.deepEqual(fcmSends.map((send) => send.tokens), [[ANDROID]]);
+});
+
+test('Connect open on another device: calls and missed calls still go out, other pushes do not', async () => {
+    unconfigure();
+    profile.deviceTokens = [ANDROID];
+    focused = true;
+    try {
+        await sendPushToProfile('p1', incomingCall);
+        // missed_call is what stops the ringing on a phone where Connect is closed.
+        await sendPushToProfile('p1', { title: 'Missed audio call', body: 'x', data: { type: 'missed_call', callerId: 'c1' } });
+        await sendPushToProfile('p1', { title: 'New like', body: 'x', data: { type: 'like' } });
+    } finally {
+        focused = false;
+    }
+    assert.deepEqual(fcmSends.map((send) => send.data.type), ['incoming_call', 'missed_call']);
+});
+
+test('answered on another device: every phone but that one, short-lived, silent on an iPhone', async () => {
+    unconfigure();
+    profile.deviceTokens = [ANDROID, 'other-phone-token', IPHONE];
+    await sendPushToProfile('p1', {
+        title: 'Call answered', body: 'Audio call from Cleo', exceptToken: ANDROID,
+        data: { type: 'missed_call', callHandled: 'answered', callerId: 'c1', channelName: 'c1-p1-9' },
+    });
+    assert.deepEqual(fcmSends.map((send) => send.tokens), [['other-phone-token']]);
+    const [send] = fcmSends;
+    assert.equal(send.notification, undefined, 'data only, so the app always gets it');
+    assert.equal(send.data.callHandled, 'answered');
+    assert.equal(send.data.title, 'Call answered');
+    assert.equal(send.android.ttl, 60000);
+    assert.deepEqual(send.apns.payload, { aps: { 'content-available': 1 } });
+    assert.equal(expoMessages.length, 1);
+    assert.equal(expoMessages[0].to, IPHONE);
+    assert.equal(expoMessages[0].title, undefined);
+    assert.equal(expoMessages[0].sound, undefined);
 });
 
 test('other pushes never use the call push address', async () => {

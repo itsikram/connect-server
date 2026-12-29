@@ -1,5 +1,6 @@
 const { prisma, jsonArray } = require("../utils/db");
 const ludoSocket = require("../sockets/ludoSocket");
+const { gameIdOf } = require("../sockets/ludo/guard");
 
 const PROFILE_CARD = { id: true, _id: true, fullName: true, profilePic: true, coverPic: true };
 
@@ -37,7 +38,7 @@ exports.saveGameState = async (req, res) =>
 // Get game state by gameId
 exports.getGameState = async (req, res, next) => {
   try {
-    const { gameId } = req.query;
+    const gameId = gameIdOf(req.query?.gameId);
 
     if (!gameId) {
       return res.status(400).json({
@@ -46,15 +47,17 @@ exports.getGameState = async (req, res, next) => {
       });
     }
 
-    const game = await prisma.ludoGame.findUnique({ where: { gameId: String(gameId) } });
-    if (game) await populateGames([game]);
+    const game = await prisma.ludoGame.findUnique({ where: { gameId } });
 
-    if (!game) {
+    // MySQL finds the row for an id in other letter case too.
+    if (!game || game.gameId !== gameId) {
       return res.status(404).json({
         success: false,
         message: "Game not found",
       });
     }
+
+    await populateGames([game]);
 
     return res.status(200).json({
       success: true,
@@ -65,7 +68,6 @@ exports.getGameState = async (req, res, next) => {
     return res.status(500).json({
       success: false,
       message: "Internal server error",
-      error: error.message,
     });
   }
 };
@@ -106,7 +108,6 @@ exports.getUserGames = async (req, res, next) => {
     return res.status(500).json({
       success: false,
       message: "Internal server error",
-      error: error.message,
     });
   }
 };
@@ -122,7 +123,7 @@ const leaveThroughHost = async (gameId, profileId) => {
 
 exports.leaveGame = async (req, res) => {
   try {
-    const { gameId } = req.body || {};
+    const gameId = gameIdOf(req.body?.gameId);
     const profileId = req.profile?._id;
 
     if (!gameId) {
@@ -151,7 +152,6 @@ exports.leaveGame = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Internal server error",
-      error: error.message,
     });
   }
 };
@@ -159,7 +159,7 @@ exports.leaveGame = async (req, res) => {
 // Delete game (only host can delete)
 exports.deleteGame = async (req, res) => {
   try {
-    const { gameId } = req.body || req.query;
+    const gameId = gameIdOf(req.body?.gameId ?? req.query?.gameId);
     const profileId = req.profile?._id;
 
     if (!gameId) {
@@ -176,9 +176,9 @@ exports.deleteGame = async (req, res) => {
       });
     }
 
-    const game = await prisma.ludoGame.findUnique({ where: { gameId: String(gameId) } });
+    const game = await prisma.ludoGame.findUnique({ where: { gameId } });
 
-    if (!game) {
+    if (!game || game.gameId !== gameId) {
       return res.status(404).json({
         success: false,
         message: "Game not found",
@@ -194,7 +194,7 @@ exports.deleteGame = async (req, res) => {
     }
 
     await leaveThroughHost(gameId, profileId);
-    await prisma.ludoGame.deleteMany({ where: { gameId: String(gameId) } });
+    await prisma.ludoGame.deleteMany({ where: { gameId } });
 
     return res.status(200).json({
       success: true,
@@ -205,7 +205,6 @@ exports.deleteGame = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Internal server error",
-      error: error.message,
     });
   }
 };
@@ -233,7 +232,6 @@ exports.cleanupOldGames = async (req, res, next) => {
     return res.status(500).json({
       success: false,
       message: "Internal server error",
-      error: error.message,
     });
   }
 };

@@ -3,7 +3,7 @@
 // are now the ProfileConnect, ConnectRequest, Follow and Block tables. These
 // helpers rebuild the old array shape (plus the followersCount /
 // followingCount virtuals) so API responses stay the same.
-const { prisma, populated, pluck, isValidId } = require("./db");
+const { prisma, populated, pluck, isValidId, toId } = require("./db");
 
 const PRIVATE_OMIT = { deviceTokens: true, browserIds: true, webPushSubscriptions: true };
 
@@ -64,6 +64,61 @@ function shapeProfile(row) {
   return row;
 }
 
+// What somebody else may see of a profile. A list of what is allowed, never of
+// what is left out: the row also holds who asked to connect, who is blocked and
+// push addresses, and new columns must stay private. "Lives in", "From", work
+// and schools are shown on the profile page of everybody.
+const OTHERS_SEE = [
+  "username", "nickname", "fullName", "displayName", "banglaName", "profilePic", "coverPic", "bio",
+  "isOfficial", "isVerified", "isActive", "lastActive", "createdAt",
+  "workPlaces", "schools", "presentAddress", "permanentAddress",
+  "connects", "following", "followers", "followersCount", "followingCount",
+];
+// The last mood is shown in a chat with a friend.
+const CONNECTS_SEE = ["lastEmotion", "lastEmotionText", "lastEmotionEmoji", "lastEmotionConfidence", "lastEmotionQuality"];
+// Of the above, what is left for somebody this person has blocked.
+const BLOCKED_SEE = [
+  "username", "nickname", "fullName", "displayName", "banglaName", "profilePic", "coverPic", "bio",
+  "isOfficial", "isVerified", "createdAt", "connects", "following", "followers",
+];
+
+/**
+ * The profile as `viewerId` may see it: complete when it is their own, which the
+ * loaded row decides and never the id or name in the request. Of the requests
+ * and blocks others only see their own: the clients look there whether "I have
+ * asked" or "I am blocked". Takes a row from shapeProfile(). A position is
+ * added afterwards by utils/locationPrivacy.js.
+ */
+function forViewer(row, viewerId) {
+  if (!row || typeof row !== "object") return row;
+  const me = toId(viewerId);
+  const owner = toId(row);
+  if (me && owner === me) return row;
+
+  const onlyMe = (list) => (Array.isArray(list) ? list.filter((item) => me && toId(item) === me) : []);
+  const blockedMe = onlyMe(row.blockedUsers).length > 0;
+  const allowed = blockedMe ? BLOCKED_SEE : [...OTHERS_SEE, ...(onlyMe(row.connects).length ? CONNECTS_SEE : [])];
+
+  const seen = { id: owner, _id: owner };
+  for (const key of allowed) if (row[key] !== undefined) seen[key] = row[key];
+  if (row.user && typeof row.user === "object") {
+    const { id, firstName, surname } = row.user;
+    seen.user = { id, _id: id, firstName, surname };
+  } else if (row.user !== undefined) {
+    seen.user = row.user;
+  }
+  if (Array.isArray(row.connectReqs)) seen.connectReqs = onlyMe(row.connectReqs);
+  if (Array.isArray(row.blockedUsers)) seen.blockedUsers = onlyMe(row.blockedUsers);
+  if (blockedMe) {
+    for (const key of ["connects", "following", "followers"]) if (seen[key]) seen[key] = onlyMe(seen[key]);
+    seen.followersCount = seen.followers?.length || 0;
+    seen.followingCount = seen.following?.length || 0;
+    seen.isActive = false;
+    seen.lastActive = null;
+  }
+  return seen;
+}
+
 /** Profile lookup by id or username, the way the old Profile.findOne(query) did. */
 const profileWhere = (profileIdOrUsername) =>
   isValidId(profileIdOrUsername)
@@ -109,6 +164,7 @@ module.exports = {
   LISTED_CONNECTS,
   GRAPH_INCLUDE,
   shapeProfile,
+  forViewer,
   profileWhere,
   findProfileWithGraph,
   graphIds,

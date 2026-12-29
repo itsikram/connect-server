@@ -36,9 +36,10 @@ const startAiAutoPostWorker = () => {
       });
       if (!claimed.count) return;
       const today = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const count = await prisma.aIGeneratedPost.count({ where: { generatedAt: { gte: today }, status: { not: "failed" } } });
+      // Only scheduled posts count: drafts the admin makes by hand do not use up the day
+      const count = await prisma.aIGeneratedPost.count({ where: { scheduledFor: { gte: today }, status: { not: "failed" } } });
       if (count >= config.postsPerDay) return;
-      await generateAutoPost({ config, publish: config.autoPublish });
+      await generateAutoPost({ config, publish: config.autoPublish, scheduledFor: windowStart });
     } catch (error) {
       console.error("[ai-auto-post] scheduled generation failed:", error?.message || error);
     } finally { running = false; }

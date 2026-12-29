@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { contentText, contentHash, mediaUrlFor } = require('./aiCategorizationService');
+const axios = require('axios');
+const { categorizeContent, contentText, contentHash, mediaUrlFor } = require('./aiCategorizationService');
 
 test('contentText combines supported post and watch fields', () => {
     const text = contentText({ caption: 'Fitness tips', feeling: 'motivated', location: 'Dhaka' }, 'watch');
@@ -25,4 +26,24 @@ test('media URLs change the categorization hash', () => {
 test('mediaUrlFor selects post images and watch thumbnails', () => {
     assert.equal(mediaUrlFor({ photos: 'https://example.com/post.jpg' }, 'post'), 'https://example.com/post.jpg');
     assert.equal(mediaUrlFor({ thumbnail: 'https://example.com/thumb.jpg', videoUrl: 'https://example.com/video.mp4' }, 'watch'), 'https://example.com/thumb.jpg');
+});
+
+test('a picture that is not in this app\'s storage is never opened', async () => {
+    const asked = [];
+    const original = axios.get;
+    axios.get = async (url) => { asked.push(url); throw new Error('connect ECONNREFUSED 10.1.2.3:80'); };
+    try {
+        for (const photos of ['http://127.0.0.1:3306/a.jpg', 'http://10.1.2.3/', 'https://evil.example/a.jpg', 'https://evil.example/res.cloudinary.com/a.jpg']) {
+            const result = await categorizeContent({ content: { photos }, kind: 'post' });
+            assert.equal(result.error || null, null, photos);
+        }
+        assert.deepEqual(asked, []);
+
+        // Our own is opened, and why that failed stays on this server.
+        const result = await categorizeContent({ content: { photos: 'https://res.cloudinary.com/demo/image/upload/a.jpg' }, kind: 'post' });
+        assert.equal(asked.length, 1);
+        assert.doesNotMatch(JSON.stringify(result), /10\.1\.2\.3|ECONNREFUSED/);
+    } finally {
+        axios.get = original;
+    }
 });

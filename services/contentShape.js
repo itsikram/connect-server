@@ -4,22 +4,27 @@
 // shape (reacts: [{ _id, profile, type }], shares: [profileId], comments: [...],
 // aiMetadata: {...}) that the web and Expo clients read.
 const { Prisma } = require('@prisma/client')
-const { prisma, populated, pluck, jsonArray, jsonObject, toId } = require('../utils/db')
+const { prisma, populated, pluck, jsonArray, jsonObject, isValidId, toId, sameId } = require('../utils/db')
 const cache = require('../utils/cache')
 const { LISTED_CONNECTS } = require('../utils/profileGraph')
 const { normalizeVisibility, RESTRICTED_VALUES } = require('../utils/settingVisibility')
+const { blockedAround } = require('../utils/blocks')
 
-// Never send these when a user row is populated onto a profile.
-const USER_OMIT = { password: true, resetPasswordToken: true, resetPasswordExpire: true }
+// What anyone may see of a post's, video's or story's author. A list of what is
+// allowed, never of what is left out: the rows also hold e-mail, birth date,
+// addresses, coin balances and push tokens, and new columns must stay private.
+const AUTHOR_FIELDS = [
+    'fullName', 'displayName', 'username', 'nickname', 'banglaName', 'profilePic', 'coverPic', 'bio',
+    'isOfficial', 'isVerified', 'isActive', 'lastActive',
+]
+const AUTHOR_USER_FIELDS = ['firstName', 'surname']
 
 const select = (...fields) => Object.fromEntries(['id', ...fields].map((field) => [field, true]))
 
-/** Profile include: full profile (+ user) or a select list (+ user select list). */
-const profileArgs = (profileFields, userFields) => {
-    const userDoc = userFields ? { select: select(...userFields) } : { omit: USER_OMIT }
-    if (!profileFields) return { include: { userDoc } }
-    return { select: { ...select(...profileFields), user: true, userDoc } }
-}
+/** Author select: the public fields, or the given profile (+ user) field lists. */
+const profileArgs = (profileFields = AUTHOR_FIELDS, userFields = AUTHOR_USER_FIELDS) => ({
+    select: { ...select(...profileFields), user: true, userDoc: { select: select(...userFields) } },
+})
 
 const shapeProfile = (profile) => {
     if (!profile) return profile
@@ -119,6 +124,12 @@ const AI_FIELDS = {
     aiError: 'error',
 }
 
+// Everybody who reads a post gets its aiMetadata, so what went wrong is told in
+// these fixed words only. Older rows hold the raw error, with the addresses the
+// server tried to reach.
+const AI_PROBLEMS = /^(?:Media unavailable|AI provider (?:authentication failed|request failed with status \d{3}|is not available))/
+const aiProblem = (text) => AI_PROBLEMS.exec(String(text))?.[0] || 'Categorization failed'
+
 /** Move the flattened ai* columns back into an `aiMetadata` object. */
 const withAiMetadata = (row) => {
     if (!row || !Object.keys(AI_FIELDS).some((key) => key in row)) return row
@@ -133,6 +144,7 @@ const withAiMetadata = (row) => {
     meta.categories = jsonArray(meta.categories)
     meta.contentSafetyFlags = jsonArray(meta.contentSafetyFlags)
     if (!Array.isArray(meta.embedding)) delete meta.embedding
+    if (meta.error) meta.error = aiProblem(meta.error)
     row.aiMetadata = meta
     return row
 }
@@ -237,16 +249,19 @@ const authorsHiddenFrom = async (viewerId, viewerConnects = []) => {
 /**
  * Connect / blocked / hidden-author id lists for a viewer (req.profile may be a
  * Mongoose doc or a Prisma row); pass nothing for a signed-out visitor.
+ * `blocked` holds both directions: people the viewer blocked and people who
+ * blocked the viewer.
  */
 const audienceLists = async (profile) => {
     const id = toId(profile)
     const listOf = (value) => (Array.isArray(value) ? value.map((item) => toId(item?.connect ?? item?.blocked ?? item)).filter(Boolean) : null)
     let connects = listOf(profile?.connects)
-    let blocked = listOf(profile?.blockedUsers)
+    const mine = listOf(profile?.blockedUsers)
+    const others = listOf(profile?.blockedBy) // set by isAuth
     if (!connects && id) connects = pluck(await prisma.profileConnect.findMany({ where: { profile: id, ...LISTED_CONNECTS }, select: { connect: true } }), 'connect')
-    if (!blocked && id) blocked = pluck(await prisma.block.findMany({ where: { profile: id }, select: { blocked: true } }), 'blocked')
+    const blocked = mine && others ? [...new Set([...mine, ...others])] : await blockedAround(id)
     connects = connects || []
-    return { connects, blocked: blocked || [], hidden: await authorsHiddenFrom(id, connects) }
+    return { connects, blocked, hidden: await authorsHiddenFrom(id, connects) }
 }
 
 const notByAuthors = (ids) => (ids.length ? [{ OR: [{ author: null }, { author: { notIn: ids } }] }] : [])
@@ -269,14 +284,106 @@ const publicWhere = ({ blocked = [], hidden = [] } = {}) => ({
     ],
 })
 
-/** Collect a parent's comments and their replies (for delete + Cloudinary cleanup). */
+/**
+ * Prisma where: the posts, videos or stories this viewer may open. Their own
+ * always; without a viewer (signed out) only what is public. Pass `lists` when
+ * audienceLists(viewer) is at hand already.
+ */
+const visibleWhere = async (viewer, lists) => {
+    const viewerId = toId(viewer)
+    if (!viewerId) return publicWhere(lists || await audienceLists())
+    return { OR: [{ author: viewerId }, audienceWhere(viewerId, lists || await audienceLists(viewer))] }
+}
+
+/**
+ * May this viewer open the post / watch / story with this id? Every endpoint
+ * that reads, shares, reacts to or comments on one by id has to ask.
+ */
+const canOpen = async (kind, id, viewer) => {
+    if (!id || typeof id !== 'string') return false
+    return Boolean(await prisma[kind].findFirst({ where: { AND: [{ id }, await visibleWhere(viewer)] }, select: { id: true } }))
+}
+
+/**
+ * The comment, when the post, video or story it hangs on is open to this
+ * person. Otherwise null, as if there were no such comment.
+ */
+const openComment = async (id, viewer) => {
+    const comment = id && typeof id === 'string' ? await prisma.comment.findUnique({ where: { id } }) : null
+    const kind = comment && ['post', 'watch', 'story'].find((name) => comment[name])
+    return kind && await canOpen(kind, comment[kind], viewer) ? comment : null
+}
+
+/** The same for a reply: it belongs to the comment it answers. */
+const openReply = async (id, viewer) => {
+    const reply = id && typeof id === 'string' ? await prisma.cmntReply.findUnique({ where: { id } }) : null
+    return reply && await openComment(reply.parent, viewer) ? reply : null
+}
+
+// What a TEXT column holds. Even a very long post is a tenth of it.
+const MAX_TEXT_BYTES = 65535
+const TOO_LONG = 'This text is too long. Please make it shorter.'
+
+/** A caption, comment or place that fits its column; anything else is refused before it is searched for tags. */
+const isStorableText = (value) =>
+    value === undefined || value === null || (typeof value === 'string' && Buffer.byteLength(value) <= MAX_TEXT_BYTES)
+
+const NO_PICTURES = { photos: null, gallery: [] }
+
+/**
+ * A share shows the original post and carries a copy of its pictures. Leaves
+ * both out of the shaped `posts` where the original is not open to the viewer
+ * (made private, limited or blocked after it was shared). `where` comes from
+ * visibleWhere(viewer). Shares of your own posts stay: you chose who sees them.
+ * A deleted original is no longer there to hide, those shares stay as they are.
+ */
+const hideClosedParents = async (posts, where) => {
+    const videoOf = (post) => (post?.type === 'shareWatch' && isValidId(post.location) ? String(post.location) : null)
+    const idsOf = (pick) => [...new Set(posts.flatMap((post) => [pick(post), pick(post?.parentPost)]).filter(Boolean))]
+    /** (shared id, sharer) -> is the original there but closed? */
+    const closedIn = async (model, ids) => {
+        if (!ids.length) return () => false
+        const [all, open] = await Promise.all([
+            model.findMany({ where: { id: { in: ids } }, select: { id: true, author: true } }),
+            model.findMany({ where: { AND: [{ id: { in: ids } }, where] }, select: { id: true } }),
+        ])
+        const authors = new Map(all.map((row) => [row.id, row.author]))
+        for (const row of open) authors.delete(row.id)
+        return (id, sharer) => authors.has(id) && !sameId(sharer, authors.get(id))
+    }
+    const [postClosed, videoClosed] = await Promise.all([
+        closedIn(prisma.post, idsOf((post) => toId(post?.parentPost))),
+        closedIn(prisma.watch, idsOf(videoOf)),
+    ])
+    const closed = (post) => postClosed(toId(post.parentPost), post.author) || videoClosed(videoOf(post), post.author)
+
+    return posts.map((post) => {
+        if (!post) return post
+        if (closed(post)) return { ...post, ...NO_PICTURES, parentPost: null }
+        // A share of a share: the pictures were copied along
+        const parent = post.parentPost
+        if (parent && typeof parent === 'object' && closed(parent)) {
+            return { ...post, ...NO_PICTURES, parentPost: { ...parent, ...NO_PICTURES } }
+        }
+        return post
+    })
+}
+
+// What deleteCloudinaryResources needs to know of a comment or reply: each file
+// belongs to whoever wrote that comment, not to the author of the post.
+const COMMENT_FILE = { attachment: true, author: true, createdAt: true }
+const commentFiles = (rows) => rows
+    .filter((row) => row.attachment)
+    .map((row) => ({ url: row.attachment, owner: row.author, since: row.createdAt }))
+
+/** Collect a parent's comments and their replies (for delete + file cleanup). */
 const deleteCommentsWhere = async (where) => {
-    const comments = await prisma.comment.findMany({ where, select: { id: true, attachment: true } })
+    const comments = await prisma.comment.findMany({ where, select: { id: true, ...COMMENT_FILE } })
     const commentIds = comments.map((comment) => comment.id)
     const replies = commentIds.length
-        ? await prisma.cmntReply.findMany({ where: { parent: { in: commentIds } }, select: { attachment: true } })
+        ? await prisma.cmntReply.findMany({ where: { parent: { in: commentIds } }, select: COMMENT_FILE })
         : []
-    return { comments, replies, commentIds }
+    return { comments, replies, commentIds, attachments: commentFiles([...comments, ...replies]) }
 }
 
 /**
@@ -311,7 +418,6 @@ const removeContent = async (kind, id) => {
 
 module.exports = {
     removeContent,
-    USER_OMIT,
     profileArgs,
     shapeProfile,
     COMMENT_AUTHOR,
@@ -329,5 +435,14 @@ module.exports = {
     audienceLists,
     audienceWhere,
     publicWhere,
+    visibleWhere,
+    canOpen,
+    openComment,
+    openReply,
+    hideClosedParents,
+    TOO_LONG,
+    isStorableText,
+    COMMENT_FILE,
+    commentFiles,
     deleteCommentsWhere,
 }

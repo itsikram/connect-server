@@ -321,8 +321,26 @@ const loadTaste = (profile, prefs) =>
 
 const forgetTaste = (profileId) => cache.remove(tasteKey(String(profileId)));
 
-/** Reports from this many people push a post down for everyone. */
-const REPORTS_TO_DEMOTE = 3;
+/**
+ * Reports push a post down for everyone when this many different people sent
+ * one, counting only accounts that existed for a month by then. A handful of
+ * accounts made for it, or a group of friends, cannot bury somebody's post.
+ */
+const REPORTS_TO_DEMOTE = 8;
+const REPORTER_AGE_MS = 30 * DAY_MS;
+
+/** The posts that enough people reported. `reporters`: Map(post -> Map(person -> when)). */
+const demotedBy = async (reporters) => {
+    const many = [...reporters].filter(([, who]) => who.size >= REPORTS_TO_DEMOTE);
+    if (!many.length) return new Set();
+    const people = [...new Set(many.flatMap(([, who]) => [...who.keys()]))];
+    const joined = new Map(
+        (await prisma.profile.findMany({ where: { id: { in: people } }, select: { id: true, createdAt: true } }))
+            .map((row) => [String(row.id), new Date(row.createdAt).getTime()]),
+    );
+    const isOld = ([person, when]) => when - joined.get(person) >= REPORTER_AGE_MS;
+    return new Set(many.filter(([, who]) => [...who].filter(isOld).length >= REPORTS_TO_DEMOTE).map(([post]) => post));
+};
 
 /**
  * Signals for the posts on offer. Returns the Maps and Sets ranker.scorePost
@@ -350,7 +368,7 @@ const loadSignals = async ({ profileId, posts, connects = [], taste }) => {
         prisma.postViewer.findMany({ where: { profile: me, post: { in: ids } }, select: { post: true, createdAt: true } }),
         prisma.postReact.findMany({ where: { post: { in: ids }, profile: { in: us } }, select: { post: true, profile: true } }),
         prisma.comment.findMany({ where: { post: { in: ids }, author: { in: us } }, select: { post: true, author: true, createdAt: true } }),
-        prisma.report.findMany({ where: { type: 'post', status: 'open', targetPost: { in: ids } }, select: { targetPost: true, reportedBy: true } }),
+        prisma.report.findMany({ where: { type: 'post', status: 'open', targetPost: { in: ids } }, select: { targetPost: true, reportedBy: true, createdAt: true } }),
         circle.length && strangers.length
             ? prisma.profileConnect.groupBy({ by: ['profile'], where: { profile: { in: strangers }, connect: { in: circle } }, _count: { _all: true } })
             : [],
@@ -393,10 +411,10 @@ const loadSignals = async ({ profileId, posts, connects = [], taste }) => {
     const mine = new Set();
     for (const row of reports) {
         if (String(row.reportedBy) === me) mine.add(row.targetPost);
-        if (!reporters.has(row.targetPost)) reporters.set(row.targetPost, new Set());
-        reporters.get(row.targetPost).add(row.reportedBy);
+        if (!reporters.has(row.targetPost)) reporters.set(row.targetPost, new Map());
+        reporters.get(row.targetPost).set(String(row.reportedBy), new Date(row.createdAt).getTime());
     }
-    const reported = new Set([...reporters].filter(([, who]) => who.size >= REPORTS_TO_DEMOTE).map(([post]) => post));
+    const reported = await demotedBy(reporters);
 
     const profileMatch = new Map();
     for (const row of authorRows) {

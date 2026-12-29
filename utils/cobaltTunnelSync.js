@@ -53,14 +53,6 @@ const applyCobaltUrl = (rawUrl, source = "remote") => {
   state.updatedAt = new Date().toISOString();
   process.env.COBALT_API_URL = nextUrl;
 
-  if (changed && global.io) {
-    global.io.emit("youtube-cobalt-url", {
-      url: nextUrl,
-      source,
-      updatedAt: state.updatedAt,
-    });
-  }
-
   return {
     ok: true,
     url: nextUrl,

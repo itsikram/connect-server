@@ -152,6 +152,41 @@ test("one frame in flight per socket; extra frames are skipped, not queued", asy
   }
 });
 
+test("one person has two frames at the face service at most, however many sockets they open", async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const { calls, fetchImpl } = fakeFaceApi(async () => { await held; return { data: { label: "happy" } }; });
+  const server = await startServer(fetchImpl);
+  const token = issueExpressionToken("busy-person");
+  const sockets = [];
+  for (let i = 0; i < 4; i += 1) sockets.push(await connect(server.url, token));
+  const other = await connect(server.url, issueExpressionToken("somebody-else"));
+  try {
+    const frame = { image: "data:image/jpeg;base64,AAAA" };
+    const names = ["expression_update", "expression_skipped", "expression_error"];
+    const seen = [];
+    const answers = sockets.map((socket) => nextEvent(socket, names).then(({ name }) => seen.push(name)));
+    sockets.forEach((socket) => socket.emit("frame", frame));
+    for (let i = 0; i < 100 && seen.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(seen, ["expression_skipped", "expression_skipped"]);
+    // Somebody else is served all the same.
+    const theirs = nextEvent(other, names);
+    other.emit("frame", frame);
+    release();
+    assert.equal((await theirs).name, "expression_update");
+    await Promise.all(answers);
+    assert.deepEqual(seen.slice(2), ["expression_update", "expression_update"]);
+    assert.equal(calls.length, 3);
+    // Their places are free again.
+    const again = nextEvent(sockets[3], names);
+    sockets[3].emit("frame", frame);
+    assert.equal((await again).name, "expression_update");
+  } finally {
+    [...sockets, other].forEach((socket) => socket.close());
+    await server.close();
+  }
+});
+
 test("bad frames and face service failures become expression_error", async () => {
   let status = 401;
   const { fetchImpl } = fakeFaceApi(() => ({ status, data: { message: "face service authorization required" } }));
@@ -230,6 +265,9 @@ test("status check reports reachability and whether the key is accepted", async 
     { reachable: true, authorized: true },
   );
   assert.deepEqual(ok.calls[0].body, { sessionId: "status-check", end: true });
+  // Anybody can ask: everyone within half a minute gets the same answer.
+  await Promise.all([checkFaceApi(ok.fetchImpl), checkFaceApi(ok.fetchImpl)]);
+  assert.equal(ok.calls.length, 1);
   const wrongKey = fakeFaceApi(() => ({ status: 401 }));
   assert.equal((await checkFaceApi(wrongKey.fetchImpl)).authorized, false);
   const down = fakeFaceApi(() => { throw new Error("down"); });

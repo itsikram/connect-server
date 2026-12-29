@@ -1,6 +1,6 @@
 const Router = require('express').Router()
 const isAuth = require('../middlewares/isAuth')
-const {addMessageReact,removeMessageReact,getMedia,getChatList,getChatHistory,getOldMessages,sendMessage,getNewMessages,getNewMessagesCount,getMessageReactions,markMessageAsSeen,markAllMessagesAsSeen,deleteMessage,editMessage,deleteConversation,sendBump,openSecureMessage} = require('../controllers/messageController')
+const {addMessageReact,removeMessageReact,getMedia,getChatList,getChatHistory,getOldMessages,sendMessage,getNewMessages,getNewMessagesCount,getMessageReactions,markMessageAsSeen,markAllMessagesAsSeen,deleteMessage,editMessage,deleteConversation,sendBump,openSecureMessage,finishSecureMessage,keepSecureMessage,unlockSecureMessage} = require('../controllers/messageController')
 const uploadAttachment = require('../middlewares/photosUpload')
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
 
@@ -31,6 +31,9 @@ Router.post('/edit',isAuth,editMessage);
 Router.post('/deleteConversation',isAuth,deleteConversation);
 Router.post('/bump',isAuth,sendBump);
 Router.post('/secure/open',isAuth,openSecureMessage);
+Router.post('/secure/finish',isAuth,finishSecureMessage);
+Router.post('/secure/keep',isAuth,keepSecureMessage);
+Router.post('/secure/unlock',isAuth,unlockSecureMessage);
 
 
 module.exports = Router;

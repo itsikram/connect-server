@@ -10,6 +10,7 @@ const generateAndUploadThumbnail = require("../utils/generateThumbnail");
 const {
   isYtDlpAvailable,
   downloadWithYtDlp,
+  cleanupPartial,
   getBundledYtDlpPath,
   isBotBlockError,
   formatBotBlockError,
@@ -18,6 +19,9 @@ const {
 } = require("./ytDlpRunner");
 const { downloadViaCobalt } = require("./ytCobaltFallback");
 const { getCobaltUrl } = require("../utils/cobaltTunnelSync");
+const { youtubeVideoId } = require("../utils/youtubeLink");
+const { createCounter, createLimit } = require("../utils/limits");
+const { tell, openOffered, saveStream } = require("./downloadFile");
 
 const DOWNLOAD_DIR = path.join(require("os").tmpdir(), "connect-yt-downloads");
 const JOB_PROGRESS = new Map();
@@ -47,6 +51,53 @@ const releaseDownloadSlot = () => {
     ytDownloadActive += 1;
     next();
   }
+};
+
+// Everybody shares the two places and the storage. The website and the app
+// fetch one video after the other, so nobody has three jobs open by accident.
+const MAX_OPEN_JOBS = 3;
+const MAX_WAITING_JOBS = 50;
+const HOUR_MS = 60 * 60 * 1000;
+const MAX_BYTES_A_DAY = 5 * 1024 * 1024 * 1024;
+const openJobs = new Map(); // profile id -> jobs that have not ended
+const takeJob = createLimit({ windowMs: HOUR_MS, max: 60 });
+const savedBytes = createCounter({ windowMs: 24 * HOUR_MS });
+
+const refuse = (message) => Object.assign(tell(message), { status: 429 });
+
+/** Counts a new job of this person, or throws what to tell them. */
+const beginJob = (profileId) => {
+  const me = String(profileId);
+  if ((openJobs.get(me) || 0) >= MAX_OPEN_JOBS) throw refuse("Please wait until your other downloads have finished.");
+  if (ytDownloadWaiters.length >= MAX_WAITING_JOBS) throw refuse("Too many people are downloading right now. Please try again later.");
+  if ((savedBytes.read(me)?.count || 0) >= MAX_BYTES_A_DAY) throw refuse("You have downloaded a lot today. Please go on tomorrow.");
+  if (!takeJob(me)) throw refuse("That is a lot of downloads. Please go on in an hour.");
+  openJobs.set(me, (openJobs.get(me) || 0) + 1);
+};
+
+/** The job of `beginJob` is over, however it ended. */
+const endJob = (profileId, progressId) => {
+  const me = String(profileId);
+  const left = (openJobs.get(me) || 0) - 1;
+  if (left > 0) openJobs.set(me, left);
+  else openJobs.delete(me);
+  cleanupPartial(DOWNLOAD_DIR, progressId);
+  // A phone may sleep for hours before it asks how it went
+  setTimeout(() => JOB_PROGRESS.delete(progressId), 24 * HOUR_MS).unref();
+};
+
+/**
+ * What the person sees when a download failed. Any text not written for them
+ * stays in the log: it names our own machines and settings.
+ */
+const failureText = (error) => {
+  if (error?.forPerson) return error.message;
+  const text = String(error?.message || "");
+  if (/sign in to confirm your age|age.restricted/i.test(text)) return "This video has an age limit, so it can't be saved.";
+  if (/private video|members.only/i.test(text)) return "This video is private.";
+  if (/video unavailable|not available in your country|has been removed|video\.unavailable/i.test(text)) return "This video is not available.";
+  if (isBotBlockError(text)) return "YouTube doesn't let our server load this video right now. Please try again later.";
+  return "Download failed. Please try again in a moment.";
 };
 
 if (!fs.existsSync(DOWNLOAD_DIR)) {
@@ -188,49 +239,21 @@ const shouldUseYtdlCore = () => {
   return true;
 };
 
-const isValidYouTubeUrl = (url) =>
-  ytdl.validateURL(url) ||
-  url.includes("youtube.com") ||
-  url.includes("youtu.be");
-
-const extractYouTubeVideoId = (url) => {
-  const match = String(url || "").match(
-    /(?:youtube\.com\/(?:watch\?.*v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/,
-  );
-  return match ? match[1] : null;
-};
-
 const downloadToFileYtdlCore = (info, format, filePath, agent, onProgress) =>
-  new Promise((resolve, reject) => {
-    const stream = ytdl.downloadFromInfo(info, {
-      format,
-      agent: agent || undefined,
-    });
-    const writeStream = fs.createWriteStream(filePath);
-    let downloaded = 0;
-
-    stream.on("data", (chunk) => {
-      downloaded += chunk.length;
-      if (typeof onProgress === "function") {
-        onProgress(downloaded);
-      }
-    });
-
-    stream.on("error", reject);
-    writeStream.on("error", reject);
-    writeStream.on("finish", resolve);
-    stream.pipe(writeStream);
-  });
+  saveStream(ytdl.downloadFromInfo(info, { format, agent: agent || undefined }), filePath, { onBytes: onProgress });
 
 // Google Drive when Drive storage is on; Cloudinary only as the fallback
-const uploadDownloadedMedia = (filePath, folder = "yt-downloads", audioOnly = false, baseUrl = null) =>
-  storeMedia({
+const uploadDownloadedMedia = (filePath, folder = "yt-downloads", audioOnly = false, baseUrl = null, owner = null) => {
+  if (owner) savedBytes.add(String(owner), fs.statSync(filePath).size);
+  return storeMedia({
     filePath,
     baseUrl,
+    owner,
     folder,
     kind: audioOnly ? "audio" : "video",
     mimeType: audioOnly ? undefined : "video/mp4",
   });
+};
 
 const createWatchFromVideo = async (videoUrl, caption, profileId, youtubeId, fallbackCaption = "YouTube Video") => {
   // caption is a TEXT column; Facebook captions run longer than YouTube titles.
@@ -240,7 +263,7 @@ const createWatchFromVideo = async (videoUrl, caption, profileId, youtubeId, fal
       .slice(0, 5000) || fallbackCaption;
   let thumbnail = "";
   try {
-    const result = await generateAndUploadThumbnail(videoUrl);
+    const result = await generateAndUploadThumbnail(videoUrl, { owner: profileId });
     thumbnail = result?.secure_url || "";
   } catch (err) {
     console.warn("Watch thumbnail generation failed:", err.message);
@@ -445,16 +468,14 @@ const downloadViaLiveYtServer = async ({ progressId, url, height, audioOnly }) =
 
   report(82, "transferring");
   fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-  const ext = path.extname(new URL(remote.file_url).pathname) || (audioOnly ? ".mp3" : ".mp4");
+  const ext = path.extname(new URL(remote.file_url).pathname).match(/^\.\w{1,5}$/)?.[0] || (audioOnly ? ".mp3" : ".mp4");
   const filePath = path.join(DOWNLOAD_DIR, `${progressId}_live${ext}`);
-  const fileRes = await axios.get(remote.file_url, { responseType: "stream", timeout: 0 });
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(filePath);
-    fileRes.data.on("error", reject);
-    out.on("error", reject);
-    out.on("finish", resolve);
-    fileRes.data.pipe(out);
-  });
+  const fileRes = await openOffered(remote.file_url, base);
+  if (fileRes.status >= 400) {
+    fileRes.data.destroy();
+    throw new Error(`Live YouTube server answered HTTP ${fileRes.status} for the finished file`);
+  }
+  await saveStream(fileRes.data, filePath);
 
   const title = String(remote.filename || "")
     .replace(/\.[a-z0-9]+$/i, "")
@@ -502,6 +523,7 @@ const downloadVideo = async ({ progressId, url, height, audioOnly }) => {
         audioOnly,
       });
     } catch (err) {
+      if (err.forPerson) throw err;
       lastError = err;
       console.warn("[yt-download] yt-dlp failed:", err.message);
       return null;
@@ -518,6 +540,7 @@ const downloadVideo = async ({ progressId, url, height, audioOnly }) => {
         audioOnly,
       });
     } catch (cobaltErr) {
+      if (cobaltErr.forPerson) throw cobaltErr;
       console.warn("[yt-download] Cobalt failed:", cobaltErr.message);
       lastError = cobaltErr;
       return null;
@@ -656,9 +679,6 @@ const runDownloadJob = async ({
     });
 
     const normalizedUrl = normalizeYouTubeUrl(url);
-    if (!isValidYouTubeUrl(normalizedUrl)) {
-      throw new Error("Invalid YouTube URL");
-    }
 
     // Always post to Watch when the user is authenticated (audio-only downloads never post to Watch)
     const shouldPostWatch =
@@ -708,7 +728,7 @@ const runDownloadJob = async ({
       : audioOnly
         ? "yt-downloads-audio"
         : "yt-downloads";
-    const uploadResult = await uploadDownloadedMedia(filePath, uploadFolder, audioOnly, baseUrl);
+    const uploadResult = await uploadDownloadedMedia(filePath, uploadFolder, audioOnly, baseUrl, profileId);
     if (!uploadResult?.secure_url) {
       throw new Error("Failed to upload the downloaded file to media storage");
     }
@@ -741,16 +761,10 @@ const runDownloadJob = async ({
           stage: "watch_post_failed",
           status: "running",
           pct: 99,
-          watch_error: watchError.message || "Could not post to Watch",
+          watch_error: "Could not post to Watch",
         });
       }
     }
-
-    // Remove temp file after Cloudinary upload
-    try {
-      fs.unlinkSync(filePath);
-    } catch (_) {}
-    filePath = null;
 
     updateProgress(progressId, {
       stage: "completed",
@@ -768,19 +782,14 @@ const runDownloadJob = async ({
     });
   } catch (error) {
     console.error("YouTube download job failed:", error);
-    if (filePath && fs.existsSync(filePath)) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch (_) {}
-    }
-
     updateProgress(progressId, {
       stage: "failed",
       status: "failed",
-      error: error.message || "Download failed",
+      error: failureText(error),
     });
   } finally {
     releaseDownloadSlot();
+    endJob(profileId, progressId);
   }
 };
 
@@ -793,6 +802,7 @@ const startDownloadJob = ({
   audioOnly,
   youtubeId,
 }) => {
+  beginJob(profileId);
   const progressId = uuidv4().replace(/-/g, "");
 
   JOB_PROGRESS.set(progressId, {
@@ -835,6 +845,12 @@ const decodeYoutubeHtml = (value) =>
     .replace(/&gt;/g, ">")
     .trim();
 
+// Each search costs a hundredth of what Google allows us a day, and the music
+// player searches while somebody types.
+const takeSearch = createLimit({ windowMs: 24 * HOUR_MS, max: 100 });
+const SEARCH_MEMORY_MS = 6 * HOUR_MS;
+const searches = new Map(); // words -> { at, items }
+
 const searchYouTubeVideos = async (query, maxResults = 12, profileId = null) => {
   const apiKey = String(process.env.YOUTUBE_API_KEY || "").trim();
   if (!apiKey) {
@@ -844,7 +860,7 @@ const searchYouTubeVideos = async (query, maxResults = 12, profileId = null) => 
     throw err;
   }
 
-  const q = String(query || "").trim();
+  const q = String(query || "").trim().slice(0, 200);
   if (!q) {
     const err = new Error("Search query is required");
     err.status = 400;
@@ -854,39 +870,50 @@ const searchYouTubeVideos = async (query, maxResults = 12, profileId = null) => 
   const limit = Math.min(Math.max(Number(maxResults) || 12, 1), 25);
 
   try {
-    const { data } = await axios.get(
-      "https://www.googleapis.com/youtube/v3/search",
-      {
-        params: {
-          part: "snippet",
-          type: "video",
-          maxResults: limit,
-          q,
-          key: apiKey,
+    const words = `${limit} ${q.toLowerCase()}`;
+    const known = searches.get(words);
+    let items = known && Date.now() - known.at < SEARCH_MEMORY_MS ? known.items : null;
+    if (!items) {
+      if (!takeSearch(String(profileId))) {
+        throw Object.assign(new Error("That is a lot of searching for one day. Please go on tomorrow."), { status: 429 });
+      }
+      const { data } = await axios.get(
+        "https://www.googleapis.com/youtube/v3/search",
+        {
+          params: {
+            part: "snippet",
+            type: "video",
+            maxResults: limit,
+            q,
+            key: apiKey,
+          },
+          timeout: 15000,
+          headers: { "User-Agent": "Connect-Server/1.0" },
         },
-        timeout: 15000,
-        headers: { "User-Agent": "Connect-Server/1.0" },
-      },
-    );
+      );
 
-    const items = (data?.items || [])
-      .filter((item) => item?.id?.videoId)
-      .map((item) => {
-        const videoId = item.id.videoId;
-        const snippet = item.snippet || {};
-        const thumbs = snippet.thumbnails || {};
-        return {
-          videoId,
-          title: decodeYoutubeHtml(snippet.title) || "Untitled",
-          channelTitle: decodeYoutubeHtml(snippet.channelTitle),
-          thumbnail:
-            thumbs.medium?.url ||
-            thumbs.high?.url ||
-            thumbs.default?.url ||
-            `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          url: `https://www.youtube.com/watch?v=${videoId}`,
-        };
-      });
+      items = (data?.items || [])
+        .filter((item) => item?.id?.videoId)
+        .map((item) => {
+          const videoId = item.id.videoId;
+          const snippet = item.snippet || {};
+          const thumbs = snippet.thumbnails || {};
+          return {
+            videoId,
+            title: decodeYoutubeHtml(snippet.title) || "Untitled",
+            channelTitle: decodeYoutubeHtml(snippet.channelTitle),
+            thumbnail:
+              thumbs.medium?.url ||
+              thumbs.high?.url ||
+              thumbs.default?.url ||
+              `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            url: `https://www.youtube.com/watch?v=${videoId}`,
+          };
+        });
+      searches.delete(words);
+      searches.set(words, { at: Date.now(), items });
+      if (searches.size > 500) searches.delete(searches.keys().next().value);
+    }
 
     if (profileId && items.length && isValidId(profileId)) {
       const youtubeIds = items.map((item) => item.videoId);
@@ -921,16 +948,11 @@ const searchYouTubeVideos = async (query, maxResults = 12, profileId = null) => 
 
     return { items };
   } catch (err) {
-    if (err.code === "YOUTUBE_API_KEY_MISSING" || err.status === 400) {
-      throw err;
-    }
-    const ytMessage =
-      err.response?.data?.error?.message ||
-      err.message ||
-      "YouTube search failed";
-    const wrapped = new Error(ytMessage);
-    wrapped.status = err.response?.status || 500;
-    throw wrapped;
+    if (!err.response && err.status) throw err;
+    console.error("[yt-search] failed:", err.response?.data?.error?.message || err.message);
+    // Mostly the day's searches are used up. Not a 5xx: the website and the app
+    // take that for a server that is down.
+    throw Object.assign(new Error("YouTube search is not available right now. Please try again later."), { status: 429 });
   }
 };
 
@@ -940,12 +962,16 @@ module.exports = {
   getProgress,
   isRenderHost,
   searchYouTubeVideos,
-  extractYouTubeVideoId,
+  extractYouTubeVideoId: youtubeVideoId,
   downloadViaLiveYtServer,
+  shouldUseLiveYtServer,
   // Shared with the Facebook downloader (fbDownloadService)
   updateProgress,
   acquireDownloadSlot,
   releaseDownloadSlot,
+  beginJob,
+  endJob,
+  failureText,
   uploadDownloadedMedia,
   createWatchFromVideo,
 };

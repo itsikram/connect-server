@@ -394,7 +394,8 @@ test('location answers: one connect\'s position is refused for sharing off and f
         assert.equal(body.connect.hasLocation, false, NAMES[id]);
         assert.deepEqual(named(placesIn(body)), []);
         const details = await call(getConnectDetailsForChat, ME, { params: { connectId: id } });
-        assert.equal(details.body.success, true);
+        // Across a block there are no details at all, not only no position.
+        assert.equal(details.body.success, id === QUIET, NAMES[id]);
         assert.deepEqual(named(placesIn(details.body)), []);
     }
     assert.equal((await call(getConnectLocation, ME, { params: { connectId: STRANGER } })).code, 403);

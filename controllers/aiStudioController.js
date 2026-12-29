@@ -1,5 +1,6 @@
 // Admin → AI Content Studio (routes in Routes/adminRoutes.js, admin role required).
 const studio = require("../services/aiStudioService");
+const freeContent = require("../services/freeContent");
 const { toAdminSettings, saveStudioSettings, getStudioKey, resolveModels } = require("../utils/aiStudioStore");
 const { brainstormIdeas } = require("../services/aiStudio/writer");
 const { completeClaude, listClaudeModels } = require("../services/aiStudio/claude");
@@ -7,7 +8,9 @@ const heygen = require("../services/aiStudio/heygen");
 const { listPacks } = require("../services/aiStudio/contentPacks");
 
 const send = (res, error, fallback = 500) => {
-  const status = error?.status && error.status >= 400 && error.status < 600 ? error.status : fallback;
+  let status = error?.status && error.status >= 400 && error.status < 600 ? error.status : fallback;
+  // A refused AI key must not look like the admin's own session being refused
+  if (status === 401) status = 400;
   if (status >= 500) console.error("[ai-studio]", error?.message || error);
   return res.status(status).json({ message: String(error?.message || "AI Studio request failed").slice(0, 400) });
 };
@@ -45,7 +48,7 @@ exports.testProvider = async (req, res) => {
     if (!apiKey) return res.status(400).json({ message: `No ${provider} key is set` });
     const models = await resolveModels();
     if (provider === "claude") {
-      const result = await completeClaude({ apiKey, model: models.claude, prompt: "Reply with the single word OK.", maxTokens: 10, temperature: 0 });
+      const result = await completeClaude({ apiKey, model: models.claude, prompt: "Reply with the single word OK.", effort: "low" });
       return res.json({ ok: true, provider, model: result.model, reply: result.text.slice(0, 60) });
     }
     if (provider === "gemini") {
@@ -255,6 +258,32 @@ exports.remove = async (req, res) => {
     const item = await studio.getItem(req.params.id, { refresh: false });
     if (!item) return notFound(res);
     return res.json(await studio.deleteItem(item));
+  } catch (error) {
+    return send(res, error);
+  }
+};
+
+// ---- Free content: Pexels, Pixabay and NASA ----
+const answer = (work) => async (req, res) => {
+  try {
+    return res.json(await work(req));
+  } catch (error) {
+    return send(res, error);
+  }
+};
+exports.freeSettings = answer(() => freeContent.settingsForAdmin());
+exports.saveFreeSettings = answer((req) => freeContent.saveSettings(req.body || {}));
+exports.testFreeKey = answer((req) => freeContent.testKey(String(req.body?.source || ""), req.body?.apiKey));
+exports.searchFree = answer((req) => {
+  const { source, kind, q, page } = req.query;
+  return freeContent.search({ source: String(source || ""), kind: String(kind || ""), q: String(q || ""), page });
+});
+exports.importFree = answer((req) => freeContent.importItems(req.body || {}));
+exports.schedule = async (req, res) => {
+  try {
+    const item = await studio.getItem(req.params.id, { refresh: false });
+    if (!item) return notFound(res);
+    return res.json(await freeContent.setScheduled(item, req.body?.on !== false));
   } catch (error) {
     return send(res, error);
   }

@@ -4,7 +4,16 @@ const isAuth = require('../middlewares/isAuth')
 const multer = require('multer')
 const { cacheResponse, GRAPH_TAGS, CONTENT_TAGS, MESSAGE_TAGS, NOTIFICATION_TAGS } = require('../utils/cacheResponse')
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } })
+// The clients let people choose a picture of up to 5 MB.
+const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024 },
+    fileFilter: (req, file, callback) => {
+        const isPicture = /^image\/(?!svg)/i.test(file.mimetype)
+        if (!isPicture) req.notAPicture = true // told by updateSetting
+        callback(null, isPicture)
+    },
+})
 
 // Holds private per-chat settings, so only the signed-in owner gets them.
 Router.get('/',isAuth,cacheResponse({ ttl: 60, tags: ['Setting'] }),getSetting)

@@ -1,6 +1,23 @@
 const { prisma, isValidId, jsonArray } = require('../utils/db');
 const config = require('../config/config.json');
-const { getVapidPublicKey, isWebPushReady, sendWebPushToProfile } = require('../utils/webPush');
+const {
+    MAX_SUBSCRIPTIONS,
+    isPushAddress,
+    getVapidPublicKey,
+    isWebPushReady,
+    sendWebPushToProfile,
+} = require('../utils/webPush');
+const { personId, mayReach, areConnected } = require('../utils/chatRules');
+const { createLimit } = require('../utils/limits');
+
+const MINUTE = 60 * 1000;
+// Normal use: a person has one or two browsers. The ones not used for the
+// longest time leave first.
+const MAX_BROWSERS = 20;
+// Normal use: a tap on the notification test page, or an invitation to a game.
+const mayNotifyMyself = createLimit({ windowMs: MINUTE, max: 30 });
+const mayInvite = createLimit({ windowMs: MINUTE, max: 6 });
+const mayInviteAnyone = createLimit({ windowMs: 60 * MINUTE, max: 60 });
 
 // Profile.browserIds / webPushSubscriptions are Json arrays: load, change, write back.
 async function loadProfile(profileId) {
@@ -32,9 +49,64 @@ function createNotification(data) {
 // changed for it, never for a profileId sent by the client.
 const ownProfileId = (req) => String(req.profile?._id || '');
 
-// Notification links open inside the app: keep same-site paths only.
+// Everything in these requests comes from the browser and is loaded again with
+// every signed-in request of this person: short texts only.
+const shortText = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+// About 40 characters, see web/src/services/webNotificationService.js.
+const browserIdOf = (value) => (typeof value === 'string' && value.length <= 100 ? value : '');
+const isPushKey = (value) => typeof value === 'string' && value.length <= 200;
+
+const activeBrowserIdsOf = (profile) =>
+    profile.browserIds.filter((browser) => browser?.isActive).map((browser) => browser.browserId);
+
+// Notification links open inside the app: keep same-site paths only. Browsers
+// read "/\" like "//": another site.
 const safeLink = (link) =>
-    typeof link === 'string' && link.startsWith('/') && !link.startsWith('//') ? link : '/';
+    typeof link === 'string' && link.length <= 2000 && /^\/(?![\\/])/.test(link) && !/[\t\r\n]/.test(link) ? link : '/';
+
+// A notice to the own browsers, as the notification test page sends it.
+const ownNotice = (notice) => {
+    const data = notice.data && typeof notice.data === 'object' && !Array.isArray(notice.data) ? notice.data : {};
+    return {
+        text: shortText(notice.text, 1000) || 'New notification',
+        title: shortText(notice.title, 200) || 'Connect',
+        icon: shortText(notice.icon, 2000) || config?.logo,
+        link: safeLink(notice.link),
+        type: shortText(notice.type, 64) || 'general',
+        data: JSON.stringify(data).length <= 4000 ? data : {},
+    };
+};
+
+// The one notice that goes to somebody else: web pages from before Dec 25 2026
+// invite to a game this way (now sockets/ludo and sockets/chess do it). Who
+// invites is the signed-in person, whatever the page says.
+const GAMES = {
+    ludo_invite: { name: 'Ludo', page: '/ludo-game' },
+    chess_invite: { name: 'Chess', page: '/chess-game' },
+};
+const gameInvite = (me, { type, data }) => {
+    const game = typeof type === 'string' && Object.hasOwn(GAMES, type) ? GAMES[type] : null;
+    const gameId = data?.gameId;
+    if (!game || typeof gameId !== 'string' || !/^[\w-]{1,64}$/.test(gameId)) return null;
+    const small = (value) => (Number.isInteger(value) && value >= 0 && value <= 10 ? value : undefined);
+    const name = me.fullName || 'A connect';
+    return {
+        text: `${name} invited you to play ${game.name}`,
+        title: `${game.name} Invitation`,
+        icon: me.profilePic || config?.logo,
+        link: `${game.page}?gameId=${encodeURIComponent(gameId)}`,
+        type,
+        data: {
+            gameId,
+            slotIndex: small(data.slotIndex),
+            playerCount: small(data.playerCount),
+            inviterId: String(me._id),
+            inviterName: name,
+            inviterAvatar: me.profilePic,
+            inviterCover: me.coverPic,
+        },
+    };
+};
 
 // Public VAPID key for PushManager.subscribe (safe to expose)
 exports.getVapidPublicKeyHandler = async (req, res) => {
@@ -52,9 +124,10 @@ exports.getVapidPublicKeyHandler = async (req, res) => {
             ready: isWebPushReady(),
         });
     } catch (error) {
+        console.error('getVapidPublicKey error:', error);
         return res.status(500).json({
             success: false,
-            message: error.message,
+            message: 'Internal server error',
         });
     }
 };
@@ -62,7 +135,9 @@ exports.getVapidPublicKeyHandler = async (req, res) => {
 // Save / refresh a PushManager subscription for background iOS/PWA notifications
 exports.subscribeWebPush = async (req, res) => {
     try {
-        const { subscription, browserId, userAgent } = req.body;
+        const { subscription } = req.body;
+        const browserId = browserIdOf(req.body.browserId);
+        const userAgent = shortText(req.body.userAgent, 300);
         const profileId = ownProfileId(req);
         const endpoint = subscription?.endpoint;
         const p256dh = subscription?.keys?.p256dh;
@@ -72,6 +147,12 @@ exports.subscribeWebPush = async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: 'profileId and a full Push subscription are required',
+            });
+        }
+        if (!isPushAddress(endpoint) || !isPushKey(p256dh) || !isPushKey(auth)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Notifications are not possible with this browser',
             });
         }
 
@@ -88,26 +169,19 @@ exports.subscribeWebPush = async (req, res) => {
             const kept = browserId
                 ? subs.filter((s) => !(s && s.browserId === browserId && s.endpoint !== endpoint))
                 : subs;
-            // Upsert by endpoint
+            // One entry per address, the one used last at the end
             const existing = kept.find((s) => s && s.endpoint === endpoint);
-            if (existing) {
-                existing.keys = { ...(existing.keys || {}), p256dh, auth };
-                existing.userAgent = userAgent || '';
-                existing.browserId = browserId || '';
-                existing.lastUsedAt = new Date();
-                return kept;
-            }
             return [
-                ...kept,
+                ...kept.filter((s) => s && s.endpoint !== endpoint),
                 {
                     endpoint,
                     keys: { p256dh, auth },
-                    userAgent: userAgent || '',
-                    browserId: browserId || '',
-                    createdAt: new Date(),
+                    userAgent,
+                    browserId,
+                    createdAt: existing?.createdAt || new Date(),
                     lastUsedAt: new Date(),
                 },
-            ];
+            ].slice(-MAX_SUBSCRIPTIONS);
         });
 
         return res.json({
@@ -118,7 +192,7 @@ exports.subscribeWebPush = async (req, res) => {
         console.error('subscribeWebPush error:', error);
         return res.status(500).json({
             success: false,
-            message: error.message,
+            message: 'Internal server error',
         });
     }
 };
@@ -143,9 +217,10 @@ exports.unsubscribeWebPush = async (req, res) => {
             message: 'Web Push subscription removed',
         });
     } catch (error) {
+        console.error('unsubscribeWebPush error:', error);
         return res.status(500).json({
             success: false,
-            message: error.message,
+            message: 'Internal server error',
         });
     }
 };
@@ -153,7 +228,8 @@ exports.unsubscribeWebPush = async (req, res) => {
 // Register browser ID for a profile
 exports.registerBrowserId = async (req, res, next) => {
     try {
-        const { browserId, userAgent } = req.body;
+        const browserId = browserIdOf(req.body.browserId);
+        const userAgent = shortText(req.body.userAgent, 300);
         const profileId = ownProfileId(req);
 
         if (!profileId || !browserId) {
@@ -173,16 +249,10 @@ exports.registerBrowserId = async (req, res, next) => {
         }
 
         // Update the existing browser entry, or add it when missing
-        const browsers = await editProfileArray(profileId, 'browserIds', (list) => {
-            const existing = list.find((b) => b && b.browserId === browserId);
-            if (existing) {
-                existing.lastActive = new Date();
-                existing.isActive = true;
-                existing.userAgent = userAgent;
-                return list;
-            }
-            return [...list, { browserId, userAgent, lastActive: new Date(), isActive: true }];
-        });
+        const browsers = await editProfileArray(profileId, 'browserIds', (list) => [
+            ...list.filter((b) => b && b.browserId !== browserId),
+            { browserId, userAgent, lastActive: new Date(), isActive: true },
+        ].slice(-MAX_BROWSERS));
         const totalBrowsers = browsers?.length || 0;
 
         res.json({
@@ -199,8 +269,7 @@ exports.registerBrowserId = async (req, res, next) => {
         console.error('Error registering browser ID:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -246,8 +315,7 @@ exports.unregisterBrowserId = async (req, res, next) => {
         console.error('Error unregistering browser ID:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -288,8 +356,7 @@ exports.unregisterAllBrowsers = async (req, res, next) => {
         console.error('Error unregistering all browsers:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -333,16 +400,21 @@ exports.getBrowserIds = async (req, res, next) => {
         console.error('Error getting browser IDs:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
 
+const tooFast = (res) => res.status(429).json({
+    success: false,
+    message: 'Too many notifications. Please wait a moment.'
+});
+
 // Send notification to specific browser IDs
 exports.sendNotificationToBrowsers = async (req, res, next) => {
     try {
-        const { profileId, browserIds } = req.body;
+        const { browserIds } = req.body;
+        const profileId = personId(req.body.profileId);
         const notificationData = req.body.notificationData || {};
 
         if (!profileId || !browserIds || !Array.isArray(browserIds)) {
@@ -353,12 +425,13 @@ exports.sendNotificationToBrowsers = async (req, res, next) => {
         }
 
         // Picking browsers is only for your own ones (the notification test page).
-        if (String(profileId) !== ownProfileId(req)) {
+        if (profileId !== ownProfileId(req)) {
             return res.status(403).json({
                 success: false,
                 message: 'You can only send to your own browsers'
             });
         }
+        if (!mayNotifyMyself(profileId)) return tooFast(res);
 
         // Find the profile
         const profile = await loadProfile(profileId);
@@ -370,12 +443,7 @@ exports.sendNotificationToBrowsers = async (req, res, next) => {
         }
 
         // Filter valid browser IDs
-        const validBrowserIds = profile.browserIds
-            .filter(browser => 
-                browserIds.includes(browser.browserId) && 
-                browser.isActive
-            )
-            .map(browser => browser.browserId);
+        const validBrowserIds = activeBrowserIdsOf(profile).filter((id) => browserIds.includes(id));
 
         if (validBrowserIds.length === 0) {
             return res.status(404).json({
@@ -385,17 +453,11 @@ exports.sendNotificationToBrowsers = async (req, res, next) => {
         }
 
         // Create notification in database
+        const notice = ownNotice(notificationData);
         const notification = await createNotification({
+            ...notice,
             receiverId: profileId,
-            text: notificationData.text || 'New notification',
-            title: notificationData.title || 'Connect',
-            icon: notificationData.icon || config?.logo,
-            link: safeLink(notificationData.link),
-            type: notificationData.type || 'general',
-            data: {
-                ...notificationData.data,
-                browserIds: validBrowserIds
-            }
+            data: { ...notice.data, browserIds: validBrowserIds }
         });
 
         // Emit to socket for real-time delivery
@@ -418,8 +480,7 @@ exports.sendNotificationToBrowsers = async (req, res, next) => {
         console.error('Error sending notification to browsers:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -427,7 +488,7 @@ exports.sendNotificationToBrowsers = async (req, res, next) => {
 // Send notification to all browsers of a profile
 exports.sendNotificationToAllBrowsers = async (req, res, next) => {
     try {
-        const { profileId } = req.body;
+        const profileId = personId(req.body.profileId);
         const notificationData = req.body.notificationData || {};
 
         if (!profileId) {
@@ -437,15 +498,20 @@ exports.sendNotificationToAllBrowsers = async (req, res, next) => {
             });
         }
 
-        // Game invites go to connects; anyone else is off limits.
-        const isSelf = String(profileId) === ownProfileId(req);
-        const connects = (req.profile?.connects || []).map(String);
-        if (!isSelf && !connects.includes(String(profileId))) {
+        // Game invites go to connects without a block; anything else is only
+        // for your own browsers.
+        const me = ownProfileId(req);
+        const isSelf = profileId === me;
+        const notice = isSelf ? ownNotice(notificationData) : gameInvite(req.profile, notificationData);
+        const allowed = isSelf ||
+            (await areConnected(me, profileId, { peopleOnly: true }) && await mayReach(me, profileId));
+        if (!notice || !allowed) {
             return res.status(403).json({
                 success: false,
-                message: 'You can only notify your connects'
+                message: 'You can only invite your connects to a game'
             });
         }
+        if (isSelf ? !mayNotifyMyself(me) : !mayInvite(`${me}:${profileId}`) || !mayInviteAnyone(me)) return tooFast(res);
 
         // Find the profile
         const profile = await loadProfile(profileId);
@@ -457,9 +523,7 @@ exports.sendNotificationToAllBrowsers = async (req, res, next) => {
         }
 
         // Get all active browser IDs
-        const activeBrowserIds = profile.browserIds
-            .filter(browser => browser.isActive)
-            .map(browser => browser.browserId);
+        const activeBrowserIds = activeBrowserIdsOf(profile);
 
         if (activeBrowserIds.length === 0) {
             return res.status(404).json({
@@ -470,16 +534,9 @@ exports.sendNotificationToAllBrowsers = async (req, res, next) => {
 
         // Create notification in database
         const notification = await createNotification({
+            ...notice,
             receiverId: profileId,
-            text: notificationData.text || 'New notification',
-            title: notificationData.title || 'Connect',
-            icon: notificationData.icon || config?.logo,
-            link: safeLink(notificationData.link),
-            type: notificationData.type || 'general',
-            data: {
-                ...notificationData.data,
-                browserIds: activeBrowserIds
-            }
+            data: { ...notice.data, browserIds: activeBrowserIds }
         });
 
         // Emit to socket for real-time delivery
@@ -503,8 +560,7 @@ exports.sendNotificationToAllBrowsers = async (req, res, next) => {
         console.error('Error sending notification to all browsers:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -546,8 +602,7 @@ exports.updateBrowserActivity = async (req, res, next) => {
         console.error('Error updating browser activity:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };
@@ -555,7 +610,8 @@ exports.updateBrowserActivity = async (req, res, next) => {
 // Example endpoint to send notification to specific browser IDs
 exports.sendTestNotification = async (req, res, next) => {
     try {
-        const { profileId, browserIds, message } = req.body;
+        const { browserIds, message } = req.body;
+        const profileId = personId(req.body.profileId);
 
         if (!profileId) {
             return res.status(400).json({
@@ -566,7 +622,7 @@ exports.sendTestNotification = async (req, res, next) => {
 
         const notificationData = {
             title: 'Test Notification',
-            text: message || 'This is a test notification from the server',
+            text: shortText(message, 1000) || 'This is a test notification from the server',
             icon: config?.logo,
             link: '/',
             type: 'test',
@@ -585,12 +641,7 @@ exports.sendTestNotification = async (req, res, next) => {
         let result;
         if (browserIds && Array.isArray(browserIds) && browserIds.length > 0) {
             // Send to specific browser IDs
-            const validBrowserIds = profile.browserIds
-                .filter(browser => 
-                    browserIds.includes(browser.browserId) && 
-                    browser.isActive
-                )
-                .map(browser => browser.browserId);
+            const validBrowserIds = activeBrowserIdsOf(profile).filter((id) => browserIds.includes(id));
 
             if (validBrowserIds.length === 0) {
                 return res.status(404).json({
@@ -636,9 +687,7 @@ exports.sendTestNotification = async (req, res, next) => {
             };
         } else {
             // Send to all browsers
-            const activeBrowserIds = (profile.browserIds || [])
-                .filter(browser => browser.isActive)
-                .map(browser => browser.browserId);
+            const activeBrowserIds = activeBrowserIdsOf(profile);
 
             // Create notification in database
             const notification = await createNotification({
@@ -687,8 +736,7 @@ exports.sendTestNotification = async (req, res, next) => {
         console.error('Error sending test notification:', error);
         res.status(500).json({
             success: false,
-            message: 'Internal server error',
-            error: error.message
+            message: 'Internal server error'
         });
     }
 };

@@ -12,12 +12,29 @@ const gemini = { requests: 0, status: 200, text: "রহিমকে কল ক�
 let deepgramAvailable = true;
 let streams = [];
 
+// The token is the name of the person; "old" is no longer valid.
+let signInCheck = null; // a test can let it take longer
+const profileForToken = async (token) => {
+  if (signInCheck) await signInCheck;
+  if (token === "old") throw Object.assign(new Error("jwt expired"), { name: "TokenExpiredError" });
+  if (token === "gone") return null;
+  if (token === "broken") throw new Error("Can't reach the database at 10.0.0.1");
+  return { _id: token };
+};
+
 const originalLoad = Module._load;
 Module._load = function load(request, parent, ...rest) {
-  if (request === "jsonwebtoken") return { verify: () => ({}) };
+  if (request.endsWith("middlewares/isAuth")) return { profileForToken };
   if (request === "@ffmpeg-installer/ffmpeg") return { path: "ffmpeg" };
   if (request === "ws") {
-    return { WebSocketServer: class extends EventEmitter {} };
+    return {
+      WebSocketServer: class extends EventEmitter {
+        constructor(options) {
+          super();
+          this.options = options;
+        }
+      },
+    };
   }
   if (request === "@deepgram/sdk") {
     return {
@@ -28,6 +45,7 @@ Module._load = function load(request, parent, ...rest) {
             if (!deepgramAvailable) throw new Error("Deepgram unavailable");
             const stream = new EventEmitter();
             stream.language = options.language;
+            stream.sampleRate = options.sample_rate;
             stream.bytes = 0;
             stream.send = (chunk) => {
               stream.bytes += chunk.length;
@@ -65,7 +83,6 @@ Module._load = function load(request, parent, ...rest) {
   return originalLoad.call(this, request, parent, ...rest);
 };
 
-delete process.env.JWT_SECRET_KEY;
 process.env.DEEPGRAM_API_KEY = "test";
 console.log = () => {};
 console.warn = () => {};
@@ -88,17 +105,27 @@ const pcm = (amplitude, ms) => {
   return buffer;
 };
 
-const openSession = async (language = "auto", hint = "en") => {
-  streams = [];
-  gemini.requests = 0;
+/** A connection as `token`, sent the way installed versions do. */
+const connect = (token, { url = `/ws/speech?token=${token}`, headers = {} } = {}) => {
   const server = initializeSpeechWebSocketServer(new EventEmitter());
   const sent = [];
   const ws = new EventEmitter();
   ws.readyState = 1;
   ws.send = (message) => sent.push(JSON.parse(message));
-  ws.close = () => {};
+  ws.closedWith = [];
+  ws.close = (code) => ws.closedWith.push(code);
+  server.emit("connection", ws, { url, headers, socket: {} });
+  return { ws, sent };
+};
+const START = { type: "start", language: "bn", hint: "bn", mimeType: "audio/l16", encoding: "linear16", sampleRate: 16000 };
+const json = (payload) => Buffer.from(JSON.stringify(payload));
+
+let people = 0;
+const openSession = async (language = "auto", hint = "en", token = `person${(people += 1)}`) => {
+  streams = [];
+  gemini.requests = 0;
+  const { ws, sent } = connect(token);
   await sleep(20); // Gemini key cache warm-up.
-  server.emit("connection", ws, { url: "/ws/speech", headers: {}, socket: {} });
   const message = (payload) =>
     ws.emit("message", Buffer.from(JSON.stringify(payload)), false);
   const audio = (amplitude, ms) => {
@@ -204,6 +231,19 @@ test("stop sends the last words as soon as they arrive", async () => {
   assert.ok(streams.every((stream) => stream.closed));
 });
 
+test("the second opinion has a limit; after it the live words count", async () => {
+  const session = await openSession("bn", "bn", "mumbler");
+  for (let i = 0; i < 31; i += 1) {
+    session.audio(SPEECH, 640);
+    session.hear("bn", "হিম কোল", { start: i * 1.664, duration: 1.4, confidence: 0.4 });
+    session.audio(ROOM, 1024);
+    await sleep(15);
+  }
+  assert.equal(session.finals().length, 31);
+  assert.equal(gemini.requests, 30);
+  assert.equal(session.finals().at(-1).text, "হিম কোল");
+});
+
 test("an unsure sentence gets a second opinion; a failing one costs nothing", async () => {
   const session = await openSession("bn");
   session.audio(SPEECH, 1280);
@@ -299,27 +339,175 @@ test("without any recogniser the client is told, so it can use its own", async (
 });
 
 test("a broken message from a stranger does not stop the server", () => {
-  const file = require.resolve("./speechWsServer");
-  const usual = require.cache[file];
-  delete require.cache[file];
-  process.env.JWT_SECRET_KEY = "test-only";
-  try {
-    const server = require(file).initializeSpeechWebSocketServer(new EventEmitter());
-    const ws = new EventEmitter();
-    const sent = [];
-    let closedWith = null;
-    ws.readyState = 1;
-    ws.send = (message) => sent.push(JSON.parse(message));
-    ws.close = (code) => (closedWith = code);
-    server.emit("connection", ws, { url: "/ws/speech", headers: {}, socket: {} });
-    assert.equal(sent[0].message, "Missing auth token");
-    assert.equal(closedWith, 1008);
-    // Without a handler this throws, which ends the process.
-    assert.doesNotThrow(() => ws.emit("error", new Error("Invalid WebSocket frame")));
-  } finally {
-    delete process.env.JWT_SECRET_KEY;
-    require.cache[file] = usual;
+  const { ws, sent } = connect("", { url: "/ws/speech" });
+  assert.equal(sent[0].message, "Missing auth token");
+  assert.deepEqual(ws.closedWith, [1008]);
+  // Without a handler this throws, which ends the process.
+  assert.doesNotThrow(() => ws.emit("error", new Error("Invalid WebSocket frame")));
+});
+
+test("the token may come as a protocol, in the header or in the address", async () => {
+  const answers = [];
+  for (const how of [
+    { url: "/ws/speech", headers: { "sec-websocket-protocol": "connect-speech, token.ann1" } },
+    { url: "/ws/speech", headers: { authorization: "ann2" } },
+    { url: "/ws/speech?token=ann3" },
+  ]) {
+    const { ws, sent } = connect("", how);
+    ws.emit("message", json(START), false);
+    await sleep(5);
+    answers.push(sent[0]?.type);
+    ws.emit("close");
   }
+  assert.deepEqual(answers, ["ready", "ready", "ready"]);
+
+  // The answer to the browser never repeats the token.
+  const wss = initializeSpeechWebSocketServer(new EventEmitter());
+  assert.equal(wss.options.handleProtocols(new Set(["connect-speech", "token.ann"])), "connect-speech");
+  assert.equal(wss.options.handleProtocols(new Set(["token.ann"])), false);
+});
+
+test("a token that is no longer valid, and a database that does not answer, open nothing", async () => {
+  streams = [];
+  for (const [token, message, code] of [
+    ["old", "Invalid or expired token", 1008],
+    ["gone", "Invalid or expired token", 1008],
+    ["broken", "Live transcription is not available right now.", 1011],
+  ]) {
+    const { ws, sent } = connect(token);
+    ws.emit("message", json(START), false);
+    await sleep(5);
+    ws.emit("message", json(START), false);
+    assert.deepEqual(sent, [{ type: "error", message }]);
+    assert.deepEqual(ws.closedWith, [code]);
+  }
+  assert.equal(streams.length, 0);
+});
+
+test("sound that arrives during the sign-in check is kept, up to a size", async () => {
+  streams = [];
+  let checked;
+  signInCheck = new Promise((resolve) => (checked = resolve));
+  const early = connect("early");
+  early.ws.emit("message", json(START), false);
+  early.ws.emit("message", pcm(SPEECH, 1000), true);
+  early.ws.emit("message", pcm(ROOM, 500), true);
+  const flood = connect("flood");
+  for (let i = 0; i < 4; i += 1) flood.ws.emit("message", Buffer.alloc(600 * 1024), true);
+  const left = connect("left");
+  left.ws.emit("message", json(START), false);
+  left.ws.emit("close");
+  await sleep(5);
+  assert.equal(streams.length, 0);
+  checked();
+  signInCheck = null;
+  await sleep(20);
+  assert.equal(early.sent[0].type, "ready");
+  assert.equal(streams.length, 1);
+  assert.equal(streams[0].bytes, 1500 * 32);
+  assert.deepEqual(flood.ws.closedWith, [1008]);
+  assert.deepEqual(left.sent, []);
+  early.ws.emit("close");
+  assert.equal(streams[0].closed, true);
+});
+
+test("three connections at once; one without sound makes room", async (t) => {
+  const open = [];
+  for (let i = 0; i < 3; i += 1) open.push(await openSession("bn", "bn", "busy"));
+  const fourth = connect("busy");
+  await sleep(5);
+  assert.match(fourth.sent[0].message, /already running/);
+  assert.deepEqual(fourth.ws.closedWith, [1008]);
+
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 11000);
+  open[1].audio(SPEECH, 64);
+  open[2].audio(SPEECH, 64);
+  const fifth = await openSession("bn", "bn", "busy");
+  assert.equal(fifth.sent[0].type, "ready");
+  assert.deepEqual(open.map(({ ws }) => ws.closedWith), [[1000], [], []]);
+  // The closed one cannot start again.
+  const before = streams.length;
+  open[0].message(START);
+  assert.equal(streams.length, before);
+  // Leaving makes room as well.
+  open[1].ws.emit("close");
+  assert.equal((await openSession("bn", "bn", "busy")).sent[0].type, "ready");
+});
+
+test("a connection that sends no sound is closed after a minute, whatever else it sends", async (t) => {
+  const realTimeout = setTimeout;
+  let minute = null;
+  t.mock.method(globalThis, "setTimeout", (run, ms, ...rest) => {
+    if (ms !== 60000) return realTimeout(run, ms, ...rest);
+    minute = { run, pushedBack: 0, unref() {}, refresh: () => (minute.pushedBack += 1) };
+    return minute;
+  });
+  const { ws, sent } = connect("quiet");
+  await new Promise((resolve) => setImmediate(resolve));
+  ws.emit("message", json(START), false);
+  ws.emit("message", pcm(ROOM, 100), true);
+  ws.emit("message", pcm(ROOM, 100), true);
+  assert.equal(minute.pushedBack, 2);
+  ws.emit("message", json({ type: "ping" }), false);
+  ws.emit("message", Buffer.alloc(0), true);
+  assert.equal(sent.at(-1).type, "pong");
+  assert.equal(minute.pushedBack, 2);
+  minute.run();
+  assert.deepEqual(ws.closedWith, [1000]);
+  assert.ok(streams.at(-1).closed);
+});
+
+test("two hours of sound a day, as fast as it is spoken, and 30 starts a minute", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const day = await openSession("bn", "bn", "talker");
+  const minute = Buffer.alloc(59 * 32000);
+  day.ws.emit("message", minute, true);
+  day.ws.emit("message", minute, true);
+  assert.equal(day.sent.at(-1).type, "ready");
+  day.ws.emit("message", minute, true);
+  assert.match(day.sent.at(-1).message, /too fast/);
+  assert.ok(streams[0].closed);
+
+  // 2 x 59 seconds and two starts of a second are gone: 120 times 59 are left.
+  day.message(START);
+  const talk = () => {
+    now += 60000;
+    day.ws.emit("message", minute, true);
+  };
+  for (let i = 0; i < 120; i += 1) talk();
+  assert.equal(day.sent.at(-1).type, "ready");
+  talk();
+  assert.match(day.sent.at(-1).message, /2 hours/);
+  day.message(START);
+  assert.match(day.sent.at(-1).message, /2 hours/);
+  assert.ok(streams.every((stream) => stream.closed));
+
+  const eager = await openSession("bn", "bn", "eager");
+  for (let i = 0; i < 29; i += 1) eager.message(START);
+  assert.equal(eager.sent.at(-1).type, "ready");
+  eager.message(START);
+  assert.match(eager.sent.at(-1).message, /very often/);
+});
+
+test("odd values are harmless: sample rate, sound that is no text, unreadable messages", async () => {
+  const { ws, sent, message } = await openSession("bn");
+  const sampleRates = [];
+  for (const sampleRate of [1, -5, 1e12, "x", 48000]) {
+    message({ ...START, sampleRate });
+    sampleRates.push(streams.at(-1).sampleRate);
+  }
+  assert.deepEqual(sampleRates, [16000, 16000, 16000, 16000, 48000]);
+
+  const heard = streams.at(-1).bytes;
+  message({ type: "audio", data: { length: 1e6 } });
+  message({ type: "audio", data: 1e6 });
+  assert.equal(streams.at(-1).bytes, heard);
+
+  for (let i = 0; i < 10; i += 1) ws.emit("message", Buffer.from("{secret"), false);
+  assert.equal(sent.at(-1).message, "This message could not be read.");
+  assert.deepEqual(ws.closedWith, [1000]);
 });
 
 /** One connection on its own, which opens only when the test says so. */

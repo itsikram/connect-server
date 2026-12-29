@@ -14,6 +14,7 @@ const matches = (row, where = {}) =>
   );
 const prisma = {
   $executeRawUnsafe: async () => 0,
+  faceEncoding: { deleteMany: async () => ({ count: 0 }) },
   deviceCredential: {
     upsert: async ({ where, update, create }) => {
       const key = where.userId_deviceId;
@@ -128,6 +129,7 @@ test("changing the password revokes every device of that account", async () => {
   const bobDevice = await call(deviceEnroll, { ...bob, body: { deviceId: "dddddddddddddddddd" } });
   const changed = await call(changePass, {
     ...alice,
+    headers: {},
     body: { currentPassword: "old-pass", newPassword: "new-pass", confirmPassword: "new-pass" },
   });
   assert.equal(changed.status, 200);

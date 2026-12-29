@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { EventEmitter } = require("node:events");
-const { rateLimit, passwordLimit, emailLimit } = require("./rateLimit");
+const { rateLimit, passwordLimit, emailLimit, clientIp } = require("./rateLimit");
 
 // Runs one request through `limiter`; the "route" then answers with `status`.
 const send = (limiter, { ip = "1.1.1.1", email, status = 200 } = {}) => {
@@ -67,6 +67,18 @@ test("e-mails to one account are capped whatever the address", () => {
   const limiter = emailLimit();
   for (let i = 0; i < 5; i += 1) send(limiter, { email: "a@x.com", ip: `3.3.3.${i}` });
   assert.equal(send(limiter, { email: "a@x.com", ip: "4.4.4.4" }).statusCode, 429);
+});
+
+test("all addresses of one IPv6 connection count as one", () => {
+  const ip = (address) => clientIp({ headers: { "cf-connecting-ip": address } });
+  assert.equal(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), ip("2001:db8:1:2::1"));
+  assert.equal(ip("2001:0DB8:0001:0002::1"), ip("2001:db8:1:2:ffff::"));
+  assert.notEqual(ip("2001:db8:1:2::1"), ip("2001:db8:1:3::1"));
+  assert.equal(ip("::ffff:1.2.3.4"), "1.2.3.4");
+  assert.equal(ip("1.2.3.4"), "1.2.3.4");
+  const limiter = passwordLimit();
+  for (let i = 0; i < 10; i += 1) send(limiter, { email: "a@x.com", ip: `2001:db8:1:2::${i + 1}`, status: 401 });
+  assert.equal(send(limiter, { email: "a@x.com", ip: "2001:db8:1:2::ffff" }).statusCode, 429);
 });
 
 test("non-string emails do not break the limiter", () => {

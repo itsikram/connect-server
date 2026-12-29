@@ -2,7 +2,7 @@ const { prisma, pickModelFields } = require('../utils/db')
 const streamifier = require('streamifier')
 const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
 const { withCloudinaryAccount } = require('../utils/cloudinary')
-const { isDriveStorageEnabled } = require('../utils/googleDrive')
+const { isDriveStorageEnabled, ownMediaUrl } = require('../utils/googleDrive')
 const { uploadUserMediaToDrive } = require('../utils/mediaStorage')
 const { keepConnectSoundFields } = require('../utils/connectSounds')
 const { normalizeVisibility } = require('../utils/settingVisibility')
@@ -39,10 +39,66 @@ const defaultSettings = () => ({
 const findSetting = (profileId) =>
     prisma.setting.findFirst({ where: { profile: String(profileId) }, orderBy: { createdAt: 'asc' } })
 
+// ── what people may save ────────────────────────────────────────────────
+// Every column is named here with its type and size. Other names in a request
+// are ignored; a value that does not fit is refused.
+const shortText = (max) => (value) => typeof value === 'string' && value.length <= max
+const oneOf = (...choices) => (value) => choices.includes(value)
+const visibility = oneOf('public', 'fof', 'om')
+
+// A chat with its own look and sounds takes about 300 characters, so this is
+// enough for hundreds of them. Every request for the settings carries it.
+const MAX_CHAT_SETTINGS = 256 * 1024
+const isChatSettings = (value) =>
+    Boolean(value) && typeof value === 'object' && !Array.isArray(value) && JSON.stringify(value).length <= MAX_CHAT_SETTINGS
+
+const SETTING_FIELDS = {
+    ...Object.fromEntries(
+        Object.entries(defaultSettings())
+            .filter(([, value]) => typeof value === 'boolean')
+            .map(([key]) => [key, (value) => typeof value === 'boolean']),
+    ),
+    ringtone: (value) => Number.isInteger(value) && value >= 0 && value <= 1000,
+    actionEmoji: shortText(64),
+    themeMode: shortText(32),
+    language: oneOf('eng', 'bn'),
+    postVisibility: visibility,
+    connectRequestVisibility: visibility,
+    timelinePostVisibility: visibility,
+    chatBackground: shortText(8000),
+    connectChatSettings: isChatSettings,
+}
+const CAN_BE_EMPTY = ['actionEmoji', 'chatBackground', 'connectChatSettings']
+const refuse = (message) => Object.assign(new Error(message), { refused: true })
+
+/** The columns to save. Throws an error with `refused` and a text for the person when a value does not fit. */
+const settingData = (values) => {
+    const data = {}
+    for (const [key, value] of Object.entries(pickModelFields('Setting', values))) {
+        if (!SETTING_FIELDS[key]) continue
+        if (values[key] === null) {
+            if (CAN_BE_EMPTY.includes(key)) data[key] = value
+            continue
+        }
+        if (!SETTING_FIELDS[key](value)) throw refuse('This setting cannot be saved')
+        data[key] = value
+    }
+    return data
+}
+
 const createSetting = (profileId, values) =>
     prisma.setting.create({
-        data: { ...pickModelFields('Setting', { ...defaultSettings(), ...values }), profile: String(profileId) },
+        data: { ...pickModelFields('Setting', defaultSettings()), ...settingData(values), profile: String(profileId) },
     })
+
+// The picture behind the chats: none, the one it is, or a file of this app.
+// The clients send the picture itself, and after that the address they got back.
+const checkBackground = async (settingObject, current, req) => {
+    const { chatBackground } = settingObject
+    if (chatBackground === undefined || chatBackground === null || chatBackground === '' || chatBackground === current) return
+    settingObject.chatBackground = await ownMediaUrl(chatBackground, req)
+    if (!settingObject.chatBackground) throw refuse('The picture did not finish uploading. Please add it again.')
+}
 
 exports.getSetting = async (req, res, next) => {
     try {
@@ -51,23 +107,21 @@ exports.getSetting = async (req, res, next) => {
             return res.status(400).json({ message: 'profileId is required' })
         }
 
+        // What somebody else has chosen is theirs alone. The clients only ask
+        // for their own; an answer in the usual shape cannot break an old one.
+        if (String(profileId) !== String(req.profile?._id)) {
+            return res.status(200).json(defaultSettings())
+        }
+
         const settings = await findSetting(profileId)
-        const own = String(profileId) === String(req.profile?._id)
         // "Call recording requests" and "People nearby" are kept in their own
         // tables (utils/callRecordingPrefs, utils/nearbyStore) and shown to
         // their owner only. nearbyPeople: 'on' | 'off' | 'ask' (never chosen).
-        const ownExtras = own
-            ? {
-                callRecordingRequests: await getRecordingMode(profileId),
-                nearbyPeople: await nearbyStore.getMode(profileId),
-            }
-            : {}
+        const ownExtras = {
+            callRecordingRequests: await getRecordingMode(profileId),
+            nearbyPeople: await nearbyStore.getMode(profileId),
+        }
         if (settings) {
-            // Another profile's settings come without its private chat settings.
-            if (!own) {
-                const { connectChatSettings, chatBackground, ...visible } = settings
-                return res.status(200).json(visible)
-            }
             return res.status(200).json({ ...settings, ...ownExtras })
         }
 
@@ -85,16 +139,20 @@ exports.addSetting = async (req, res, next) => {
             return res.status(200).json(existing)
         }
 
-        const saved = await createSetting(profileId, req.body)
+        const values = { ...req.body }
+        await checkBackground(values, null, req)
+        const saved = await createSetting(profileId, values)
 
         return res.status(200).json(saved)
     } catch (error) {
+        if (error.refused) return res.status(400).json({ message: error.message })
         next(error)
     }
 }
 
 exports.updateSetting = async (req, res, next) => {
     try {
+        if (req.notAPicture) return res.status(400).json({ message: 'Please choose a picture' })
         const settingObject = { ...req.body }
         const profileId = req.profile._id
         delete settingObject.profile
@@ -157,6 +215,9 @@ exports.updateSetting = async (req, res, next) => {
             }
         }
 
+        const existing = await findSetting(profileId)
+        await checkBackground(settingObject, existing?.chatBackground, req)
+
         // Handle chatBackground file upload if present
         if (req.file) {
             try {
@@ -184,7 +245,6 @@ exports.updateSetting = async (req, res, next) => {
             }
         }
 
-        const existing = await findSetting(profileId)
         if (!existing) {
             const saved = await createSetting(profileId, settingObject)
             return res.status(200).json(withExtras(saved))
@@ -201,19 +261,20 @@ exports.updateSetting = async (req, res, next) => {
 
         const updatedSetting = await prisma.setting.update({
             where: { id: existing.id },
-            data: pickModelFields('Setting', settingObject),
+            data: settingData(settingObject),
         })
 
         if (updatedSetting) {
             // Replaced or removed: delete the old uploaded background.
             if (existing?.chatBackground && existing.chatBackground !== updatedSetting.chatBackground) {
-                await deleteCloudinaryResources([existing.chatBackground])
+                await deleteCloudinaryResources([existing.chatBackground], { owner: profileId })
             }
             return res.status(200).json(withExtras(updatedSetting))
         }
 
         return res.status(404).json({ message: 'Settings not found' })
     } catch (error) {
+        if (error.refused) return res.status(400).json({ message: error.message })
         next(error)
     }
 }

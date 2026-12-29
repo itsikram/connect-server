@@ -4,6 +4,7 @@ const { drive: createDrive, auth: driveAuth } = require('@googleapis/drive')
 
 const { getEffectiveDriveConfig } = require('./driveSettingsStore')
 const { requestOrigin } = require('./requestOrigin')
+const { isCloudinaryUrl } = require('./postInput')
 const { forgetImage } = require('./imageVariants')
 
 // User uploads can be stored across several Google Drive accounts. Each
@@ -151,7 +152,11 @@ const isQuotaError = (error) => {
 
 // Pass `buffer`, or `filePath` + `size` for large files (APKs) kept on disk
 // `pool: 'admin'` stores it in the admin Drive (APKs, admin assets)
-const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType, name, pool = 'media' }) => {
+// `owner`: profile id of the uploader ('admin' for the site's own files), kept
+// with the file so that nobody else's row can have it deleted
+const ownerProperties = (owner) => (owner ? { appProperties: { owner: String(owner) } } : {})
+
+const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType, name, pool = 'media', owner = null }) => {
     const { candidates, failures } = await pickAccounts(size, pool)
     if (!candidates.length) {
         // Only call it full when every account answered; otherwise Google rejected us
@@ -169,7 +174,7 @@ const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType
         try {
             const folderId = await ensureFolder(account)
             const { data } = await account.drive.files.create({
-                requestBody: { name, parents: [folderId] },
+                requestBody: { name, parents: [folderId], ...ownerProperties(owner) },
                 media: { mimeType, body: buffer ? Readable.from(buffer) : fs.createReadStream(filePath) },
                 fields: 'id,name,mimeType,size',
             })
@@ -193,7 +198,7 @@ const uploadToDrive = async ({ buffer, filePath, size = buffer?.length, mimeType
 // Starts a resumable upload the browser sends straight to Google, so big
 // files (APKs) skip our proxy's body size and response time limits. Google
 // only allows the browser's PUT when the session names the page's Origin.
-const createResumableUpload = async ({ name, mimeType, size, origin, pool = 'media' }) => {
+const createResumableUpload = async ({ name, mimeType, size, origin, pool = 'media', owner = null }) => {
     const { candidates, failures } = await pickAccounts(size, pool)
     const account = candidates[0]
     if (!account) {
@@ -214,7 +219,7 @@ const createResumableUpload = async ({ name, mimeType, size, origin, pool = 'med
             'X-Upload-Content-Length': String(size),
             ...(origin ? { Origin: origin } : {}),
         },
-        body: JSON.stringify({ name, parents: [folderId] }),
+        body: JSON.stringify({ name, parents: [folderId], ...ownerProperties(owner) }),
     })
     const uploadUrl = response.headers.get('location')
     if (!response.ok || !uploadUrl) {
@@ -242,6 +247,19 @@ const getDriveFileMeta = async (accountName, fileId) => {
     return data
 }
 
+/** Who uploaded a file, or null for one stored before owners were recorded. */
+const getDriveFileOwner = async (accountName, fileId) => {
+    const account = await getAccount(accountName)
+    if (!account) return null
+    try {
+        const { data } = await account.drive.files.get({ fileId, fields: 'id,appProperties' })
+        return data?.appProperties?.owner || null
+    } catch (error) {
+        if (error?.code === 404 || error?.response?.status === 404) return null
+        throw error
+    }
+}
+
 const deleteFromDrive = async (accountName, fileId) => {
     // Our own copies go first, whatever Drive answers
     await forgetImage(accountName, fileId)
@@ -257,12 +275,21 @@ const deleteFromDrive = async (accountName, fileId) => {
     }
 }
 
-// Matches URLs produced by buildMediaUrl on any host
-const MEDIA_PATH_RE = /\/api\/media\/([a-z0-9_-]+)\/([a-z0-9_-]{10,})(?:\/|$|\?)/i
+// Matches URLs produced by buildMediaUrl on any host. Only the path counts: the
+// same words after a "?" or "#" belong to somebody else's page.
+const MEDIA_PATH_RE = /\/api\/media\/([a-z0-9_-]{1,64})\/([a-z0-9_-]{10,128})(?:\/([^/]*))?(?:\/|$)/i
+
+const mediaPathOf = (value) => {
+    if (typeof value !== 'string' || !value.includes('/api/media/')) return null
+    try {
+        return new URL(value, 'http://this.server').pathname.match(MEDIA_PATH_RE)
+    } catch (_) {
+        return null
+    }
+}
 
 const parseDriveMediaUrl = (value) => {
-    if (typeof value !== 'string') return null
-    const match = value.match(MEDIA_PATH_RE)
+    const match = mediaPathOf(value)
     return match ? { account: match[1], fileId: match[2] } : null
 }
 
@@ -300,6 +327,26 @@ const mediaUrlFor = (base, { account, fileId, name }) => {
 
 // `source`: the request, a base URL string, or null for background jobs
 const buildMediaUrl = async (source, stored) => mediaUrlFor(await resolveMediaBase(source), stored)
+
+/**
+ * The address to store for a picture or video a client sent, or null when it is
+ * not a file of this app: everybody who sees the post opens it, and so does the
+ * server for the AI and for thumbnails. The clients only ever send what the
+ * upload answered. A file of ours under another host name gets our own address,
+ * so nobody can put their website in front of "/api/media/...".
+ */
+const ownMediaUrl = async (value, req) => {
+    if (isCloudinaryUrl(value)) {
+        // Anybody can open an account at Cloudinary: only what lies in ours
+        const cloud = process.env.CLOUDINARY_CLOUD_NAME
+        const { hostname, pathname } = new URL(value)
+        return cloud && (pathname.startsWith(`/${cloud}/`) || hostname === `${cloud}.res.cloudinary.com`) ? value : null
+    }
+    const match = mediaPathOf(value)
+    if (!match) return null
+    const base = await resolveMediaBase(req)
+    return `${base}/api/media/${match[1]}/${match[2]}/${(match[3] || 'file').replace(/[^\w.%-]/g, '_')}`
+}
 
 // Files this app created whose name contains `text`, across all accounts
 const listAppFiles = async (text) => {
@@ -341,8 +388,10 @@ module.exports = {
     createResumableUpload,
     getDriveFileStream,
     getDriveFileMeta,
+    getDriveFileOwner,
     deleteFromDrive,
     parseDriveMediaUrl,
+    ownMediaUrl,
     buildMediaUrl,
     resolveMediaBase,
     mediaUrlFor,

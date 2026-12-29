@@ -7,6 +7,7 @@
 // Someone who only wrote to `me` is not added: a stranger's message does not
 // put them among my contacts until I answer.
 const { prisma, populated } = require("./db");
+const { blockedAround } = require("./blocks");
 
 // Like the connects of the chat list; when they were last online stays private
 // until they are connected.
@@ -23,11 +24,7 @@ const PERSON_SELECT = {
 async function messagedContacts(me, { peers = [], shown = new Set(), lastMessages = new Map() } = {}) {
   const candidates = [...new Set(peers.map(String))].filter((id) => id !== String(me) && !shown.has(id));
   if (!candidates.length) return [];
-  const blocks = await prisma.block.findMany({
-    where: { OR: [{ profile: me }, { blocked: me }] },
-    select: { profile: true, blocked: true },
-  });
-  const hidden = new Set(blocks.map((row) => String(row.profile === me ? row.blocked : row.profile)));
+  const hidden = new Set(await blockedAround(me));
   const ids = candidates.filter((id) => !hidden.has(id));
   if (!ids.length) return [];
   const people = await prisma.profile.findMany({ where: { id: { in: ids } }, select: PERSON_SELECT });

@@ -28,10 +28,11 @@ exports.getWallet = async (req, res, next) => {
       user.subscriptionExpiresAt &&
       user.subscriptionExpiresAt <= new Date();
     if (hasExpired) {
-      await prisma.user.updateMany({
-        where: { id: user.id, subscriptionStatus: "active" },
-        data: { subscriptionStatus: "expired", subscriptionTier: "none" },
-      });
+      const now = new Date();
+      // The date is checked again: a payment may have been approved just now.
+      await prisma.$executeRaw`
+        UPDATE users SET subscriptionStatus = 'expired', subscriptionTier = 'none', updatedAt = ${now}
+        WHERE id = ${user.id} AND subscriptionStatus = 'active' AND subscriptionExpiresAt <= ${now}`;
     }
 
     const connectPlusActive = !hasExpired &&
@@ -62,21 +63,14 @@ exports.claimDailyReward = async (req, res, next) => {
   try {
     const userId = toId(req.profile?.user?._id || req.profile?.user || req.profile?._id);
     const rewardDate = todayKey();
-    const result = await prisma.user.updateMany({
-      where: {
-        id: userId,
-        OR: [
-          { lastDailyCoinRewardDate: null },
-          { lastDailyCoinRewardDate: { not: rewardDate } },
-        ],
-      },
-      data: {
-        walletBalanceCoins: { increment: DAILY_REWARD_COINS },
-        lastDailyCoinRewardDate: rewardDate,
-      },
-    });
+    // One statement: Prisma's updateMany first reads and then writes by id
+    // only, so claims at the same moment would all be paid.
+    const claimed = await prisma.$executeRaw`
+      UPDATE users
+      SET walletBalanceCoins = walletBalanceCoins + ${DAILY_REWARD_COINS}, lastDailyCoinRewardDate = ${rewardDate}, updatedAt = ${new Date()}
+      WHERE id = ${userId} AND (lastDailyCoinRewardDate IS NULL OR lastDailyCoinRewardDate <> ${rewardDate})`;
 
-    if (!result.count) {
+    if (!claimed) {
       return res.status(409).json({
         success: false,
         message: "Daily coin reward has already been claimed",

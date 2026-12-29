@@ -4,7 +4,10 @@ const {
   toAdminPayload,
   getProviderKey,
   isProviderEnabled,
+  FEATURES,
+  PROVIDERS,
 } = require("../utils/aiSettingsStore");
+const { completeClaude, listClaudeModels } = require("../utils/claudeClient");
 const {
   listCursorModels,
   completeCursorAgent,
@@ -24,10 +27,14 @@ const publicError = (error) => {
   return String(fromApi || "Request failed").slice(0, 400);
 };
 
+/** The providers each app feature can use, for the admin's menus. */
+const featureChoices = () =>
+  Object.fromEntries(Object.entries(FEATURES).map(([name, { choices }]) => [name, choices]));
+
 exports.getAdminAiSettings = async (req, res) => {
   try {
     const payload = await toAdminPayload();
-    return res.status(200).json({ ...payload, cursorModels: [] });
+    return res.status(200).json({ ...payload, featureChoices: featureChoices(), cursorModels: [] });
   } catch (error) {
     return res.status(500).json({ message: publicError(error) });
   }
@@ -38,7 +45,7 @@ exports.updateAdminAiSettings = async (req, res) => {
     await updateAiSettings(req.body || {});
     clearCursorModelsCache();
     const payload = await toAdminPayload();
-    return res.status(200).json({ ...payload, cursorModels: [] });
+    return res.status(200).json({ ...payload, featureChoices: featureChoices(), cursorModels: [] });
   } catch (error) {
     return res.status(500).json({ message: publicError(error) });
   }
@@ -53,13 +60,25 @@ exports.listAdminCursorModels = async (req, res) => {
   }
 };
 
+/** Claude models the saved key can use, newest first. */
+exports.listAdminClaudeModels = async (req, res) => {
+  try {
+    const apiKey = await getProviderKey("claude");
+    return res.status(200).json({ models: apiKey ? await listClaudeModels(apiKey) : [] });
+  } catch (error) {
+    // The admin is signed in: a refused AI key must not look like a refused session.
+    const status = [401, 403].includes(error.status) ? 400 : error.status || 502;
+    return res.status(status).json({ message: publicError(error) });
+  }
+};
+
 exports.testAdminAiProvider = async (req, res) => {
   try {
     const provider = String(req.body?.provider || "").toLowerCase();
     const typedKey = String(req.body?.apiKey || "").trim();
     const model = String(req.body?.model || "").trim();
 
-    if (!["gemini", "openai", "cursor", "grok", "groq", "ollama"].includes(provider)) {
+    if (!PROVIDERS.includes(provider)) {
       return res.status(400).json({ message: "Unknown provider" });
     }
 
@@ -96,6 +115,19 @@ exports.testAdminAiProvider = async (req, res) => {
         model: resolvedModel,
         reply: String(text || "").slice(0, 120),
       });
+    }
+
+    if (provider === "claude") {
+      const { text, model: usedModel } = await completeClaude({
+        apiKey,
+        model: resolvedModel,
+        system: "Reply with the single word OK.",
+        messages: [{ role: "user", content: "ping" }],
+        effort: "low",
+        maxTokens: 16,
+        timeoutMs: 30000,
+      });
+      return res.status(200).json({ ok: true, provider, model: usedModel || resolvedModel, reply: text.slice(0, 120) });
     }
 
     if (provider === "openai" || provider === "grok" || provider === "groq" || provider === "ollama") {
@@ -175,7 +207,9 @@ exports.testAdminAiProvider = async (req, res) => {
     }
     return res.status(400).json({ message: lastError });
   } catch (error) {
-    const status = error.status || error.response?.status || 502;
+    const failed = error.status || error.response?.status || 502;
+    // A refused key must not look like the admin's own session being refused.
+    const status = [401, 403].includes(failed) ? 400 : failed;
     return res.status(status).json({ message: publicError(error) });
   }
 };

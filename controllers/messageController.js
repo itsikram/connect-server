@@ -1,6 +1,7 @@
 const validDriveAttachment = require('../utils/personalDriveMessage');
 const { prisma, isValidId: isValidObjectId, populated } = require('../utils/db')
-const { deleteCloudinaryResources } = require('../utils/cloudinaryCleanup')
+const { deleteCloudinaryResources, deleteFilesLater } = require('../utils/cloudinaryCleanup')
+const { madeAt } = require('../utils/objectId')
 const { notifyNewChatMessage } = require('../utils/chatNotifications')
 const { deliverIfReceiverOnline, markDeliveredWithSeen, markAllSeen } = require('../utils/messageStatus')
 const { senderDisplayName } = require('../utils/messagePreview')
@@ -10,22 +11,33 @@ const { messagedContacts } = require('../utils/messagedContacts')
 const { hideChat, hiddenChatsOf, withoutHidden } = require('../utils/hiddenChats')
 const presence = require('../sockets/presence')
 const {
+    REMINDER_OMIT,
+    personId,
+    blockReason,
+    blockedIds,
+    mayReach,
+    knowEachOther,
+    sendLimitReason,
+    readMessage,
+    isReaction,
+} = require('../utils/chatRules')
+const {
     isSecureRequest,
     prepareSecureContent,
     createSecureMessage,
     withSecureState,
     openSecureMessage,
+    finishSecureMessage,
+    keepSecureMessage,
+    unlockSecureMessage,
     deleteSecureContent,
 } = require('../utils/secureMessages')
 const config = require('../config/config.json')
 
-// Reminder bookkeeping columns never leave the server (was .select('-unseenReminder...')).
-const REMINDER_OMIT = {
-    unseenReminderEmailSentAt: true,
-    unseenReminderEmailProcessingKey: true,
-    unseenReminderEmailProcessingAt: true,
-    unseenReminderEmailLastError: true,
-};
+// The clients let nobody edit a message to more than this.
+const MAX_EDITED_TEXT = 10000;
+// A client marks the messages of one screen as seen, about a hundred.
+const MAX_SEEN_IDS = 500;
 const PARENT_SELECT = { id: true, _id: true, message: true, senderId: true, attachment: true, timestamp: true, messageType: true };
 const conversationWhere = (a, b) => ({
     OR: [
@@ -34,9 +46,10 @@ const conversationWhere = (a, b) => ({
     ],
 });
 const findMessage = async (id) =>
-    (isValidObjectId(id) ? prisma.message.findUnique({ where: { id: String(id) } }) : null);
+    (isValidObjectId(id) ? prisma.message.findUnique({ where: { id: String(id) }, omit: REMINDER_OMIT }) : null);
+const WITH_PARENT = { parentDoc: { omit: REMINDER_OMIT } };
 const findMessageWithParent = async (where) =>
-    populated(await prisma.message.findFirst({ where, include: { parentDoc: true } }), 'parent');
+    populated(await prisma.message.findFirst({ where, omit: REMINDER_OMIT, include: WITH_PARENT }), 'parent');
 // Sender profile sent along with a new message to the receiver, who may be a
 // stranger: public fields only (same as sockets/messageSocket.js).
 const SENDER_PROFILE_SELECT = {
@@ -91,6 +104,16 @@ const normalizedReactions = (reactions = []) => {
 const canAccessMessage = (message, profileId) =>
     message && [String(message.senderId), String(message.receiverId)].includes(String(profileId));
 
+// Reactions and edits do not cross a block, like messages: true when it was
+// answered with a refusal.
+const refusedByBlock = async (res, message, profileId) => {
+    const me = String(profileId);
+    const other = String(message.senderId) === me ? message.receiverId : message.senderId;
+    const reason = await blockReason(me, String(other || ''));
+    if (reason) res.status(403).json({ message: 'Message blocked', reason });
+    return Boolean(reason);
+};
+
 const emitReactionUpdate = (io, message) => {
     if (!io || !message) return;
     const payload = { message: message.toObject ? message.toObject() : message, reactions: normalizedReactions(message.reacts) };
@@ -106,6 +129,7 @@ exports.removeMessageReact = async (req, res, next) => {
         const message = await findMessage(messageId);
         if (!message) return res.status(404).json({ message: 'Message not found' });
         if (!canAccessMessage(message, profileId)) return res.status(403).json({ message: 'Message access denied' });
+        if (await refusedByBlock(res, message, profileId)) return;
         message.reacts = normalizedReactions(message.reacts).filter((reaction) => String(reaction.profile) !== String(profileId));
         await prisma.message.update({ where: { id: message.id }, data: { reacts: message.reacts } });
         emitReactionUpdate(req.app.get('io'), message);
@@ -117,10 +141,11 @@ exports.addMessageReact = async (req, res, next) => {
     try {
         const profileId = req.profile && req.profile._id;
         const { messageId, reactType = '👍' } = req.body;
-        if (!reactType || typeof reactType !== 'string') return res.status(400).json({ message: 'Invalid reaction type' });
+        if (!isReaction(reactType)) return res.status(400).json({ message: 'Invalid reaction type' });
         const message = await findMessage(messageId);
         if (!message) return res.status(404).json({ message: 'Message not found' });
         if (!canAccessMessage(message, profileId)) return res.status(403).json({ message: 'Message access denied' });
+        if (await refusedByBlock(res, message, profileId)) return;
         message.reacts = normalizedReactions(message.reacts).filter((reaction) => String(reaction.profile) !== String(profileId));
         message.reacts.push({ profile: String(profileId), type: reactType });
         await prisma.message.update({ where: { id: message.id }, data: { reacts: message.reacts } });
@@ -427,13 +452,16 @@ exports.getOldMessages = async(req,res,next) => {
 exports.sendMessage = async (req, res, next) => {
     try {
         const io = req.app.get('io');
-        const { receiverId, message, attachment, parent, messageType = 'text', callType, callEvent, tempId } = req.body;
+        const { parent } = req.body;
+        const { error: refused, message, attachment, messageType, tempId } = readMessage(req.body);
         const secure = isSecureRequest(req.body);
-        // Authenticated identity is the sender; the body value is a legacy fallback only.
-        const senderId = String(req.profile?._id || req.body.senderId || '');
-        if (!senderId || !isValidObjectId(receiverId)) {
+        // The signed-in profile is the sender; the one in the body is not looked at.
+        const senderId = viewerId(req);
+        const receiverId = personId(req.body.receiverId);
+        if (!senderId || !receiverId) {
             return res.status(400).json({ message: 'senderId and receiverId are required' });
         }
+        if (refused) return res.status(400).json({ message: refused });
         let secureContent = null;
         if (secure) {
             const prepared = prepareSecureContent({ message, attachment, messageType });
@@ -445,20 +473,10 @@ exports.sendMessage = async (req, res, next) => {
 
         // The duplicate check, block check and sender profile don't depend on
         // each other: one round trip instead of three.
-        const checkBlocks = senderId && receiverId && String(senderId) !== String(receiverId);
-        const [existing, blocks, profileData, replyParent] = await Promise.all([
+        const [existing, reason, known, profileData, replyParent] = await Promise.all([
             tempId ? findMessageWithParent({ senderId, tempId: String(tempId) }) : null,
-            checkBlocks
-                ? prisma.block.findMany({
-                    where: {
-                        OR: [
-                            { profile: senderId, blocked: String(receiverId) },
-                            { profile: String(receiverId), blocked: senderId },
-                        ],
-                    },
-                    select: { profile: true },
-                })
-                : [],
+            blockReason(senderId, receiverId),
+            knowEachOther(senderId, receiverId),
             findSenderProfile(senderId),
             findReplyParent(parent, senderId, receiverId),
         ]);
@@ -471,22 +489,15 @@ exports.sendMessage = async (req, res, next) => {
         }
 
         // Prevent messaging if either user has blocked the other
-        if (checkBlocks) {
-            const senderBlockedReceiver = blocks.some((b) => b.profile === senderId);
-            const receiverBlockedSender = blocks.some((b) => b.profile === String(receiverId));
-
-            if (senderBlockedReceiver || receiverBlockedSender) {
-                return res.status(403).json({
-                    message: 'Message blocked',
-                    reason: senderBlockedReceiver ? 'You blocked this user' : 'You are blocked by this user'
-                });
-            }
-        }
+        if (reason) return res.status(403).json({ message: 'Message blocked', reason });
 
         if ((secure && typeof attachment === 'string' && attachment.startsWith('drive-chat:')) ||
             !(await validDriveAttachment(attachment, senderId, receiverId))) {
             return res.status(400).json({ message: 'Upload this Drive attachment for the selected standard chat first.' });
         }
+
+        const wait = sendLimitReason(senderId, receiverId, known);
+        if (wait) return res.status(429).json({ message: wait });
 
         const newMessage = secureContent
             ? await createSecureMessage({ room, senderId, receiverId, parent: replyTo, tempId, content: secureContent })
@@ -495,17 +506,16 @@ exports.sendMessage = async (req, res, next) => {
                     room,
                     senderId,
                     receiverId: String(receiverId),
-                    message: message == null ? undefined : String(message),
-                    attachment: attachment || undefined,
+                    message,
+                    attachment,
                     ...(replyTo ? { parent: replyTo } : {}),
                     messageType,
-                    callType,
-                    callEvent,
                     tempId: tempId == null ? undefined : String(tempId),
                     reacts: [],
                 },
                 // Returned with its reply parent, so it needs no second read.
-                include: { parentDoc: true },
+                omit: REMINDER_OMIT,
+                include: WITH_PARENT,
             });
 
         let updatedMessage = await withSecureState(
@@ -584,7 +594,7 @@ exports.getNewMessages = async (req, res, next) => {
             // If we have a lastMessageId, only get messages newer than that
             if (lastMessageId) {
                 const lastMessage = await findMessage(lastMessageId);
-                if (lastMessage) {
+                if (canAccessMessage(lastMessage, profileId)) {
                     query.timestamp = { gt: lastMessage.timestamp };
                 }
             }
@@ -598,7 +608,7 @@ exports.getNewMessages = async (req, res, next) => {
             // If we have a lastMessageId, only get messages newer than that
             if (lastMessageId) {
                 const lastMessage = await findMessage(lastMessageId);
-                if (lastMessage) {
+                if (canAccessMessage(lastMessage, profileId)) {
                     query.timestamp = { gt: lastMessage.timestamp };
                 }
             }
@@ -714,7 +724,7 @@ exports.markMessageAsSeen = async (req, res, next) => {
         }
 
         const myId = String(req.profile._id);
-        const validIds = ids.map(String).filter((id) => isValidObjectId(id));
+        const validIds = ids.slice(0, MAX_SEEN_IDS).filter((id) => typeof id === 'string' && isValidObjectId(id));
         // Only the receiver can mark a message as seen.
         const seenFilter = { id: { in: validIds }, receiverId: myId, isSeen: false };
         const toUpdate = await prisma.message.findMany({
@@ -736,9 +746,12 @@ exports.markMessageAsSeen = async (req, res, next) => {
             const io = req.app.get('io');
             if (io) {
                 // Deliver only to the two participants (all their devices),
-                // never broadcast to every connected client.
+                // never broadcast to every connected client; across a block
+                // only to my own devices.
+                const blocked = await blockedIds(myId);
                 toUpdate.forEach((m) => {
-                    io.to([m.room, String(m.senderId), String(m.receiverId)].filter(Boolean)).emit('messageSeen', {
+                    const rooms = blocked.has(String(m.senderId)) ? [myId] : [m.room, String(m.senderId), myId];
+                    io.to(rooms.filter(Boolean)).emit('messageSeen', {
                         messageId: String(m._id),
                         _id: String(m._id),
                         room: m.room,
@@ -760,7 +773,7 @@ exports.markMessageAsSeen = async (req, res, next) => {
         
     } catch (error) {
         console.error('Error marking message as seen:', error);
-        return res.status(500).json({ message: 'Internal server error', error: error.message });
+        return res.status(500).json({ message: 'Internal server error' });
     }
 };
 
@@ -814,7 +827,7 @@ exports.deleteMessage = async (req, res, next) => {
         
         // Delete the message
         await deleteMessagesWhere({ id: message.id }, [message.id]);
-        await deleteCloudinaryResources([message.attachment]);
+        await deleteCloudinaryResources([message.attachment], { owner: message.senderId, since: madeAt(message) });
         await deleteSecureContent([message.id]);
         
         // Emit real-time event to all users in the chat room
@@ -823,7 +836,7 @@ exports.deleteMessage = async (req, res, next) => {
             // Room + both participants so the other side's chat list and any
             // device without the chat open also drop the message.
             io.to([message.room, String(message.senderId), String(message.receiverId)].filter(Boolean))
-                .emit('deleteMessage', String(messageId));
+                .emit('deleteMessage', String(message.id));
         }
         
         return res.status(200).json({ message: 'Message deleted successfully' });
@@ -845,6 +858,9 @@ exports.editMessage = async (req, res, next) => {
         if (!text) {
             return res.status(400).json({ message: 'Message text is required' });
         }
+        if (text.length > MAX_EDITED_TEXT) {
+            return res.status(400).json({ message: 'This message is too long.' });
+        }
 
         const message = await findMessage(messageId);
         if (!message) {
@@ -856,6 +872,7 @@ exports.editMessage = async (req, res, next) => {
         if ((message.messageType || 'text') !== 'text' || !String(message.message || '').trim()) {
             return res.status(400).json({ message: 'Only text messages can be edited' });
         }
+        if (await refusedByBlock(res, message, viewerId(req))) return;
 
         const unchanged = text === String(message.message || '').trim();
         if (!unchanged) {
@@ -893,7 +910,7 @@ exports.editMessage = async (req, res, next) => {
 exports.deleteConversation = async (req, res, next) => {
     try {
         const profileId = String(req.profile?._id || '');
-        const connectId = req.body?.connectId;
+        const connectId = personId(req.body?.connectId);
         // `hide: true` ("Delete chat"): the person also leaves my message
         // list until there is a new message. Only my own list changes.
         const hide = req.body?.hide === true || req.body?.hide === 'true';
@@ -901,16 +918,16 @@ exports.deleteConversation = async (req, res, next) => {
         if (!profileId || !connectId) {
             return res.status(400).json({ message: 'Profile ID and connect ID are required' });
         }
-        if (hide && (!isValidObjectId(connectId) || String(connectId) === profileId)) {
+        if (hide && connectId === profileId) {
             return res.status(400).json({ message: 'Invalid connect ID' });
         }
 
         const conversationQuery = conversationWhere(profileId, connectId);
 
-        const messages = await prisma.message.findMany({ where: conversationQuery, select: { id: true, attachment: true, messageType: true } });
+        const messages = await prisma.message.findMany({ where: conversationQuery, select: { id: true, attachment: true, messageType: true, senderId: true, timestamp: true } });
         const deleted = await deleteMessagesWhere(conversationQuery, messages.map((message) => message.id));
         const result = { deletedCount: deleted.count };
-        await deleteCloudinaryResources(messages.map((message) => message.attachment));
+        deleteFilesLater(messages.map((message) => ({ url: message.attachment, owner: message.senderId, since: madeAt(message) })));
         await deleteSecureContent(messages.filter((message) => message.messageType === 'secure').map((message) => message.id));
 
         // After the messages are gone, so that nothing is newer than the moment.
@@ -953,7 +970,7 @@ exports.deleteConversation = async (req, res, next) => {
 exports.sendBump = async (req, res, next) => {
     try {
         const io = req.app.get('io');
-        const connectProfile = req.body?.connectProfile;
+        const connectProfile = personId(req.body?.connectProfile);
         // A bump always comes from the signed-in profile.
         const myProfile = req.profile?._id;
         const result = await require('../utils/sendBump').sendBump(io, {
@@ -969,37 +986,55 @@ exports.sendBump = async (req, res, next) => {
     }
 };
 
-// One-time read of a vanishing secure message by its receiver.
-exports.openSecureMessage = async (req, res, next) => {
+// What the receiver does with a vanishing secure message (utils/secureMessages.js).
+// Both participants on every device hear of it (not across a block): the
+// sender sees what happened, the receiver's other devices follow.
+const secureAction = (action, event, details) => async (req, res, next) => {
     try {
-        const result = await openSecureMessage({ messageId: req.body?.messageId, profileId: viewerId(req) });
+        const result = await action({ messageId: req.body?.messageId, profileId: viewerId(req) });
         res.set('Cache-Control', 'no-store');
         if (!result.ok) {
             return res.status(result.status || 400).json({ message: result.error, state: result.state || null });
         }
 
-        const { message, openedAt } = result;
+        const { message } = result;
         const io = req.app.get('io');
-        if (io) {
-            // Both participants on every device: the sender sees "Opened",
-            // the receiver's other devices lock the bubble.
-            io.to([message.room, String(message.senderId), String(message.receiverId)].filter(Boolean))
-                .emit('secureMessageOpened', {
+        if (io && event) {
+            const me = String(message.receiverId);
+            const sender = String(message.senderId);
+            const reachable = await mayReach(me, sender).catch(() => false);
+            io.to(reachable ? [message.room, sender, me].filter(Boolean) : [me])
+                .emit(event, {
                     messageId: String(message.id),
                     _id: String(message.id),
                     room: message.room,
-                    senderId: String(message.senderId),
-                    receiverId: String(message.receiverId),
-                    openedAt,
+                    senderId: sender,
+                    receiverId: me,
+                    ...details(result),
                 });
         }
 
-        return res.status(200).json({
-            messageId: String(message.id),
-            openedAt,
-            content: result.content,
-        });
+        const { ok, message: _row, ...rest } = result;
+        return res.status(200).json({ messageId: String(message.id), ...(event ? details(result) : {}), ...rest });
     } catch (error) {
         next(error);
     }
 };
+
+exports.openSecureMessage = secureAction(openSecureMessage, 'secureMessageOpened', ({ openedAt }) => ({ openedAt }));
+
+// The popup was closed.
+exports.finishSecureMessage = secureAction(finishSecureMessage);
+
+// "See again later": older clients show it as opened until they reload.
+exports.keepSecureMessage = secureAction(keepSecureMessage, 'secureMessageOpened', ({ secure }) => ({ ...secure }));
+
+// "Unlock": reaches the chats, their caches and the chat list as an edit that
+// also changes the kind of message.
+exports.unlockSecureMessage = secureAction(unlockSecureMessage, 'messageEdited', ({ message }) => ({
+    message: message.message,
+    attachment: message.attachment,
+    messageType: message.messageType,
+    isEdited: false,
+    editedAt: null,
+}));

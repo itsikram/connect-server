@@ -153,7 +153,7 @@ const FEED_COMMENTS = {
 };
 const FEED_POST_INCLUDE = {
     ...postInclude({ author: FEED_AUTHOR, ...FEED_COMMENTS }),
-    parentPostDoc: { select: { id: true, author: true, caption: true, photos: true, type: true, createdAt: true } },
+    parentPostDoc: { select: { id: true, author: true, caption: true, photos: true, type: true, location: true, createdAt: true, parentPost: true } },
 };
 const FEED_WATCH_INCLUDE = watchInclude({ author: FEED_AUTHOR, ...FEED_COMMENTS });
 

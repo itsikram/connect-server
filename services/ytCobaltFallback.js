@@ -1,22 +1,16 @@
 const fs = require("fs");
 const path = require("path");
 const axios = require("axios");
-const { pipeline } = require("stream/promises");
 const { getCobaltUrl } = require("../utils/cobaltTunnelSync");
+const { openOffered, readStart, saveStream } = require("./downloadFile");
 
 /**
- * Cobalt API fallback when yt-dlp is blocked on cloud IPs.
- * Set COBALT_API_URL to your instance (recommended).
- * Optional: COBALT_API_KEY for Authorization: Api-Key / Bearer.
+ * Our own Cobalt instance (the home PC, or COBALT_API_URL) for videos yt-dlp
+ * can't get. Nobody else's: every request carries COBALT_API_KEY.
  */
 const getCobaltInstances = () => {
-  const primary = getCobaltUrl() || process.env.COBALT_API_URL || "";
-  const fallback = !primary ? "https://api.cobalt.tools" : null;
-  return [
-    ...new Set(
-      [primary, fallback].filter(Boolean).map((u) => u.replace(/\/$/, "")),
-    ),
-  ];
+  const own = getCobaltUrl() || process.env.COBALT_API_URL || "";
+  return own ? [own.replace(/\/$/, "")] : [];
 };
 
 const isRemoteHomeCobalt = () => {
@@ -89,6 +83,7 @@ const requestCobalt = async (baseUrl, youtubeUrl, height, extras = {}) => {
   const res = await axios.post(endpoint, body, {
     headers: cobaltHeaders(),
     timeout: cobaltApiTimeoutMs(),
+    maxContentLength: 1024 * 1024,
     validateStatus: () => true,
   });
 
@@ -120,7 +115,8 @@ const requestCobalt = async (baseUrl, youtubeUrl, height, extras = {}) => {
   };
 };
 
-const downloadFileFromUrl = async (mediaUrl, destPath, onProgress) => {
+/** `service`: the instance that named this address. */
+const downloadFileFromUrl = async (mediaUrl, destPath, onProgress, service) => {
   let heartbeat;
   let heartbeatPct = 15;
   let downloaded = 0;
@@ -148,31 +144,21 @@ const downloadFileFromUrl = async (mediaUrl, destPath, onProgress) => {
   bumpWaitProgress();
 
   try {
-    const res = await axios.get(mediaUrl, {
-      responseType: "stream",
+    const res = await openOffered(mediaUrl, service, {
       timeout: cobaltMediaTimeoutMs(),
       headers: {
         Accept: "*/*",
         "User-Agent": "Connect-Server/1.0",
       },
-      maxRedirects: 5,
-      validateStatus: () => true,
     });
 
     if (res.status >= 400) {
-      const chunks = [];
-      for await (const chunk of res.data) chunks.push(chunk);
-      const body = Buffer.concat(chunks).toString("utf8").slice(0, 300);
-      throw new Error(`Cobalt media download HTTP ${res.status}: ${body}`);
+      throw new Error(`Cobalt media download HTTP ${res.status}: ${await readStart(res.data)}`);
     }
 
     const contentType = String(res.headers["content-type"] || "");
     if (contentType.includes("application/json")) {
-      const chunks = [];
-      for await (const chunk of res.data) chunks.push(chunk);
-      throw new Error(
-        `Cobalt returned JSON instead of video: ${Buffer.concat(chunks).toString("utf8").slice(0, 300)}`,
-      );
+      throw new Error(`Cobalt returned JSON instead of video: ${await readStart(res.data)}`);
     }
 
     const total = Number(
@@ -188,20 +174,12 @@ const downloadFileFromUrl = async (mediaUrl, destPath, onProgress) => {
       );
     }
 
-    res.data.on("data", (chunk) => {
-      downloaded += chunk.length;
-      if (total > 0) {
-        reportPct(15 + (downloaded / total) * 80);
-      } else {
-        reportPct(15 + downloaded / (512 * 1024));
-      }
+    const fileSize = await saveStream(res.data, destPath, {
+      onBytes: (size) => {
+        downloaded = size;
+        reportPct(15 + (total > 0 ? (size / total) * 80 : size / (512 * 1024)));
+      },
     });
-
-    await pipeline(res.data, fs.createWriteStream(destPath));
-
-    const fileSize = fs.existsSync(destPath)
-      ? fs.statSync(destPath).size
-      : downloaded;
 
     if (fileSize < 1000) {
       throw new Error(`Cobalt download too small (${fileSize} bytes)`);
@@ -303,7 +281,7 @@ const downloadViaCobalt = async ({
         );
         if (typeof onProgress === "function") onProgress(15);
 
-        await downloadFileFromUrl(mediaUrl, destPath, onProgress);
+        await downloadFileFromUrl(mediaUrl, destPath, onProgress, base);
 
         if (!fs.existsSync(destPath) || fs.statSync(destPath).size < 1000) {
           throw new Error("Cobalt download produced an empty file");
@@ -325,6 +303,7 @@ const downloadViaCobalt = async ({
             fs.unlinkSync(destPath);
           } catch (_) {}
         }
+        if (err.forPerson) throw err;
         if (!isRetryableCobaltError(err.message)) {
           break;
         }

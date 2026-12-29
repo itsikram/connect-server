@@ -1,42 +1,51 @@
-const { prisma } = require('./db');
+const { prisma, isValidId } = require('./db');
+const { createLimit } = require('./limits');
+const { isBlockedBetween } = require('./blocks');
 
 const findBumpProfile = (id) =>
   prisma.profile.findUnique({ where: { id }, select: { id: true, fullName: true, profilePic: true } });
 const { sendPushToProfile } = require('./pushNotifications');
 const { sendWebPushToProfile } = require('./webPush');
 
-const recentBumps = new Map();
-const BUMP_DEDUP_MS = 3000;
+// A bump shakes the screen of the other person or is a push. The button waits
+// 3 seconds; the same person feels one every 5.
+const bumpsToOne = createLimit({ windowMs: 5000, max: 1 });
+const bumpsToAll = createLimit({ windowMs: 60 * 1000, max: 20 });
 
-const shouldEmitBump = (fromId, toId) => {
-  const key = `${String(fromId)}:${String(toId)}`;
-  const last = recentBumps.get(key) || 0;
-  const now = Date.now();
-  if (now - last < BUMP_DEDUP_MS) return false;
-  recentBumps.set(key, now);
-  if (recentBumps.size > 2000) {
-    for (const [k, ts] of recentBumps) {
-      if (now - ts > 10_000) recentBumps.delete(k);
-    }
-  }
-  return true;
+const mayBump = async (fromId, toId) => {
+  const [connects, blocked] = await Promise.all([
+    prisma.profileConnect.count({ where: { profile: fromId, connect: toId } }),
+    isBlockedBetween(fromId, toId),
+  ]);
+  return connects > 0 && !blocked;
 };
 
 /**
  * Deliver a bump to a connect: realtime socket + native/web push.
+ * Throws when the database can't tell whether the two are connects.
  * @returns {{ ok: boolean, skipped?: boolean, reason?: string }}
  */
 async function sendBump(io, { connectProfile, myProfile }) {
-  const toId = String(connectProfile || '');
-  const fromId = String(myProfile || '');
-  if (!toId || !fromId) {
+  // Only an id of a person: the name of any other room would reach everybody in it.
+  if (!isValidId(connectProfile) || !isValidId(myProfile)) {
     return { ok: false, reason: 'missing_ids' };
   }
+  const toId = connectProfile;
+  const fromId = myProfile;
   if (toId === fromId) {
     return { ok: false, reason: 'self' };
   }
-  if (!shouldEmitBump(fromId, toId)) {
+  // Counted before the first wait, so that many at once don't slip through.
+  const pair = `${fromId}:${toId}`;
+  if (!bumpsToOne(pair)) {
     return { ok: true, skipped: true };
+  }
+  if (!bumpsToAll(fromId)) {
+    bumpsToOne(pair, -1);
+    return { ok: false, reason: 'too_many' };
+  }
+  if (!(await mayBump(fromId, toId))) {
+    return { ok: false, reason: 'not_connected' };
   }
 
   const [connectProfileData, myProfileData] = await Promise.all([

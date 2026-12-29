@@ -1,3 +1,5 @@
+// Used by Ludo, chess (sockets/chessSocket.js) and carrom (sockets/carromSocket.js).
+//
 // Several API servers can run behind the load balancer (PEER_SERVERS). Sockets
 // stick to one server, but the players of one game may sit on different ones,
 // so every game has exactly one owner server that runs it. The owner is a
@@ -6,6 +8,7 @@
 // through the peer socket adapter (utils/peerSocketAdapter.js).
 
 const crypto = require("crypto");
+const { sameSecret } = require("../../utils/syncSecret");
 
 const INTERNAL_PATH = "/__internal/ludo";
 const FORWARD_TIMEOUT_MS = 6000;
@@ -36,9 +39,9 @@ const ownerOf = (gameId) => {
   return urls[digest.readUInt32BE(0) % urls.length];
 };
 
-const post = async (url, body) => {
+const postTo = async (path, url, body) => {
   try {
-    const response = await fetch(`${url}${INTERNAL_PATH}`, {
+    const response = await fetch(`${url}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -54,7 +57,10 @@ const post = async (url, body) => {
   }
 };
 
-function createCluster(host) {
+// `path` keeps the games of one kind (Ludo, chess, carrom) apart: each has its own
+// host and its own internal route.
+function createCluster(host, { path = INTERNAL_PATH } = {}) {
+  const post = (url, body) => postTo(path, url, body);
   const isLocal = (gameId) => ownerOf(gameId) === selfUrl();
 
   /** Runs a game action on the server that owns the game. */
@@ -81,9 +87,8 @@ function createCluster(host) {
 
   const attachRoute = (app) => {
     if (!app || peerUrls().length === 0) return;
-    app.post(INTERNAL_PATH, async (req, res) => {
-      const secret = getSecret();
-      if (!secret || req.get("x-connect-internal-secret") !== secret) {
+    app.post(path, async (req, res) => {
+      if (!sameSecret(req.get("x-connect-internal-secret"), getSecret())) {
         return res.status(403).json({ ok: false, error: "forbidden" });
       }
       const { action, profileId, payload, ctx } = req.body || {};

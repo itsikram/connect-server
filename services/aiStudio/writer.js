@@ -103,7 +103,7 @@ const runWriter = async (writer, prompt, { maxTokens = 2000, temperature = 0.85 
   const models = await resolveModels();
   if (writer === "claude") {
     const apiKey = await getStudioKey("claude");
-    const result = await completeClaude({ apiKey, model: models.claude, system: SYSTEM, prompt, maxTokens, temperature });
+    const result = await completeClaude({ apiKey, model: models.claude, system: SYSTEM, prompt, maxTokens, json: true });
     return { text: result.text, writer: "claude", model: result.model };
   }
   const apiKey = await getStudioKey("gemini");
@@ -145,6 +145,8 @@ const withFallback = async (requested, prompt, parse, opts) => {
         const result = await runWriter(writer, prompt, opts);
         return { data: parse(result.text), writer: result.writer, model: result.model };
       } catch (error) {
+        // A refusal is an answer: another writer is not asked to get around it
+        if (error.refusal) throw error;
         lastError = error;
         // Configuration / auth problems will not fix themselves on a retry
         if (error.status && error.status < 500 && error.status !== 429 && !/JSON|usable|object/i.test(error.message)) break;

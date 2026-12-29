@@ -86,6 +86,7 @@ const clean = (value) => {
 
 const envKeyFor = (provider) => {
   if (provider === "claude") return clean(process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY);
+  if (provider === "gemini") return clean(process.env.GEMINI_API_KEY || process.env.REACT_APP_GEMINI_API_KEY);
   if (provider === "heygen") return clean(process.env.HEYGEN_API_KEY);
   return "";
 };
@@ -127,6 +128,8 @@ const loadStudioSettings = async ({ fresh = false } = {}) => {
       geminiImage: clean(row.geminiImageModel),
     },
     defaults: normalizeDefaults(row.defaults),
+    postStyle: jsonObject(jsonObject(row.defaults).postStyle),
+    freeContent: jsonObject(jsonObject(row.defaults).freeContent),
     updatedAt: row.updatedAt,
   };
   cache = { at: Date.now(), doc };
@@ -138,23 +141,50 @@ const getStudioKey = async (provider) => {
   const doc = await loadStudioSettings();
   const saved = doc.keys[provider];
   if (saved) return saved;
-  if (provider === "gemini") return clean(await getProviderKey("gemini"));
+  // Claude and Gemini keys are shared with every AI feature (Settings → AI)
+  if (provider === "claude" || provider === "gemini") return clean(await getProviderKey(provider));
   return envKeyFor(provider);
 };
 
 const resolveModels = async () => {
   const doc = await loadStudioSettings();
-  let geminiText = doc.models.geminiText;
-  if (!geminiText) {
-    const ai = await loadAiSettings().catch(() => null);
-    geminiText = ai?.models?.gemini || process.env.GEMINI_MODEL || "gemini-flash-latest";
-  }
+  const ai = await loadAiSettings().catch(() => null);
+  const geminiText =
+    doc.models.geminiText || ai?.models?.gemini || process.env.GEMINI_MODEL || "gemini-flash-latest";
+  // A key of its own keeps the studio's own model; the shared key brings the
+  // model chosen in Settings → AI.
+  const ownClaudeKey = doc.keys.claude || envKeyFor("claude");
   return {
-    claude: doc.models.claude || DEFAULT_CLAUDE_MODEL,
+    claude: doc.models.claude || (!ownClaudeKey && ai?.models?.claude) || DEFAULT_CLAUDE_MODEL,
     geminiText,
     geminiImage: doc.models.geminiImage || DEFAULT_GEMINI_IMAGE_MODEL,
   };
 };
+
+/**
+ * How scheduled AI posts look (Admin → AI Posts). Kept inside the studio's
+ * defaults because live databases get no new columns by themselves.
+ */
+const loadPostStyle = async () => (await loadStudioSettings()).postStyle;
+// One save at a time: each reads the whole column and writes it back
+let saving = Promise.resolve();
+const saveDefaults = (change) => {
+  const next = saving.then(async () => {
+    const { defaults, postStyle, freeContent } = await loadStudioSettings({ fresh: true });
+    await prisma.aIStudioSettings.update({
+      where: { singletonKey: "default" },
+      data: { defaults: { ...defaults, postStyle, freeContent, ...change({ freeContent }) } },
+    });
+    cache = { at: 0, doc: null };
+  });
+  saving = next.catch(() => {});
+  return next;
+};
+const savePostStyle = (postStyle) => saveDefaults(() => ({ postStyle }));
+
+/** Free content (Pexels, Pixabay, NASA): keys, posting times. Holds keys, so never send it to a browser. */
+const loadFreeContent = async (options) => (await loadStudioSettings(options)).freeContent;
+const saveFreeContent = (patch) => saveDefaults(({ freeContent }) => ({ freeContent: { ...freeContent, ...patch } }));
 
 const keyHint = (key) => (key ? `…${key.slice(-4)}` : "");
 
@@ -168,7 +198,7 @@ const toAdminSettings = async () => {
     const key = await getStudioKey(provider);
     configured[provider] = Boolean(key);
     hints[provider] = keyHint(key);
-    sources[provider] = doc.keys[provider] ? "studio" : key ? (provider === "gemini" ? "ai-settings" : "env") : "";
+    sources[provider] = doc.keys[provider] ? "studio" : !key ? "" : envKeyFor(provider) ? "env" : "ai-settings";
   }
   return {
     configured,
@@ -203,7 +233,10 @@ const saveStudioSettings = async (patch = {}) => {
       }
     }
   }
-  if (patch.defaults && typeof patch.defaults === "object") data.defaults = normalizeDefaults(patch.defaults);
+  if (patch.defaults && typeof patch.defaults === "object") {
+    const { postStyle, freeContent } = await loadStudioSettings({ fresh: true });
+    data.defaults = { ...normalizeDefaults(patch.defaults), postStyle, freeContent };
+  }
   await prisma.aIStudioSettings.upsert({
     where: { singletonKey: "default" },
     update: data,
@@ -224,7 +257,11 @@ const shapeItem = (row) =>
 
 module.exports = {
   ensureTables,
+  loadFreeContent,
+  loadPostStyle,
   loadStudioSettings,
+  saveFreeContent,
+  savePostStyle,
   saveStudioSettings,
   toAdminSettings,
   getStudioKey,

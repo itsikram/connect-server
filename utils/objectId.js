@@ -15,14 +15,17 @@ function newId() {
   return buf.toString("hex");
 }
 
-const OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
+// Lower case only, as every id is written. MySQL finds a row for an id in
+// capitals too, but a comparison in the code (is this me? is this the owner?)
+// would not see that the two are the same.
+const OBJECT_ID_RE = /^[0-9a-f]{24}$/;
 
 /** Replacement for mongoose.Types.ObjectId.isValid / isValidObjectId. */
 function isValidId(value) {
-  if (value == null) return false;
-  const str = String(value);
+  // Clients can send lists and objects where an id belongs.
+  if (typeof value !== "string") return false;
   // Ids from the cuid() fallback are 25 chars of [a-z0-9].
-  return OBJECT_ID_RE.test(str) || /^c[a-z0-9]{24}$/.test(str);
+  return OBJECT_ID_RE.test(value) || /^c[a-z0-9]{24}$/.test(value);
 }
 
 /** Creation time of an ObjectId-style id (replacement for ObjectId#getTimestamp). */
@@ -32,4 +35,13 @@ function idTimestamp(id) {
   return new Date(parseInt(str.slice(0, 8), 16) * 1000);
 }
 
-module.exports = { newId, isValidId, idTimestamp };
+/**
+ * When a row was really made. The time saved with a message can be the one a
+ * phone gave (readLate in chatRules.js); its id is always made here.
+ */
+function madeAt({ id, timestamp } = {}) {
+  const made = idTimestamp(id);
+  return made && !(new Date(timestamp) > made) ? made : timestamp;
+}
+
+module.exports = { newId, isValidId, idTimestamp, madeAt };

@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createAdminRoleMiddleware } = require("./isAdminRole");
+const { createAdminRoleMiddleware, isModeratorRole } = require("./isAdminRole");
 
 const createResponse = () => ({
   statusCode: 200,
@@ -40,4 +40,18 @@ test("rejects a non-admin account on all payment admin routes", async () => {
     assert.equal(response.body.message, "Administrator role required", path);
     assert.equal(nextCalled, false, path);
   }
+});
+
+test("each role gets exactly its own rights", async () => {
+  const may = async (roles, role) => {
+    let passed = false;
+    const middleware = createAdminRoleMiddleware({ roles, authenticate: async (req, _res, next) => next((req.admin = { role })) });
+    await middleware({}, createResponse(), () => (passed = true));
+    return passed;
+  };
+  const everyone = ["viewer", "moderator", "admin", "superAdmin", undefined, "Admin", "__proto__"];
+  const allowed = async (roles) => (await Promise.all(everyone.map((role) => may(roles, role)))).map(Number).join("");
+  assert.equal(await allowed(undefined), "0011000");
+  assert.equal(await allowed(new Set(["moderator", "admin", "superAdmin"])), "0111000");
+  assert.equal(typeof isModeratorRole, "function");
 });
