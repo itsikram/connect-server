@@ -1,8 +1,10 @@
 // End-to-end tests for walkie-talkie signalling: real Socket.IO server +
 // clients, database stubbed. Run: node --test sockets/walkieSocket.test.js
 process.env.WALKIE_FLOOR_MAX_MS = '300';
-process.env.WALKIE_INVITE_REPEAT_MS = '1';
-process.env.WALKIE_PUSH_REPEAT_MS = '1';
+// No pause at all: with 1 ms a quick machine sends two invites in the same
+// millisecond, the second is dropped and five tests fail (0 would mean the default).
+process.env.WALKIE_INVITE_REPEAT_MS = '-1';
+process.env.WALKIE_PUSH_REPEAT_MS = '-1';
 process.env.WALKIE_RINGS_PER_MINUTE = '60';
 
 const test = require('node:test');
