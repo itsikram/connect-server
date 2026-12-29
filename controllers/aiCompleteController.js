@@ -1181,7 +1181,7 @@ const shrinkMessageImages = (messages) =>
   );
 
 /** The chosen provider first, then every enabled and configured alternative. */
-const providerCandidates = async ({ provider, model, apiKey, messages }) => {
+const providerCandidates = async ({ provider, model, apiKey, messages, models = {} }) => {
   const pictures = hasImages(messages);
   const modelFor = (name, usual) => (name === "groq" && pictures ? GROQ_VISION_MODEL : usual);
   // Someone using their own key asked for exactly that provider.
@@ -1194,7 +1194,7 @@ const providerCandidates = async ({ provider, model, apiKey, messages }) => {
     if (!status.configured?.[name] || !status.models?.[name]) continue;
     others.push({
       provider: name,
-      model: modelFor(name, status.models[name]),
+      model: modelFor(name, models[name] || status.models[name]),
       apiKey: await getProviderKey(name),
     });
   }
@@ -1516,6 +1516,7 @@ const forCandidate = ({ schema, effort, timeoutMs, maxTokens, ...request }, { pr
  * the one the admin chose for `feature`; when it cannot answer, the other
  * configured ones are tried. `fallback: false` never asks another provider.
  *
+ * `models` names another model for a provider, also when it only helps out.
  * `schema` (plain JSON schema) returns JSON text; `effort` is how hard Claude
  * works on it.
  */
@@ -1523,6 +1524,7 @@ const completeForFeature = async ({
   feature,
   provider: wanted = "",
   model = "",
+  models = {},
   system,
   messages,
   json = false,
@@ -1548,7 +1550,8 @@ const completeForFeature = async ({
   for (let attempt = 0; ; attempt += 1) {
     const all = await providerCandidates({
       provider,
-      model: (provider === first && model) || status.models?.[provider],
+      model: (provider === first && model) || models[provider] || status.models?.[provider],
+      models,
       messages,
     });
     const candidates = fallback ? all : all.filter((candidate) => candidate.provider === provider);
