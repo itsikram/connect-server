@@ -64,3 +64,49 @@ test("starting a download or reading a post needs a Connect login", () => {
     assert.ok(r.route.stack.some((l) => l.handle === isAuth), `POST /api/fb-download${path} uses isAuth`);
   }
 });
+
+const { parseFacebookPage } = require("./facebookPage");
+const { linuxBuild } = require("../scripts/install-yt-dlp");
+
+const cdn = (name) => `https://video.xx.fbcdn.net/o1/${name}.mp4?oe=1&tag=x`;
+const json = (url) => (url ? JSON.stringify(url).replace(/\//g, "\\/") : "null");
+const block = (id, hd, sd) =>
+  `{"id":"${id}","manifest":"${" ".repeat(6000)}","dash_manifest_url":"https:\\/\\/www.facebook.com\\/dash_mpd_debug.mpd?v=${id}&dummy=.mpd","browser_native_sd_url":${json(sd)},"browser_native_hd_url":${json(hd)}}`;
+const page = (...blocks) =>
+  `<meta property="og:description" content="Caf&#xe9; &amp; &quot;tea&quot; &#x1f60d;" /><meta property="og:title" content="9K views | T | Page" />` +
+  `<meta property="og:url" content="https://www.facebook.com/x/videos/title/1111111111/" /><meta property="og:image" content="https://scontent.xx.fbcdn.net/a.jpg?a=1&amp;b=2" />${blocks.join(",")}`;
+
+test("the page of a post gives the best file of that video, its caption and picture", () => {
+  const html = page(block("2222222222", cdn("other-hd"), cdn("other-sd")), block("1111111111", cdn("hd"), cdn("sd")));
+  assert.deepEqual(parseFacebookPage(html, { videoId: "1111111111" }), {
+    id: "1111111111",
+    videoUrl: cdn("hd"),
+    title: "9K views | T | Page",
+    description: 'Café & "tea" 😍',
+    thumbnail: "https://scontent.xx.fbcdn.net/a.jpg?a=1&b=2",
+  });
+  assert.equal(parseFacebookPage(html).videoUrl, cdn("hd"), "the number comes from the page when the link has none");
+  assert.equal(parseFacebookPage(page(block("1111111111", null, cdn("sd"))), { videoId: "1111111111" }).videoUrl, cdn("sd"));
+});
+
+test("H.264 is taken before VP9, which iPhones can't keep", () => {
+  const tagged = (name, tag) => `${cdn(name)}&efg=${encodeURIComponent(Buffer.from(JSON.stringify({ vencode_tag: tag })).toString("base64"))}`;
+  const vp9 = tagged("hd", "xpv_progressive.FACEBOOK..C3.576.compressed_source");
+  const h264 = tagged("sd", "xpv_progressive.FACEBOOK..C3.360.dash_baseline_3_v1");
+  const read = (hd, sd) => parseFacebookPage(page(block("1111111111", hd, sd)), { videoId: "1111111111" }).videoUrl;
+  assert.equal(read(vp9, h264), h264);
+  assert.equal(read(vp9, null), vp9);
+});
+
+test("a post without a file never gives the next reel, or a file from elsewhere", () => {
+  const next = block("2222222222", cdn("other-hd"), cdn("other-sd"));
+  assert.equal(parseFacebookPage(page(block("1111111111", null, null), next), { videoId: "1111111111" }).videoUrl, "");
+  assert.equal(parseFacebookPage(page(block("1111111111", "https://evil.example/v.mp4", null)), { videoId: "1111111111" }).videoUrl, "");
+  assert.equal(parseFacebookPage("", {}).videoUrl, "");
+});
+
+test("a musl system gets the yt-dlp build that starts there", () => {
+  assert.equal(linuxBuild(true, "x64"), "yt-dlp_musllinux");
+  assert.equal(linuxBuild(true, "arm64"), "yt-dlp_musllinux_aarch64");
+  assert.equal(linuxBuild(false, "x64"), "yt-dlp_linux");
+});

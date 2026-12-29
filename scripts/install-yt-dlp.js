@@ -5,12 +5,35 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const { spawnSync } = require('child_process');
 
 const BIN_DIR = path.join(__dirname, '..', 'bin');
 
+// Small Linux systems (Alpine) have musl in place of glibc. The usual build
+// can't start there: "spawn .../yt-dlp ENOENT", although the file is there.
+const isMusl = () => {
+    if (process.platform !== 'linux') return false;
+    try {
+        return !process.report.getReport().header.glibcVersionRuntime;
+    } catch (_) {
+        return fs.existsSync('/etc/alpine-release');
+    }
+};
+
+const linuxBuild = (musl = isMusl(), arch = process.arch) =>
+    `yt-dlp_${musl ? 'musllinux' : 'linux'}${arch === 'arm64' ? '_aarch64' : ''}`;
+
+/** Does it start here at all? */
+const runs = (file) => {
+    const result = spawnSync(file, ['--version'], { timeout: 60000, encoding: 'utf8', windowsHide: true });
+    if (result.status === 0) return true;
+    console.warn(`[install-yt-dlp] ${file} does not run: ${result.error?.message || result.stderr || `code ${result.status}`}`);
+    return false;
+};
+
 const RELEASES = {
     linux: {
-        url: 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux',
+        url: `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${linuxBuild()}`,
         filename: 'yt-dlp',
     },
     win32: {
@@ -62,7 +85,8 @@ async function main() {
         !fs.existsSync(dest) ||
         process.env.RENDER === 'true' ||
         process.env.YT_DLP_FORCE_UPDATE === 'true' ||
-        fs.existsSync('/.dockerenv');
+        fs.existsSync('/.dockerenv') ||
+        !runs(dest);
 
     if (!shouldRefresh) {
         console.log(`[install-yt-dlp] Already installed: ${dest}`);
@@ -79,6 +103,7 @@ async function main() {
             fs.chmodSync(dest, 0o755);
         }
         console.log(`[install-yt-dlp] Installed/updated: ${dest}`);
+        runs(dest); // says so in the build log when it doesn't
     } catch (err) {
         try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
         if (fs.existsSync(dest)) {
@@ -89,7 +114,11 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error('[install-yt-dlp] Failed:', err.message);
-    process.exit(0);
-});
+if (require.main === module) {
+    main().catch((err) => {
+        console.error('[install-yt-dlp] Failed:', err.message);
+        process.exit(0);
+    });
+}
+
+module.exports = { linuxBuild };

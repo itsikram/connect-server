@@ -5,8 +5,9 @@
  * video's direct fbcdn MP4 link together with the post caption (which the user
  * may have edited). We try, in order:
  *   1. that direct fbcdn link (works for anything the user could watch),
- *   2. yt-dlp on the post / reel URL (public videos),
- *   3. Cobalt on the post / reel URL.
+ *   2. the link in the post's own page (public videos; needs no other program),
+ *   3. yt-dlp on the post / reel URL,
+ *   4. Cobalt on the post / reel URL.
  * The file then goes to media storage like a YouTube download and, when asked,
  * is posted to Watch with the caption.
  *
@@ -32,6 +33,7 @@ const {
 const { startYtDlp } = require("./ytDlpProcess");
 const { tell, saveStream } = require("./downloadFile");
 const { publicGet } = require("../utils/publicFetch");
+const { readFacebookPage } = require("./facebookPage");
 const { getStandaloneBinaryPath, isPart, wasTooLarge, PART_ONLY } = require("./ytDlpRunner");
 const {
   getCobaltInstances,
@@ -176,6 +178,22 @@ const commonYtDlpArgs = () => [
 const fetchFacebookInfo = async (pageUrl) => {
   const url = normalizeFacebookUrl(pageUrl);
   if (!url) throw new Error("Not a Facebook link");
+  try {
+    const page = await readFacebookPage(url, extractFacebookVideoId(url));
+    if (page.description || page.videoUrl) {
+      return {
+        id: page.id || null,
+        caption: captionFromYtDlpInfo(page),
+        title: cleanCaption(page.title).slice(0, 200),
+        uploader: "",
+        thumbnail: page.thumbnail,
+        duration: null,
+        videoUrl: page.videoUrl || null,
+      };
+    }
+  } catch (err) {
+    console.warn("[fb-download] page not read:", err.message);
+  }
   const { stdout } = await runYtDlp([...commonYtDlpArgs(), "-J", "--", url], { timeoutMs: INFO_TIMEOUT_MS });
   const info = JSON.parse(stdout);
   const progressive = (info.formats || []).filter(
@@ -232,7 +250,7 @@ const downloadDirect = async ({ mediaUrl, destPath, onProgress }) => {
   return destPath;
 };
 
-/** 2. yt-dlp on the page URL; returns the file and the metadata it printed. */
+/** 3. yt-dlp on the page URL; returns the file and the metadata it printed. */
 const downloadWithYtDlpFacebook = async ({ pageUrl, outputPrefix, onProgress }) => {
   fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
   const output = path.join(DOWNLOAD_DIR, `${outputPrefix}_ytdlp.%(ext)s`);
@@ -285,7 +303,7 @@ const downloadWithYtDlpFacebook = async ({ pageUrl, outputPrefix, onProgress }) 
   return { filePath, meta };
 };
 
-/** 3. Cobalt on the page URL. */
+/** 4. Cobalt on the page URL. */
 const downloadWithCobaltFacebook = async ({ pageUrl, destPath, onProgress }) => {
   let lastError = null;
   for (const instance of getCobaltInstances()) {
@@ -324,16 +342,31 @@ const runFacebookJob = async ({ progressId, baseUrl, pageUrl, videoUrl, caption,
     let source = null;
     const onProgress = (pct) => report({ stage: "downloading", pct: Math.min(90, Math.max(5, pct)) });
 
-    if (videoUrl && isFacebookMediaUrl(videoUrl)) {
+    const saveDirect = async (mediaUrl, name) => {
       const dest = path.join(DOWNLOAD_DIR, `${progressId}_fb.mp4`);
       try {
         report({ stage: "downloading", pct: 8 });
-        filePath = await downloadDirect({ mediaUrl: videoUrl, destPath: dest, onProgress });
-        source = "facebook-direct";
+        filePath = await downloadDirect({ mediaUrl, destPath: dest, onProgress });
+        source = name;
       } catch (err) {
         removeQuietly(dest);
-        failures.push(`direct: ${err.message}`);
-        console.warn("[fb-download] direct link failed:", err.message);
+        failures.push(`${name}: ${err.message}`);
+        console.warn(`[fb-download] ${name} link failed:`, err.message);
+      }
+    };
+
+    if (videoUrl && isFacebookMediaUrl(videoUrl)) await saveDirect(videoUrl, "facebook-direct");
+
+    if (!filePath && pageUrl && isFacebookPageUrl(pageUrl)) {
+      try {
+        const url = normalizeFacebookUrl(pageUrl);
+        const page = await readFacebookPage(url, extractFacebookVideoId(url));
+        meta = page;
+        if (isFacebookMediaUrl(page.videoUrl)) await saveDirect(page.videoUrl, "facebook-page");
+        else failures.push("facebook-page: no video link in the page");
+      } catch (err) {
+        failures.push(`facebook-page: ${err.message}`);
+        console.warn("[fb-download] page not read:", err.message);
       }
     }
 
@@ -342,7 +375,7 @@ const runFacebookJob = async ({ progressId, baseUrl, pageUrl, videoUrl, caption,
         report({ stage: "downloading", pct: 8, source: "yt-dlp" });
         const result = await downloadWithYtDlpFacebook({ pageUrl, outputPrefix: progressId, onProgress });
         filePath = result.filePath;
-        meta = result.meta;
+        meta = result.meta || meta;
         source = "yt-dlp";
       } catch (err) {
         failures.push(`yt-dlp: ${err.message}`);
