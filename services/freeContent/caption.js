@@ -1,6 +1,5 @@
 // The words under a free photo or video, by whichever AI writes captions.
 const { completeForFeature } = require("../../controllers/aiCompleteController");
-const { providerForFeature } = require("../../utils/aiSettingsStore");
 const { uniqueTags } = require("../socialPosts/writer");
 
 const SYSTEM = `You write short posts for Connect, a friendly social network with many readers in Bangladesh.
@@ -65,11 +64,9 @@ const plainCaption = (item) => ({ caption: item.title || "", hashtags: uniqueTag
 /** Never throws: without a working AI the title is used, and `warning` says so. */
 const writeCaption = async (item, { language = "Bangla" } = {}) => {
   try {
-    const provider = await providerForFeature("captions");
     const answer = await inTurn(() => completeForFeature({
       feature: "captions",
-      provider,
-      model: provider === "groq" ? GROQ_MODEL : "",
+      models: { groq: GROQ_MODEL },
       system: /bangla|bengali|বাংলা/i.test(language) ? `${SYSTEM}\n${BANGLA}` : SYSTEM,
       messages: [{
         role: "user",

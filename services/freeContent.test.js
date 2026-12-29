@@ -52,7 +52,7 @@ let web = async () => ({ status: 500 });
 const calls = [];
 const axios = { get: async (url, config = {}) => (calls.push({ url, ...config }), web(url, config)), head: async (url) => ({ status: 200, headers: { "content-length": /orig/.test(url) ? "900000000" : "5000000" } }) };
 stub("axios", axios);
-stub("../utils/aiSettingsStore", { getProviderKey: async () => "", loadAiSettings: async () => ({ models: {} }), providerForFeature: async () => "groq" });
+stub("../utils/aiSettingsStore", { getProviderKey: async () => "", loadAiSettings: async () => ({ models: {} }) });
 
 const sources = require("./freeContent/sources");
 const schedule = require("./freeContent/schedule");
@@ -165,7 +165,7 @@ test("captions wait out a busy AI, one at a time", async () => {
     await new Promise((resolve) => setTimeout(resolve, 3));
     open -= 1;
     if (busy) throw Object.assign(new Error("limit"), { status: 429 });
-    assert.equal(request.model, "openai/gpt-oss-120b");
+    assert.equal(request.models.groq, "openai/gpt-oss-120b");
     return working(request);
   };
   const written = await Promise.all([1, 2, 3].map(() => writeCaption({ source: "nasa", kind: "image", title: "Moon" })));
