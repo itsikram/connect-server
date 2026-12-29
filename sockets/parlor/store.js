@@ -143,37 +143,41 @@ function createParlorStore(key) {
     data: { path: "$.gameId", equals: String(gameId) },
   });
 
-  // Bell entry and push for an invitation (see inviteFor in ./core.js).
+  // Bell entry, push and inbox message for an invitation (see inviteFor in ./core.js).
   const notifyInvite = async (io, invite) => {
     if (!ready() || !isProfileId(invite?.to)) return;
     try {
-      const { saveNotification } = require("../../controllers/notificationController");
+      const { announceInvite } = require("../rooms/invitation");
       // One open invite per game in the bell: drop the previous one first.
       await getDb().prisma.notification.deleteMany({ where: inviteWhere(invite.to, invite.gameId) });
-      await saveNotification(io, {
-        receiverId: String(invite.to),
-        title: `${title} Invitation`,
-        text: invite.reinvite
-          ? `${invite.name} is waiting for you in your ${title} game`
-          : `${invite.name} invited you to play ${title}`,
-        icon: invite.avatar || null,
-        link: `/${route}/${encodeURIComponent(invite.gameId)}`,
-        type,
-        pushTag: `${key}-invite-${invite.gameId}`,
-        data: {
-          gameId: invite.gameId,
-          inviterId: invite.by,
-          inviterName: invite.name,
-          inviterAvatar: invite.avatar,
-          by: invite.by,
-          name: invite.name,
-          avatar: invite.avatar,
-          reinvite: invite.reinvite,
-          inviteId: invite.inviteId,
+      await announceInvite(io, {
+        game: key,
+        title,
+        notification: {
+          receiverId: String(invite.to),
+          title: `${title} Invitation`,
+          text: invite.reinvite
+            ? `${invite.name} is waiting for you in your ${title} game`
+            : `${invite.name} invited you to play ${title}`,
+          icon: invite.avatar || null,
+          link: `/${route}/${encodeURIComponent(invite.gameId)}`,
+          type,
+          pushTag: `${key}-invite-${invite.gameId}`,
+          data: {
+            gameId: invite.gameId,
+            inviterId: invite.by,
+            inviterName: invite.name,
+            inviterAvatar: invite.avatar,
+            by: invite.by,
+            name: invite.name,
+            avatar: invite.avatar,
+            reinvite: invite.reinvite,
+            inviteId: invite.inviteId,
+          },
         },
       });
     } catch (_e) {
-      // The live socket invite already went out; the bell entry is a bonus.
+      // The live socket invite already went out; the rest is a bonus.
     }
   };
 

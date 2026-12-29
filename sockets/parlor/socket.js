@@ -30,6 +30,7 @@
 const { createParlorHost } = require("./host");
 const { createParlorStore } = require("./store");
 const { createCluster } = require("../ludo/cluster");
+const { withRooms } = require("../rooms/withRooms");
 const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("../ludo/guard");
 const { profileIdOf } = require("../socketAuth");
 
@@ -38,6 +39,9 @@ const { profileIdOf } = require("../socketAuth");
 const AIMS = { perSecond: 15, atOnce: 5 };
 const MOVES = { perSecond: 5, atOnce: 10 };
 const MAX_AIM_LENGTH = 400;
+
+// Answers that say: this person has no business at the table.
+const NOT_IN = new Set(["not_found", "not_member", "password"]);
 
 const LOUD_EVENTS = new Set(["action-error", "hook-error", "save-failed", "restore-failed"]);
 
@@ -109,7 +113,7 @@ function createParlorSocket(game, { store = createParlorStore(game.key), timings
         );
       },
     };
-    const host = createParlorHost({ game, io, store, hooks, log, timings });
+    const host = withRooms(createParlorHost({ game, io, store, hooks, log, timings }), { game: key, io, roomOf: room, store });
     const cluster = createCluster(host, { path: `/__internal/${key}` });
     runtime = { host, cluster };
     runtimes.set(io, runtime);
@@ -208,7 +212,7 @@ function createParlorSocket(game, { store = createParlorStore(game.key), timings
         enterRoom(gameId);
         const result = await call(action, gameId, payload);
         if (!result?.ok) {
-          if (result?.error === "not_found" || result?.error === "not_member") exitRoom(gameId);
+          if (NOT_IN.has(result?.error)) exitRoom(gameId);
           if (result?.error === "not_found") {
             socket.emit(named("game:removed"), { gameId, reason: "not_found", serverTs: Date.now() });
           }
@@ -289,7 +293,7 @@ function createParlorSocket(game, { store = createParlorStore(game.key), timings
       if (!joined.has(gameId)) enterRoom(gameId);
       call("presence", gameId, {})
         .then((result) => {
-          if (result?.error === "not_found" || result?.error === "not_member") exitRoom(gameId);
+          if (NOT_IN.has(result?.error)) exitRoom(gameId);
         })
         .catch(() => {});
     });
@@ -332,6 +336,8 @@ function createParlorSocket(game, { store = createParlorStore(game.key), timings
     connect,
     /** Internal route other API servers use to reach the games this one owns. */
     attachRelayRoute: (app, io) => runtimeFor(io).cluster.attachRoute(app),
+    /** Asks the server that runs a game, for ../roomSocket.js. */
+    clusterFor: (io) => runtimeFor(io).cluster,
     /** The tables of this server, for Routes/agoraRoutes.js. */
     hostFor: (io) => runtimeFor(io).host,
   };

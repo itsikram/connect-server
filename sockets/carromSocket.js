@@ -30,6 +30,7 @@
 const { createCarromHost } = require("./carrom/host");
 const store = require("./carrom/store");
 const { createCluster } = require("./ludo/cluster");
+const { withRooms } = require("./rooms/withRooms");
 const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("./ludo/guard");
 const { profileIdOf } = require("./socketAuth");
 
@@ -85,7 +86,7 @@ const runtimeFor = (io) => {
       );
     },
   };
-  const host = createCarromHost({ io, store, hooks, log });
+  const host = withRooms(createCarromHost({ io, store, hooks, log }), { game: "carrom", io, roomOf: room, store });
   const cluster = createCluster(host, { path: "/__internal/carrom" });
   runtime = { io, host, cluster };
   runtimes.set(io, runtime);
@@ -213,6 +214,7 @@ function carromSocket(io, socket, profileId) {
           exitRoom(gameId);
           socket.emit("carrom:game:removed", { gameId, reason: "not_found", serverTs: Date.now() });
         }
+        if (result?.error === "password") exitRoom(gameId);
         reportError(result, gameId);
       } else if (result.state) {
         socket.emit("carrom:state", result.state);
@@ -290,7 +292,7 @@ function carromSocket(io, socket, profileId) {
     if (!joined.has(gameId)) enterRoom(gameId);
     call("presence", gameId, {})
       .then((result) => {
-        if (result?.error === "not_found") exitRoom(gameId);
+        if (result?.error === "not_found" || result?.error === "password") exitRoom(gameId);
       })
       .catch(() => {});
   });
@@ -331,6 +333,9 @@ function carromSocket(io, socket, profileId) {
 
 /** Internal route other API servers use to reach the games this one owns. */
 carromSocket.attachRelayRoute = (app, io) => runtimeFor(io).cluster.attachRoute(app);
+
+/** Asks the server that runs a game, for ./roomSocket.js. */
+carromSocket.clusterFor = (io) => runtimeFor(io).cluster;
 
 /** The rooms of this server, for Routes/agoraRoutes.js. */
 carromSocket.hostFor = (io) => runtimeFor(io).host;

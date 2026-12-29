@@ -8,6 +8,7 @@ const { COMMENT_FILE, commentFiles } = require('../services/contentShape')
 const officialConnect = require('./officialConnect')
 const chessStore = require('../sockets/chess/store')
 const carromStore = require('../sockets/carrom/store')
+const { sharedRegistry } = require('../sockets/rooms/registry')
 const { createParlorStore, NAMES: PARLOR_GAMES } = require('../sockets/parlor/store')
 
 const parlorStores = Object.keys(PARLOR_GAMES).map(createParlorStore)
@@ -54,6 +55,7 @@ const deleteUserData = async (profileId) => {
     const hasOfficialTable = await officialConnect.ensureTable().then(() => true, () => false)
     const hasChessTable = await chessStore.ensureTable().then(() => true, () => false)
     const hasCarromTable = await carromStore.ensureTable().then(() => true, () => false)
+    const hasRoomsTable = await sharedRegistry().ensureTable().then(() => true, () => false)
     const parlorTables = []
     for (const store of parlorStores) {
         if (await store.ensureTable().then(() => true, () => false)) parlorTables.push(store)
@@ -124,6 +126,7 @@ const deleteUserData = async (profileId) => {
         ...(hasChessTable ? [chessStore.deletesForProfile(profileId)] : []),
         ...(hasCarromTable ? [carromStore.deletesForProfile(profileId)] : []),
         ...parlorTables.map((store) => store.deletesForProfile(profileId)),
+        ...(hasRoomsTable ? [sharedRegistry().deletesForProfile(profileId)] : []),
 
         // Rows keyed by the User id
         prisma.savedVideo.deleteMany({ where: byUserId }),

@@ -131,8 +131,9 @@ const NO_FILE = new Set(["", "false", "null", "undefined"]);
 
 /**
  * The parts of a new message as they are saved, or { error, tempId } with a
- * text for the sender. Entries about calls are written by the server alone
- * (sockets/callingSocket.js), or anyone could put a "missed call" in a chat.
+ * text for the sender. Entries about calls and invitations to games are written
+ * by the server alone (sockets/callingSocket.js, sockets/rooms/invitation.js),
+ * or anyone could put a "missed call" in a chat.
  */
 const readMessage = ({ message, attachment, messageType, duration, tempId: givenId } = {}) => {
   // The client finds its own bubble again by this one.
@@ -149,7 +150,7 @@ const readMessage = ({ message, attachment, messageType, duration, tempId: given
   }
 
   const type = messageType || "text";
-  if (!isShort(type, 16) || !/^[a-z][a-z0-9_-]*$/i.test(type) || /^call$/i.test(type)) {
+  if (!isShort(type, 16) || !/^[a-z][a-z0-9_-]*$/i.test(type) || /^(call|game)$/i.test(type)) {
     return { error: "This message cannot be sent.", tempId };
   }
 

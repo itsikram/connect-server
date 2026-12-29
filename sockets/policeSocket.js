@@ -9,5 +9,6 @@ function policeSocket(io, socket, profileId) {
 }
 policeSocket.attachRelayRoute = parlor.attachRelayRoute;
 policeSocket.hostFor = parlor.hostFor;
+policeSocket.clusterFor = parlor.clusterFor;
 
 module.exports = policeSocket;

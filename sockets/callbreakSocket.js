@@ -9,5 +9,6 @@ function callbreakSocket(io, socket, profileId) {
 }
 callbreakSocket.attachRelayRoute = parlor.attachRelayRoute;
 callbreakSocket.hostFor = parlor.hostFor;
+callbreakSocket.clusterFor = parlor.clusterFor;
 
 module.exports = callbreakSocket;

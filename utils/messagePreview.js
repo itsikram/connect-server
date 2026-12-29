@@ -11,6 +11,8 @@ function messagePreview(msg = {}) {
 
   // Content of a secure message never appears outside the chat.
   if (msg.messageType === 'secure') return '🔒 Secure message';
+  // An invitation to a game: its first line, without the address below it.
+  if (msg.messageType === 'game' && text) return text.split('\n')[0].trim();
   if (msg.messageType === 'call') {
     if (text) return text;
     const label = msg.callType === 'video' ? 'video' : 'audio';

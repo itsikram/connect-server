@@ -16,6 +16,7 @@ const carromSocket = require('./carromSocket');
 const policeSocket = require('./policeSocket');
 const callbreakSocket = require('./callbreakSocket');
 const poolSocket = require('./poolSocket');
+const roomSocket = require('./roomSocket');
 const presence = require('./presence');
 const { browserRoom, createSocketAuth, tokenOf } = require('./socketAuth');
 const { guardListeners } = require('./guardListeners');
@@ -117,6 +118,7 @@ module.exports = function socketHandler(io) {
                 policeSocket(io, socket, profileId);
                 callbreakSocket(io, socket, profileId);
                 poolSocket(io, socket, profileId);
+                roomSocket(io, socket, profileId);
             } catch (err) {
                 console.error('Error initializing message/notification sockets:', err);
             }

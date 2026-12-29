@@ -400,3 +400,49 @@ test("games list and saved games", async () => {
   assert.equal(saved[0].gameId, gameId);
   second.host.shutdown();
 });
+
+test("levels: chosen per computer, changed by the host, saved with the game", async () => {
+  const store = makeStore();
+  const { host } = setup({ store, pathLength: 57, timings: { botRollMs: 5000 } });
+  const made = await host.handle("create", HOST, {
+    playerCount: 4,
+    seats: [{ kind: "bot", level: "hard" }, { kind: "bot", level: "easy" }, { kind: "bot", level: "impossible" }],
+  }, { socketId: "s1" });
+  const levels = (state) => state.players.map((p) => p.level);
+  assert.deepEqual(levels(made.state), [null, "hard", "easy", "medium"]);
+
+  const { gameId } = made;
+  assert.equal((await host.handle("updateSeat", GUEST, { gameId, playerIndex: 2, level: "hard" })).error, "host_only");
+  const changed = await host.handle("updateSeat", HOST, { gameId, playerIndex: 2, level: "hard" });
+  assert.deepEqual(levels(changed.state), [null, "hard", "hard", "medium"]);
+  assert.equal(changed.state.players[2].name, "Computer 2");
+  // A new name alone leaves the level, and a wrong level changes nothing.
+  const renamed = await host.handle("updateSeat", HOST, { gameId, playerIndex: 2, name: "Robo", level: "x" });
+  assert.deepEqual(levels(renamed.state), [null, "hard", "hard", "medium"]);
+
+  await waitFor(() => store.rows.get(gameId)?.players[2]?.name === "Robo", { label: "saved" });
+  const games = (await host.handle("games", HOST)).games;
+  assert.deepEqual(games[0].players.map((p) => p.level), [null, "hard", "hard", "medium"]);
+  host.shutdown();
+
+  const again = setup({ store, pathLength: 57, timings: { botRollMs: 5000 } });
+  assert.deepEqual(levels((await again.host.handle("join", HOST, { gameId }, { socketId: "s2" })).state), [null, "hard", "hard", "medium"]);
+  again.host.shutdown();
+});
+
+test("levels: computers that fill free seats or take over get one too", async () => {
+  const { host } = setup({ pathLength: 57, timings: { botRollMs: 5000 } });
+  const lobby = await host.handle("create", HOST, { playerCount: 3, seats: [{ kind: "open" }, { kind: "open" }] }, { socketId: "s1" });
+  const { gameId } = lobby;
+  assert.equal((await host.handle("accept", GUEST, { gameId }, { socketId: "s2" })).ok, true);
+  const started = await host.handle("start", HOST, { gameId, level: "easy" });
+  assert.deepEqual(started.state.players.map((p) => p.level), [null, null, "easy"]);
+  // The guest goes: their seat plays as strong as the computer that is there already.
+  await host.handle("leave", GUEST, { gameId });
+  assert.deepEqual((await stateOf(host, gameId)).players.map((p) => p.level), [null, "easy", "easy"]);
+
+  const other = await host.handle("create", HOST, { playerCount: 2, seats: [{ kind: "open" }] }, { socketId: "s1" });
+  const taken = await host.handle("replaceBot", HOST, { gameId: other.gameId, playerIndex: 1, level: "hard" });
+  assert.deepEqual(taken.state.players.map((p) => p.level), [null, "hard"]);
+  host.shutdown();
+});

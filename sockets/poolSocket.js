@@ -9,5 +9,6 @@ function poolSocket(io, socket, profileId) {
 }
 poolSocket.attachRelayRoute = parlor.attachRelayRoute;
 poolSocket.hostFor = parlor.hostFor;
+poolSocket.clusterFor = parlor.clusterFor;
 
 module.exports = poolSocket;

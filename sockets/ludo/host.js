@@ -14,6 +14,7 @@ const {
   PIECES_PER_PLAYER,
   colorFor,
   colorNameFor,
+  levelOf,
   rulesFor,
   turnOrderFor,
 } = require("./engine");
@@ -154,6 +155,7 @@ function createLudoHost(options = {}) {
         id: index,
         seat: index,
         kind: seat.kind,
+        level: seat.kind === "bot" ? levelOf(seat.level) : null,
         name: seat.name,
         color,
         colorName: colorNameFor(index, count),
@@ -261,6 +263,7 @@ function createLudoHost(options = {}) {
       players: g.seats.map((seat, index) => ({
         seat: index,
         kind: seat.kind,
+        level: seat.kind === "bot" ? levelOf(seat.level) : null,
         name: seat.name,
         avatar: seat.avatar || null,
         color: colorFor(index, g.playerCount),
@@ -309,6 +312,7 @@ function createLudoHost(options = {}) {
         cover: seat.cover || null,
         profileId: seat.kind === "human" ? str(seat.profileId) : null,
         isBot: seat.kind === "bot",
+        ...(seat.kind === "bot" ? { level: levelOf(seat.level) } : {}),
         invited: seat.invited || null,
         rank: seat.rank ?? null,
         ...(index === 0 ? { gameMode: g.mode, pathLength: g.pathLength } : {}),
@@ -404,6 +408,7 @@ function createLudoHost(options = {}) {
       });
       g.seats[index] = {
         kind,
+        ...(kind === "bot" ? { level: levelOf(p.level) } : {}),
         profileId: kind === "human" ? (index === 0 && !isHumanId(pid) ? g.hostId : pid) : null,
         name: cleanText(p.name) || (kind === "bot" ? `Computer ${index}` : colorNameFor(index, count)),
         avatar: cleanUrl(p.avatar) || null,
@@ -749,6 +754,8 @@ function createLudoHost(options = {}) {
       g.dice,
       g.playerCount,
       g.movable,
+      // Nobody's strength for somebody who is away: medium.
+      g.seats[g.current].level,
     );
     moveFor(g, choice >= 0 ? choice : g.movable[0], { auto: true });
   };
@@ -962,6 +969,21 @@ function createLudoHost(options = {}) {
 
   const ok = (g, extra = {}) => ({ ok: true, gameId: g.gameId, state: publicState(g), ...extra });
 
+  /** A seat the computer takes over, with its pieces where they are. */
+  const computerSeat = (seat, index, level) => ({
+    ...seat,
+    kind: "bot",
+    level: levelOf(level),
+    profileId: null,
+    name: `Computer ${index}`,
+    avatar: null,
+    cover: null,
+    invited: null,
+  });
+
+  /** The level of the computers in a game, for one that joins them. */
+  const levelInUse = (g) => levelOf(g.seats.find((seat) => seat.kind === "bot")?.level);
+
   const actions = {
     async create(profileId, payload = {}, ctx = {}) {
       const pid = str(profileId);
@@ -1006,6 +1028,7 @@ function createLudoHost(options = {}) {
         if (want.kind === "bot") {
           seat.kind = "bot";
           seat.name = `Computer ${index}`;
+          seat.level = levelOf(want.level);
         } else if (want.kind === "local") {
           seat.kind = "local";
           seat.name = cleanText(want.name) || colorNameFor(index, count);
@@ -1176,7 +1199,7 @@ function createLudoHost(options = {}) {
         g.seats.forEach((seat, index) => {
           if (seat.kind !== "open") return;
           if (seat.invited) clearInvite(g, seat.invited.profileId);
-          g.seats[index] = { ...seat, kind: "bot", name: `Computer ${index}`, avatar: null, cover: null, invited: null };
+          g.seats[index] = computerSeat(seat, index, payload.level);
         });
         startMatch(g);
         return ok(g);
@@ -1255,7 +1278,7 @@ function createLudoHost(options = {}) {
           g.offlineSince.delete(replaced);
           emitTo(userRoom(replaced), "ludo:seat:replaced", { gameId: g.gameId, seat: index, serverTs: now() });
         }
-        g.seats[index] = { ...seat, kind: "bot", profileId: null, name: `Computer ${index}`, avatar: null, cover: null, invited: null };
+        g.seats[index] = computerSeat(seat, index, levelOf(payload.level, levelInUse(g)));
         if (g.status === "lobby" && !g.seats.some((s) => s.kind === "open")) {
           touch(g, { type: "replaced", seat: index });
           startMatch(g);
@@ -1279,6 +1302,8 @@ function createLudoHost(options = {}) {
         const avatar = cleanUrl(payload.avatar);
         if (name) seat.name = name;
         if (avatar && !avatar.startsWith("data:")) seat.avatar = avatar;
+        // The new strength counts from the computer's next move.
+        if (seat.kind === "bot") seat.level = levelOf(payload.level, levelOf(seat.level));
         commit(g, { type: "seat", seat: index });
         return ok(g);
       });
@@ -1303,7 +1328,7 @@ function createLudoHost(options = {}) {
         if (g.status === "lobby") {
           g.seats[index] = { ...seat, kind: "open", profileId: null, name: colorNameFor(index, g.playerCount), avatar: null, cover: null, invited: null };
         } else {
-          g.seats[index] = { ...seat, kind: "bot", profileId: null, name: `Computer ${index}`, avatar: null, cover: null, invited: null };
+          g.seats[index] = computerSeat(seat, index, levelInUse(g));
         }
         g.mode = deriveMode(g);
         commit(g, { type: "left", seat: index, profileId: pid });

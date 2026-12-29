@@ -28,6 +28,7 @@
 const { createChessHost } = require("./chess/host");
 const store = require("./chess/store");
 const { createCluster } = require("./ludo/cluster");
+const { withRooms } = require("./rooms/withRooms");
 const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("./ludo/guard");
 const { profileIdOf } = require("./socketAuth");
 
@@ -64,7 +65,7 @@ const runtimeFor = (io) => {
       );
     },
   };
-  const host = createChessHost({ io, store, hooks, log });
+  const host = withRooms(createChessHost({ io, store, hooks, log }), { game: "chess", io, roomOf: room, store });
   const cluster = createCluster(host, { path: "/__internal/chess" });
   runtime = { io, host, cluster };
   runtimes.set(io, runtime);
@@ -184,6 +185,7 @@ function chessSocket(io, socket, profileId) {
           exitRoom(gameId);
           socket.emit("chess:game:removed", { gameId, reason: "not_found", serverTs: Date.now() });
         }
+        if (result?.error === "password") exitRoom(gameId);
         reportError(result, gameId);
       } else if (result.state) {
         socket.emit("chess:state", result.state);
@@ -250,7 +252,7 @@ function chessSocket(io, socket, profileId) {
     if (!joined.has(gameId)) enterRoom(gameId);
     call("presence", gameId, {})
       .then((result) => {
-        if (result?.error === "not_found") exitRoom(gameId);
+        if (result?.error === "not_found" || result?.error === "password") exitRoom(gameId);
       })
       .catch(() => {});
   });
@@ -291,6 +293,9 @@ function chessSocket(io, socket, profileId) {
 
 /** Internal route other API servers use to reach the games this one owns. */
 chessSocket.attachRelayRoute = (app, io) => runtimeFor(io).cluster.attachRoute(app);
+
+/** Asks the server that runs a game, for ./roomSocket.js. */
+chessSocket.clusterFor = (io) => runtimeFor(io).cluster;
 
 /** Test helper: the host behind an io instance. */
 chessSocket.hostFor = (io) => runtimeFor(io).host;

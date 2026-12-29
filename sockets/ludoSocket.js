@@ -2,18 +2,18 @@
 // clients send intents and receive the authoritative `ludo:state`.
 //
 // Client -> server (every event takes an optional ack callback):
-//   ludo:create        { playerCount, seats: [{ kind: bot|local|invite|open, profileId?, name?, avatar? }], host? }
+//   ludo:create        { playerCount, seats: [{ kind: bot|local|invite|open, profileId?, name?, avatar?, level?: easy|medium|hard }], host? }
 //   ludo:join          { gameId }                 open the board (members) / view a lobby
 //   ludo:accept        { gameId, slotIndex? }     take a seat (invite or open seat)
 //   ludo:invites:dismiss { gameId }               decline an invite
 //   ludo:invite        { gameId, to, slotIndex? } host: invite a connect / re-invite a player
 //   ludo:reinvite      { gameId }                 host: re-invite everyone who is away
-//   ludo:start         { gameId }                 host: fill empty seats with computers and start
+//   ludo:start         { gameId, level? }         host: fill empty seats with computers and start
 //   ludo:roll          { gameId }
 //   ludo:move          { gameId, pieceIndex }
 //   ludo:pause / ludo:resume { gameId }
-//   ludo:replace:bot   { gameId, playerIndex }    host
-//   ludo:seat:update   { gameId, playerIndex, name?, avatar? }  host (computer/local seats)
+//   ludo:replace:bot   { gameId, playerIndex, level? }  host
+//   ludo:seat:update   { gameId, playerIndex, name?, avatar?, level? }  host (computer/local seats)
 //   ludo:leave         { gameId }                 host ends the game; others hand their seat to the computer
 //   ludo:board:closed  { gameId }                 left the board but kept the seat (saved for later)
 //   ludo:state:get     { gameId }                 (alias: ludo:players:get)
@@ -25,6 +25,7 @@
 const { createLudoHost } = require("./ludo/host");
 const store = require("./ludo/store");
 const { createCluster } = require("./ludo/cluster");
+const { withRooms } = require("./rooms/withRooms");
 const { str, gameIdOf, NO_GAME, TOO_FAST, createAskLimits, createWatchedRooms, lightGames, openInvites } = require("./ludo/guard");
 const { profileIdOf } = require("./socketAuth");
 
@@ -80,7 +81,7 @@ const runtimeFor = (io) => {
   } catch (_e) {
     timings = undefined;
   }
-  const host = createLudoHost({ io, store, hooks, log, timings });
+  const host = withRooms(createLudoHost({ io, store, hooks, log, timings }), { game: "ludo", io, roomOf: room, store });
   const cluster = createCluster(host);
   runtime = { io, host, cluster };
   runtimes.set(io, runtime);
@@ -168,6 +169,7 @@ function ludoSocket(io, socket, profileId) {
         exitRoom(gameId);
         socket.emit("ludo:game:removed", { gameId, reason: "not_found", serverTs: Date.now() });
       }
+      if (result?.error === "password") exitRoom(gameId);
       reportError(result, gameId);
     } else if (result.state) {
       socket.emit("ludo:state", result.state);
@@ -253,7 +255,7 @@ function ludoSocket(io, socket, profileId) {
     if (!joined.has(gameId)) enterRoom(gameId);
     call("presence", gameId, {})
       .then((result) => {
-        if (result?.error === "not_found") exitRoom(gameId);
+        if (result?.error === "not_found" || result?.error === "password") exitRoom(gameId);
       })
       .catch(() => {});
   });
@@ -305,6 +307,9 @@ ludoSocket.dispatch = (action, gameId, profileId, payload = {}) => {
 
 /** Internal route other API servers use to reach the games this one owns. */
 ludoSocket.attachRelayRoute = (app, io) => runtimeFor(io).cluster.attachRoute(app);
+
+/** Asks the server that runs a game, for ./roomSocket.js. */
+ludoSocket.clusterFor = (io) => runtimeFor(io).cluster;
 
 /** Test helper: the host behind an io instance. */
 ludoSocket.hostFor = (io) => runtimeFor(io).host;
