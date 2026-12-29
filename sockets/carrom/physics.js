@@ -35,7 +35,6 @@ const BASE_MAX_X = 796;
 
 const MAX_POWER = 1000;
 const MAX_AIM = 10000;
-const MIN_FORWARD = 0.05; // a shot goes away from the player, at least a little
 
 const TOP_SPEED = 3500; // units per second at full power
 const DRAG = 1050; // units per second lost every second: wood with powder on it
@@ -143,8 +142,9 @@ const isWhole = (value, min, max) => Number.isInteger(value) && value >= min && 
 
 /**
  * A shot: { x, dx, dy, power }. x is the striker's place on the player's line,
- * (dx, dy) the direction on the board, power 1..1000. Returns what is wrong
- * with it, or null.
+ * (dx, dy) the direction on the board, power 1..1000. Every direction is
+ * allowed, also back: how else would a player get at the pieces that lie
+ * behind the own line? Returns what is wrong with the shot, or null.
  */
 const shotProblem = (pieces, seat, shot) => {
   if (!shot || typeof shot !== "object") return "bad_shot";
@@ -153,25 +153,16 @@ const shotProblem = (pieces, seat, shot) => {
   if (!isWhole(shot.dx, -MAX_AIM, MAX_AIM) || !isWhole(shot.dy, -MAX_AIM, MAX_AIM)) return "bad_aim";
   const length = Math.sqrt(shot.dx * shot.dx + shot.dy * shot.dy);
   if (length < 100) return "bad_aim";
-  const forward = (seat === 0 ? -shot.dy : shot.dy) / length;
-  if (forward < MIN_FORWARD) return "backwards";
   if (!isFree(pieces, seat, shot.x) && nearestFree(pieces, seat, shot.x) !== null) return "blocked";
   return null;
 };
 
-/** A direction as whole numbers, kept pointing away from the player. */
-const wholeAim = (seat, dx, dy) => {
+/** A direction as whole numbers, or null when it points nowhere. */
+const wholeAim = (dx, dy) => {
   const length = Math.sqrt(dx * dx + dy * dy);
   if (!(length > 0)) return null;
-  let ux = dx / length;
-  let uy = dy / length;
-  const ahead = seat === 0 ? -1 : 1;
-  const least = MIN_FORWARD + 0.01;
-  if (uy * ahead < least) {
-    uy = least * ahead;
-    ux = (ux < 0 ? -1 : 1) * Math.sqrt(1 - least * least);
-  }
-  return { dx: Math.round(ux * MAX_AIM), dy: Math.round(uy * MAX_AIM) };
+  // "+ 0" turns -0 into 0, which is what arrives after a trip over the network.
+  return { dx: Math.round((dx / length) * MAX_AIM) + 0, dy: Math.round((dy / length) * MAX_AIM) + 0 };
 };
 
 const speedOf = (power) => (TOP_SPEED * power) / MAX_POWER;

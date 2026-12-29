@@ -54,7 +54,6 @@ const fail = (error, message) => ({ ok: false, error, message: message || error 
 const SHOT_PROBLEMS = {
   bad_place: "The striker has to stand on your line.",
   blocked: "A piece is in the way there. Move the striker.",
-  backwards: "Shoot away from your side of the board.",
   other: "That shot isn't allowed.",
 };
 

@@ -46,7 +46,7 @@ const FIRM = 550;
 const HARD = 1000;
 const shoot = (seat, power) => {
   const [px, py] = POCKETS[seat === 0 ? 0 : 2];
-  return { x: 500, ...wholeAim(seat, px - 500, py - BASE_Y[seat]), power };
+  return { x: 500, ...wholeAim(px - 500, py - BASE_Y[seat]), power };
 };
 
 const ids = (color) => Array.from({ length: PIECE_COUNT }, (_, id) => id).filter((id) => kindOf(id) === color);

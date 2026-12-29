@@ -330,7 +330,7 @@ test("whole games: no piece is ever lost, doubled or put on top of another, and 
       const x = nearestFree(table.pieces, seat, 204 + Math.floor(random() * 592));
       const live = table.pieces.filter(Boolean);
       const aimAt = live[Math.floor(random() * live.length)];
-      const aim = wholeAim(seat, aimAt[0] - x + (random() - 0.5) * 40, aimAt[1] - BASE_Y[seat]);
+      const aim = wholeAim(aimAt[0] - x + (random() - 0.5) * 40, aimAt[1] - BASE_Y[seat]);
       const { table: after, outcome, error } = playShot(table, { x, ...aim, power: 300 + Math.floor(random() * 700) }, { record: false });
       assert.equal(error, undefined);
       assertComplete(after);

@@ -164,7 +164,6 @@ test("only the player whose turn it is can shoot, and only a shot that is allowe
   assert.equal(refused.error, "bad_shot");
   assert.equal(refused.message, "The striker has to stand on your line.");
   assert.equal(refused.state.shots, 0); // so the client can go back to the real board
-  assert.equal(act("shoot", ANN, { ...shot, dy: 10000 }).message, "Shoot away from your side of the board.");
   assert.equal(act("shoot", ANN, { ...shot, power: 5000 }).message, "That shot isn't allowed.");
 
   assert.equal(act("shoot", ANN, { shots: 0, ...shot }).ok, true);
@@ -265,7 +264,7 @@ test("aims are passed on at most so often, with a direction only when it makes s
   assert.deepEqual([all("carrom:aim")[1].payload.dx, all("carrom:aim")[1].payload.power], [100, 300]);
 
   // The striker's place still counts when the rest can't be a shot.
-  for (const bad of [{ dx: 0, dy: 0 }, { dx: "1" }, { dy: 9999 }, { power: 0 }, { power: undefined }]) {
+  for (const bad of [{ dx: 0, dy: 0 }, { dx: "1" }, { power: 0 }, { power: undefined }]) {
     clock.t += 100;
     act("aim", ANN, { ...good, ...bad });
     const { payload } = all("carrom:aim").pop();

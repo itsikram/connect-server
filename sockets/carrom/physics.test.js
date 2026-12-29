@@ -20,7 +20,7 @@ const shotsAtPieces = (seed, count, visit) => {
     const live = pieces.filter(Boolean);
     const [px, py] = live[Math.floor(random() * live.length)];
     const x = P.nearestFree(pieces, seat, 204 + Math.floor(random() * 592));
-    const shot = { x, ...P.wholeAim(seat, px - x + (random() - 0.5) * 60, py - P.BASE_Y[seat]), power: 150 + Math.floor(random() * 850) };
+    const shot = { x, ...P.wholeAim(px - x + (random() - 0.5) * 60, py - P.BASE_Y[seat]), power: 150 + Math.floor(random() * 850) };
     pieces = visit(pieces, shot, seat);
   }
 };
@@ -186,16 +186,32 @@ test("shotProblem: says what is wrong with a shot", () => {
   for (const aim of [{ dx: 10001 }, { dy: -10001 }, { dx: 0.5 }, { dx: 3, dy: -4 }, { dx: 0, dy: 0 }, { dx: "1" }]) {
     assert.equal(problem(aim), "bad_aim");
   }
-  assert.equal(problem({ dy: 10000 }), "backwards");
-  assert.equal(problem({ dx: 10000, dy: 0 }), "backwards"); // along the own line
-  assert.equal(problem({}, 1), "backwards"); // the other player shoots down the board
-  assert.equal(problem({ dy: 10000 }, 1), null);
+  // Every direction: back to the own side and along the own line as well.
+  for (const seat of [0, 1]) for (const aim of [{}, { dy: 10000 }, { dx: 10000, dy: 0 }, { dx: -10000, dy: 0 }]) assert.equal(problem(aim, seat), null);
 
   const inTheWay = [...EMPTY];
   inTheWay[3] = [500, P.BASE_Y[0] + 20];
   assert.equal(problem({}, 0, inTheWay), "blocked");
   assert.equal(problem({ x: 540 }, 0, inTheWay), "blocked");
   assert.equal(problem({ x: 560 }, 0, inTheWay), null);
+});
+
+test("a piece behind the own line, or beside it, can be struck directly by both players", () => {
+  for (const seat of [0, 1]) {
+    const back = seat === 0 ? 1 : -1; // towards the player
+    for (const [x, away] of [[500, 60], [420, 110], [700, 100], [300, 0], [90, 70], [930, 40]]) {
+      const pieces = [...EMPTY];
+      pieces[4] = [x, P.BASE_Y[seat] + away * back];
+      const from = P.nearestFree(pieces, seat, x < 500 ? x + 90 : x - 90);
+      const shot = { x: from, ...P.wholeAim(pieces[4][0] - from, pieces[4][1] - P.BASE_Y[seat]), power: 400 };
+      assert.equal(P.shotProblem(pieces, seat, shot), null);
+      assert.equal(P.aimLine(pieces, seat, shot).hit, 4, `seat ${seat}, piece at ${pieces[4]}: the guide`);
+      const { events, pieces: after } = P.simulate(pieces, shot, seat);
+      assert.equal(events[0].type, "hit");
+      assert.equal(events[0].b === 4 || events[0].a === 4, true);
+      assert.notDeepEqual(after[4], pieces[4]);
+    }
+  }
 });
 
 test("nearestFree finds the free place next to a piece, and a shot is allowed when there is none", () => {
@@ -212,15 +228,15 @@ test("nearestFree finds the free place next to a piece, and a shot is allowed wh
   assert.equal(P.shotProblem(full, 0, straight(500)), null);
 });
 
-test("wholeAim keeps the direction, in whole numbers, and never lets it point back", () => {
-  assert.deepEqual(P.wholeAim(0, 0, -3), { dx: 0, dy: -10000 });
-  assert.deepEqual(P.wholeAim(0, 3, -4), { dx: 6000, dy: -8000 });
-  assert.equal(P.wholeAim(0, 0, 0), null);
-  assert.equal(P.wholeAim(0, NaN, 1), null);
+test("wholeAim keeps every direction, in whole numbers", () => {
+  assert.deepEqual(P.wholeAim(0, -3), { dx: 0, dy: -10000 });
+  assert.deepEqual(P.wholeAim(3, -4), { dx: 6000, dy: -8000 });
+  assert.equal(P.wholeAim(0, 0), null);
+  assert.equal(P.wholeAim(NaN, 1), null);
   const random = seeded(5);
   for (let k = 0; k < 200; k += 1) {
     const seat = k % 2;
-    const aim = P.wholeAim(seat, random() - 0.5, random() - 0.5);
+    const aim = P.wholeAim(random() - 0.5, random() - 0.5);
     assert.equal(P.shotProblem(EMPTY, seat, { x: 500, ...aim, power: 1 }), null, JSON.stringify(aim));
   }
 });
