@@ -1,4 +1,6 @@
 // Free content (Pexels, Pixabay, NASA). The database, web and AI are stand-ins.
+process.env.FREE_CAPTION_GAP_MS = "1";
+process.env.FREE_CAPTION_BUSY_MS = "5";
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
@@ -43,14 +45,14 @@ stub("../utils/publicFetch", {
 stub("../utils/generateThumbnail", async () => null);
 stub("../utils/connectOfficialAccount", { ensureOfficialAccount: async () => ({ id: "official" }) });
 stub("./contentCategorizationQueue", { enqueueCategorization: () => {} });
-let ai = async () => ({ text: JSON.stringify({ caption: "সমুদ্রের ধারে একটি সুন্দর সকাল।", hashtags: ["#সমুদ্র"], category: "nature" }), provider: "groq", model: "m" });
+let ai = async () => ({ text: JSON.stringify({ line: "সমুদ্রের ধারে সকাল। #sea", question: "সমুদ্র দেখেছেন?", hashtags: ["#সমুদ্র"], category: "nature" }), provider: "groq", model: "m" });
 stub("../controllers/aiCompleteController", { completeForFeature: (request) => ai(request) });
 
 let web = async () => ({ status: 500 });
 const calls = [];
 const axios = { get: async (url, config = {}) => (calls.push({ url, ...config }), web(url, config)), head: async (url) => ({ status: 200, headers: { "content-length": /orig/.test(url) ? "900000000" : "5000000" } }) };
 stub("axios", axios);
-stub("../utils/aiSettingsStore", { getProviderKey: async () => "", loadAiSettings: async () => ({ models: {} }) });
+stub("../utils/aiSettingsStore", { getProviderKey: async () => "", loadAiSettings: async () => ({ models: {} }), providerForFeature: async () => "groq" });
 
 const sources = require("./freeContent/sources");
 const schedule = require("./freeContent/schedule");
@@ -131,7 +133,7 @@ test("import copies the file, writes the caption with credit, and takes nothing 
   await settle(() => rows[0].status !== "generating");
   assert.equal(rows[0].status, "scheduled", rows[0].error);
   assert.equal(rows[0].videoUrl, "https://media.example/pexels.mp4");
-  assert.match(rows[0].caption, /সমুদ্রের[\s\S]*Ana \/ Pexels/);
+  assert.match(rows[0].caption, /^সমুদ্রের ধারে সকাল।\r?\nসমুদ্র দেখেছেন\?\n\n🎥 Ana \/ Pexels/);
   assert.ok(rows[0].createdBy.length <= 32);
   assert.equal((await free.importItems({ items: [wanted] })).skipped, 1);
   sources.clearCache();
@@ -147,6 +149,30 @@ test("without a working AI an approved item waits for the admin", async () => {
   ai = working;
   assert.equal(rows[1].status, "ready");
   assert.match(rows[1].error, /Edit it before/);
+});
+
+test("captions wait out a busy AI, one at a time", async () => {
+  const { writeCaption } = require("./freeContent/caption");
+  const working = ai;
+  let open = 0;
+  let most = 0;
+  let asked = 0;
+  ai = async (request) => {
+    open += 1;
+    most = Math.max(most, open);
+    asked += 1;
+    const busy = asked === 1;
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    open -= 1;
+    if (busy) throw Object.assign(new Error("limit"), { status: 429 });
+    assert.equal(request.model, "openai/gpt-oss-120b");
+    return working(request);
+  };
+  const written = await Promise.all([1, 2, 3].map(() => writeCaption({ source: "nasa", kind: "image", title: "Moon" })));
+  ai = working;
+  assert.equal(most, 1);
+  assert.equal(asked, 4);
+  assert.ok(written.every((item) => !item.warning));
 });
 
 test("a failed import says why and may be tried again", async () => {
