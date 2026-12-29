@@ -4,9 +4,13 @@
 // (messageType "secure", message "🔒 Secure message", no attachment), so push
 // notifications, chat-list previews, reminder emails, AI features and older
 // clients never see the content. The real text / attachment is AES-256-GCM
-// encrypted in `securemessages` and handed out exactly once — to the receiver,
-// by openSecureMessage(). Unopened messages expire after SECURE_TTL_MS; the
-// cleanup worker wipes expired content and deletes attachments from storage.
+// encrypted in `securemessages` and handed out once per opening — to the
+// receiver, by openSecureMessage(). While the popup is open the content stays
+// here, encrypted, so the receiver can keep it to open again
+// (keepSecureMessage) or turn it into an ordinary message
+// (unlockSecureMessage); closing the popup wipes it (finishSecureMessage).
+// Unopened messages expire after SECURE_TTL_MS; the cleanup worker wipes
+// expired content and deletes attachments from storage.
 //
 // Key: SECURE_MESSAGE_KEY (32 bytes as base64 or 64 hex chars). Without it a
 // key derived from the JWT secret is used, which every server already shares.
@@ -18,8 +22,12 @@ const { deleteCloudinaryResources } = require("./cloudinaryCleanup");
 const SECURE_MESSAGE_TYPE = "secure";
 const SECURE_PLACEHOLDER = "🔒 Secure message";
 const SECURE_TTL_MS = 24 * 60 * 60 * 1000;
-// An opened photo stays downloadable this long so the viewer can load it.
-const OPENED_ATTACHMENT_GRACE_MS = 2 * 60 * 1000;
+// Opened content is wiped when the popup closes, and at the latest after this
+// (apps that do not report the closing). Room for a long message and pauses.
+const OPENED_WINDOW_MS = 30 * 60 * 1000;
+// A message kept to open again expires at least this much later than a new
+// one: that is how stateOf() knows it, without a column of its own.
+const KEPT_EXTRA_MS = 5 * 60 * 1000;
 const MAX_SECURE_TEXT = 4000;
 const SWEEP_INTERVAL_MS = 60 * 1000;
 
@@ -99,11 +107,16 @@ const ensureTable = () => {
 const isSecureRequest = (payload) => Boolean(payload && (payload.secure === true || payload.isSecure === true));
 const isSecureMessage = (message) => Boolean(message && message.messageType === SECURE_MESSAGE_TYPE);
 
+const keptExpiry = (row) => new Date(row.createdAt).getTime() + SECURE_TTL_MS + KEPT_EXTRA_MS;
+
+// `kept`: the receiver has read it and may open it again.
 const stateOf = (row, now = Date.now()) => {
-  if (!row) return { state: "expired", expiresAt: null, openedAt: null };
-  if (row.openedAt) return { state: "opened", expiresAt: row.expiresAt, openedAt: row.openedAt };
-  if (new Date(row.expiresAt).getTime() <= now) return { state: "expired", expiresAt: row.expiresAt, openedAt: null };
-  return { state: "sealed", expiresAt: row.expiresAt, openedAt: null };
+  if (!row) return { state: "expired", expiresAt: null, openedAt: null, kept: false };
+  const { expiresAt } = row;
+  if (row.openedAt) return { state: "opened", expiresAt, openedAt: row.openedAt, kept: false };
+  const kept = new Date(expiresAt).getTime() >= keptExpiry(row);
+  const state = new Date(expiresAt).getTime() <= now ? "expired" : "sealed";
+  return { state, expiresAt, openedAt: null, kept };
 };
 
 /**
@@ -157,7 +170,7 @@ async function createSecureMessage({ room, senderId, receiverId, parent, tempId,
 }
 
 /**
- * Adds `secure: { state, expiresAt, openedAt }` to every secure message in
+ * Adds `secure: { state, expiresAt, openedAt, kept }` to every secure message in
  * `messages` (an array or a single row). Content is never included.
  */
 async function withSecureState(messages) {
@@ -169,7 +182,7 @@ async function withSecureState(messages) {
     await ensureTable();
     rows = await prisma.secureMessage.findMany({
       where: { id: { in: ids } },
-      select: { id: true, expiresAt: true, openedAt: true },
+      select: { id: true, expiresAt: true, openedAt: true, createdAt: true },
     });
   } catch (error) {
     console.error("[secure-message] state lookup failed:", error?.message || error);
@@ -186,11 +199,10 @@ async function withSecureState(messages) {
 }
 
 /**
- * One-time read by the receiver. Returns
- *   { ok: true, content: { text, attachment, kind }, openedAt, message }
- *   { ok: false, status, error, state? }
+ * The message and its secure row, for the receiver only. Returns
+ * { ok: true, message, row } or { ok: false, status, error }.
  */
-async function openSecureMessage({ messageId, profileId }) {
+async function findForReceiver({ messageId, profileId }) {
   if (!isValidId(messageId)) return { ok: false, status: 400, error: "Invalid message id" };
   const message = await prisma.message.findUnique({ where: { id: String(messageId) } });
   if (!isSecureMessage(message)) return { ok: false, status: 404, error: "Secure message not found" };
@@ -204,6 +216,18 @@ async function openSecureMessage({ messageId, profileId }) {
 
   await ensureTable();
   const row = await prisma.secureMessage.findUnique({ where: { id: message.id } });
+  return { ok: true, message, row };
+}
+
+/**
+ * One read by the receiver. Returns
+ *   { ok: true, content: { text, attachment, kind }, openedAt, message }
+ *   { ok: false, status, error, state? }
+ */
+async function openSecureMessage({ messageId, profileId }) {
+  const found = await findForReceiver({ messageId, profileId });
+  if (!found.ok) return found;
+  const { message, row } = found;
   const current = stateOf(row);
   if (current.state !== "sealed") {
     return { ok: false, status: 410, error: current.state === "opened" ? "Already opened" : "This secure message expired", state: current.state };
@@ -212,15 +236,11 @@ async function openSecureMessage({ messageId, profileId }) {
   if (!content) return { ok: false, status: 410, error: "This secure message can no longer be opened", state: "expired" };
 
   const openedAt = new Date();
-  // Text is wiped right away; a photo is kept briefly so it can load, then
-  // the cleanup worker deletes it from storage.
-  const keepAttachment = Boolean(content.attachment);
-  const payload = keepAttachment ? encryptJson({ attachment: content.attachment }) : "";
-  const expiresAt = new Date(openedAt.getTime() + (keepAttachment ? OPENED_ATTACHMENT_GRACE_MS : 0));
+  const expiresAt = new Date(openedAt.getTime() + OPENED_WINDOW_MS);
   // One statement: updateMany first reads and then writes, so two devices
   // that open the message at the same moment would both get it.
   const opened = await prisma.$executeOnly(["SecureMessage"], Prisma.sql`
-    UPDATE securemessages SET openedAt = ${openedAt}, payload = ${payload}, expiresAt = ${expiresAt}
+    UPDATE securemessages SET openedAt = ${openedAt}, expiresAt = ${expiresAt}
     WHERE id = ${message.id} AND openedAt IS NULL`);
   // Another device of the receiver won the race.
   if (!opened) return { ok: false, status: 410, error: "Already opened", state: "opened" };
@@ -232,6 +252,65 @@ async function openSecureMessage({ messageId, profileId }) {
     message,
     content: { text: content.text || "", attachment: content.attachment || "", kind: content.kind || "text" },
   };
+}
+
+const GONE = { ok: false, status: 410, error: "This secure message has already vanished", state: "opened" };
+
+/** The popup was closed: wipes the content and deletes the photo. */
+async function finishSecureMessage({ messageId, profileId }) {
+  const found = await findForReceiver({ messageId, profileId });
+  if (!found.ok) return found;
+  const { message, row } = found;
+  if (!row?.openedAt || !row.payload) return { ok: true, message };
+  // Only the request that wipes the row deletes its file, and never the file
+  // of a message that was kept in the meantime.
+  const wiped = await prisma.$executeOnly(["SecureMessage"], Prisma.sql`
+    UPDATE securemessages SET payload = ''
+    WHERE id = ${message.id} AND openedAt IS NOT NULL AND payload <> ''`);
+  if (wiped) await deleteCloudinaryResources(attachmentsOf([row]));
+  return { ok: true, message };
+}
+
+/** "See again later": the opened message is sealed again, for another day. */
+async function keepSecureMessage({ messageId, profileId }) {
+  const found = await findForReceiver({ messageId, profileId });
+  if (!found.ok) return found;
+  const { message, row } = found;
+  if (!row?.openedAt) return GONE;
+  const now = new Date();
+  const expiresAt = new Date(Math.max(now.getTime() + SECURE_TTL_MS, keptExpiry(row)));
+  const kept = await prisma.$executeOnly(["SecureMessage"], Prisma.sql`
+    UPDATE securemessages SET openedAt = NULL, expiresAt = ${expiresAt}
+    WHERE id = ${message.id} AND openedAt IS NOT NULL AND payload <> '' AND expiresAt > ${now}`);
+  if (!kept) return GONE;
+  return { ok: true, message, secure: { state: "sealed", expiresAt, openedAt: null, kept: true } };
+}
+
+/** "Unlock": the opened message becomes an ordinary one for both people. */
+async function unlockSecureMessage({ messageId, profileId }) {
+  const found = await findForReceiver({ messageId, profileId });
+  if (!found.ok) return found;
+  const { message, row } = found;
+  const content = row?.openedAt ? decryptJson(row.payload) : null;
+  if (!content) return GONE;
+  // Taken first, so the cleanup worker cannot delete the photo half-way.
+  const now = new Date();
+  const taken = await prisma.$executeOnly(["SecureMessage"], Prisma.sql`
+    UPDATE securemessages SET expiresAt = ${new Date(now.getTime() + OPENED_WINDOW_MS)}
+    WHERE id = ${message.id} AND openedAt IS NOT NULL AND payload <> '' AND expiresAt > ${now}`);
+  if (!taken) return GONE;
+  const data = {
+    message: content.text || "",
+    attachment: content.attachment || null,
+    messageType: content.kind || "text",
+  };
+  // Together, so the content is always in exactly one of the two tables. The
+  // stored photo stays: it now belongs to the ordinary message.
+  await prisma.$transaction([
+    prisma.message.updateMany({ where: { id: message.id }, data }),
+    prisma.secureMessage.deleteMany({ where: { id: message.id } }),
+  ]);
+  return { ok: true, message: { ...message, ...data } };
 }
 
 const SECURE_FILE = { id: true, payload: true, senderId: true, createdAt: true };
@@ -255,7 +334,7 @@ async function deleteSecureContent(messageIds) {
   }
 }
 
-/** Wipes expired content (unopened past 24h, opened photos past their grace period). */
+/** Wipes expired content (unopened past 24h, opened past OPENED_WINDOW_MS). */
 async function purgeExpiredSecureMessages() {
   try {
     await ensureTable();
@@ -295,6 +374,9 @@ module.exports = {
   createSecureMessage,
   withSecureState,
   openSecureMessage,
+  finishSecureMessage,
+  keepSecureMessage,
+  unlockSecureMessage,
   deleteSecureContent,
   purgeExpiredSecureMessages,
   startSecureMessageWorker,

@@ -17,7 +17,7 @@
     "test:socket-auth": "node --test sockets/socketAuth.test.js sockets/guardListeners.test.js sockets/presence.test.js",
     "test:session": "node --test controllers/session.test.js controllers/deviceLogin.test.js controllers/signInWays.test.js",
     "test:access": "node --test middlewares/isAdminRole.test.js middlewares/canCreateAdmin.test.js Routes/accessControl.test.js Routes/agoraRoutes.test.js utils/requestOrigin.test.js middlewares/rateLimit.test.js middlewares/errorHandler.test.js utils/asyncRoutes.test.js utils/iosProfile.test.js utils/limits.test.js utils/cacheResponse.test.js utils/blocks.test.js utils/syncSecret.test.js utils/publicFetch.test.js",
-    "test:secure-messages": "node --test utils/secureMessages.test.js utils/securePushAvatar.test.js utils/securePushName.test.js",
+    "test:secure-messages": "node --test utils/secureMessages.test.js controllers/secureMessage.test.js utils/securePushAvatar.test.js utils/securePushName.test.js",
     "test:message-status": "node --test utils/messageStatus.test.js utils/unseenMessageReminderWorker.test.js",
     "test:messages": "node --test sockets/messageSocket.test.js utils/chatRules.test.js controllers/notifications.test.js utils/sendEmailNotification.test.js utils/liveMoods.test.js utils/conversationPage.test.js utils/requestContacts.test.js utils/sendBump.test.js",
     "test:ludo": "node --test sockets/ludo/guard.test.js sockets/ludo/engine.test.js sockets/ludo/host.test.js sockets/ludo/cluster.test.js",

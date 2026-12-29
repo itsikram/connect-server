@@ -27,6 +27,9 @@ const {
     createSecureMessage,
     withSecureState,
     openSecureMessage,
+    finishSecureMessage,
+    keepSecureMessage,
+    unlockSecureMessage,
     deleteSecureContent,
 } = require('../utils/secureMessages')
 const config = require('../config/config.json')
@@ -983,40 +986,55 @@ exports.sendBump = async (req, res, next) => {
     }
 };
 
-// One-time read of a vanishing secure message by its receiver.
-exports.openSecureMessage = async (req, res, next) => {
+// What the receiver does with a vanishing secure message (utils/secureMessages.js).
+// Both participants on every device hear of it (not across a block): the
+// sender sees what happened, the receiver's other devices follow.
+const secureAction = (action, event, details) => async (req, res, next) => {
     try {
-        const result = await openSecureMessage({ messageId: req.body?.messageId, profileId: viewerId(req) });
+        const result = await action({ messageId: req.body?.messageId, profileId: viewerId(req) });
         res.set('Cache-Control', 'no-store');
         if (!result.ok) {
             return res.status(result.status || 400).json({ message: result.error, state: result.state || null });
         }
 
-        const { message, openedAt } = result;
+        const { message } = result;
         const io = req.app.get('io');
-        if (io) {
-            // Both participants on every device: the sender sees "Opened"
-            // (not across a block), the receiver's other devices lock the bubble.
+        if (io && event) {
             const me = String(message.receiverId);
             const sender = String(message.senderId);
             const reachable = await mayReach(me, sender).catch(() => false);
             io.to(reachable ? [message.room, sender, me].filter(Boolean) : [me])
-                .emit('secureMessageOpened', {
+                .emit(event, {
                     messageId: String(message.id),
                     _id: String(message.id),
                     room: message.room,
-                    senderId: String(message.senderId),
-                    receiverId: String(message.receiverId),
-                    openedAt,
+                    senderId: sender,
+                    receiverId: me,
+                    ...details(result),
                 });
         }
 
-        return res.status(200).json({
-            messageId: String(message.id),
-            openedAt,
-            content: result.content,
-        });
+        const { ok, message: _row, ...rest } = result;
+        return res.status(200).json({ messageId: String(message.id), ...(event ? details(result) : {}), ...rest });
     } catch (error) {
         next(error);
     }
 };
+
+exports.openSecureMessage = secureAction(openSecureMessage, 'secureMessageOpened', ({ openedAt }) => ({ openedAt }));
+
+// The popup was closed.
+exports.finishSecureMessage = secureAction(finishSecureMessage);
+
+// "See again later": older clients show it as opened until they reload.
+exports.keepSecureMessage = secureAction(keepSecureMessage, 'secureMessageOpened', ({ secure }) => ({ ...secure }));
+
+// "Unlock": reaches the chats, their caches and the chat list as an edit that
+// also changes the kind of message.
+exports.unlockSecureMessage = secureAction(unlockSecureMessage, 'messageEdited', ({ message }) => ({
+    message: message.message,
+    attachment: message.attachment,
+    messageType: message.messageType,
+    isEdited: false,
+    editedAt: null,
+}));
