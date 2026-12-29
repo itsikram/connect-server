@@ -129,6 +129,7 @@ const loadStudioSettings = async ({ fresh = false } = {}) => {
     },
     defaults: normalizeDefaults(row.defaults),
     postStyle: jsonObject(jsonObject(row.defaults).postStyle),
+    freeContent: jsonObject(jsonObject(row.defaults).freeContent),
     updatedAt: row.updatedAt,
   };
   cache = { at: Date.now(), doc };
@@ -165,11 +166,25 @@ const resolveModels = async () => {
  * defaults because live databases get no new columns by themselves.
  */
 const loadPostStyle = async () => (await loadStudioSettings()).postStyle;
-const savePostStyle = async (postStyle) => {
-  const { defaults } = await loadStudioSettings({ fresh: true });
-  await prisma.aIStudioSettings.update({ where: { singletonKey: "default" }, data: { defaults: { ...defaults, postStyle } } });
-  cache = { at: 0, doc: null };
+// One save at a time: each reads the whole column and writes it back
+let saving = Promise.resolve();
+const saveDefaults = (change) => {
+  const next = saving.then(async () => {
+    const { defaults, postStyle, freeContent } = await loadStudioSettings({ fresh: true });
+    await prisma.aIStudioSettings.update({
+      where: { singletonKey: "default" },
+      data: { defaults: { ...defaults, postStyle, freeContent, ...change({ freeContent }) } },
+    });
+    cache = { at: 0, doc: null };
+  });
+  saving = next.catch(() => {});
+  return next;
 };
+const savePostStyle = (postStyle) => saveDefaults(() => ({ postStyle }));
+
+/** Free content (Pexels, Pixabay, NASA): keys, posting times. Holds keys, so never send it to a browser. */
+const loadFreeContent = async (options) => (await loadStudioSettings(options)).freeContent;
+const saveFreeContent = (patch) => saveDefaults(({ freeContent }) => ({ freeContent: { ...freeContent, ...patch } }));
 
 const keyHint = (key) => (key ? `…${key.slice(-4)}` : "");
 
@@ -219,8 +234,8 @@ const saveStudioSettings = async (patch = {}) => {
     }
   }
   if (patch.defaults && typeof patch.defaults === "object") {
-    const { postStyle } = await loadStudioSettings({ fresh: true });
-    data.defaults = { ...normalizeDefaults(patch.defaults), postStyle };
+    const { postStyle, freeContent } = await loadStudioSettings({ fresh: true });
+    data.defaults = { ...normalizeDefaults(patch.defaults), postStyle, freeContent };
   }
   await prisma.aIStudioSettings.upsert({
     where: { singletonKey: "default" },
@@ -242,8 +257,10 @@ const shapeItem = (row) =>
 
 module.exports = {
   ensureTables,
+  loadFreeContent,
   loadPostStyle,
   loadStudioSettings,
+  saveFreeContent,
   savePostStyle,
   saveStudioSettings,
   toAdminSettings,

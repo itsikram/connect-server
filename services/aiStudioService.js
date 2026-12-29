@@ -232,6 +232,13 @@ const runGeneration = async (itemId) => {
   try {
     const item = shapeItem(await prisma.aIStudioItem.findUnique({ where: { id: itemId } }));
     if (!item) return;
+    if (item.options.free) {
+      await require("./freeContent").run(item, {
+        update: async (data) => shapeItem(await updateItem(item.id, data)),
+        persist: (file) => persist({ ...file, base: baseFor(item) }),
+      });
+      return;
+    }
     const options = normalizeOptions({ ...item.options, kind: item.kind });
     const models = await resolveModels();
 
@@ -322,6 +329,23 @@ const createItem = async ({ input, adminId }) => {
       author: authorProfile || null,
       autoPublish,
       createdBy: adminId ? String(adminId) : null,
+    },
+  });
+  enqueue(item.id);
+  return shapeItem(item);
+};
+
+/** Puts a free photo or video (services/freeContent) in the queue. */
+const createFreeItem = async ({ kind, createdBy, title, author, options }) => {
+  const item = await prisma.aIStudioItem.create({
+    data: {
+      kind,
+      status: "generating",
+      stage: "queued",
+      title,
+      options: { ...options, mediaBase: knownBase || undefined },
+      author: isValidId(String(author || "")) ? String(author) : null,
+      createdBy,
     },
   });
   enqueue(item.id);
@@ -648,7 +672,7 @@ const resolveAuthor = async (preferred) => {
 const publishItem = async (row, { imageIndex, allImages = false, authorProfile } = {}) => {
   const item = shapeItem(row);
   if (item.status === "published") return item;
-  if (item.status !== "ready") throw Object.assign(new Error("Only finished content can be published"), { status: 400 });
+  if (!["ready", "scheduled"].includes(item.status)) throw Object.assign(new Error("Only finished content can be published"), { status: 400 });
   const author = await resolveAuthor(authorProfile || item.author);
   const caption = captionWithTags(item);
   const category = item.options?.category || "general";
@@ -742,6 +766,7 @@ const deleteItem = async (row) => {
 const tick = async () => {
   await ensureTables();
   await maybeRunStarterPack();
+  await require("./freeContent").postDue().catch((error) => console.warn("[free-content] not posted:", error?.message || error));
   const processing = await prisma.aIStudioItem.findMany({ where: { status: "processing" }, take: 20, orderBy: { updatedAt: "asc" } });
   for (const row of processing) await refreshVideo(row).catch(() => {});
   // A save that was cut off mid-copy: let the next check try again
@@ -763,6 +788,7 @@ module.exports = {
   rememberBase,
   normalizeOptions,
   createItem,
+  createFreeItem,
   importVideo,
   attachVideo,
   createPack,

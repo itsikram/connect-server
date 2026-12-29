@@ -1,5 +1,6 @@
 // Admin → AI Content Studio (routes in Routes/adminRoutes.js, admin role required).
 const studio = require("../services/aiStudioService");
+const freeContent = require("../services/freeContent");
 const { toAdminSettings, saveStudioSettings, getStudioKey, resolveModels } = require("../utils/aiStudioStore");
 const { brainstormIdeas } = require("../services/aiStudio/writer");
 const { completeClaude, listClaudeModels } = require("../services/aiStudio/claude");
@@ -257,6 +258,32 @@ exports.remove = async (req, res) => {
     const item = await studio.getItem(req.params.id, { refresh: false });
     if (!item) return notFound(res);
     return res.json(await studio.deleteItem(item));
+  } catch (error) {
+    return send(res, error);
+  }
+};
+
+// ---- Free content: Pexels, Pixabay and NASA ----
+const answer = (work) => async (req, res) => {
+  try {
+    return res.json(await work(req));
+  } catch (error) {
+    return send(res, error);
+  }
+};
+exports.freeSettings = answer(() => freeContent.settingsForAdmin());
+exports.saveFreeSettings = answer((req) => freeContent.saveSettings(req.body || {}));
+exports.testFreeKey = answer((req) => freeContent.testKey(String(req.body?.source || ""), req.body?.apiKey));
+exports.searchFree = answer((req) => {
+  const { source, kind, q, page } = req.query;
+  return freeContent.search({ source: String(source || ""), kind: String(kind || ""), q: String(q || ""), page });
+});
+exports.importFree = answer((req) => freeContent.importItems(req.body || {}));
+exports.schedule = async (req, res) => {
+  try {
+    const item = await studio.getItem(req.params.id, { refresh: false });
+    if (!item) return notFound(res);
+    return res.json(await freeContent.setScheduled(item, req.body?.on !== false));
   } catch (error) {
     return send(res, error);
   }
