@@ -42,6 +42,7 @@ const fbDownloadRoutes = require("./fbDownloadRoutes");
 const pushAvatarRoutes = require("./pushAvatarRoutes");
 const shareRoutes = require("./shareRoutes");
 const nearbyRoutes = require("./nearbyRoutes");
+const bugReportRoutes = require("./bugReportRoutes");
 
 let rootRoute = async (req, res) => {
   return res.sendFile(path.join(__dirname, "build", "index.html"));
@@ -224,6 +225,10 @@ const routes = [
   {
     path: "/api/nearby",
     handler: nearbyRoutes,
+  },
+  {
+    path: "/api/bug-reports",
+    handler: bugReportRoutes,
   },
 ];
 

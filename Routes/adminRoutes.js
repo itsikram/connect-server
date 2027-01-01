@@ -114,6 +114,12 @@ const quickApps = require('../controllers/quickAppsController');
 Router.get('/quick-apps', isAdminAuth, quickApps.getAdminQuickApps);
 Router.put('/quick-apps', isAdminRole, quickApps.updateAdminQuickApps);
 
+// Who sees the bug button on the website and in the app
+const bugReporters = require('../controllers/bugReportersController');
+Router.get('/bug-reporters', isAdminRole, bugReporters.listPeople);
+Router.put('/bug-reporters/:id', isAdminRole, bugReporters.changePerson);
+Router.delete('/bug-reporters/:id', isAdminRole, bugReporters.changePerson);
+
 const driveSettings = require('../controllers/driveSettingsController');
 Router.get('/gdrive', isAdminAuth, driveSettings.getDriveSettings);
 Router.put('/gdrive', isAdminRole, driveSettings.updateDriveSettings);

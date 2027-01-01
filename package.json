@@ -47,7 +47,7 @@
     "test:posts": "node --test utils/postInput.test.js controllers/postTags.test.js controllers/watchThumbnails.test.js",
     "test:audio-only": "node --test utils/audioOnly.test.js",
     "test:privacy": "node --test services/contentShape.privacy.test.js services/postVisibility.test.js controllers/settingsSaving.test.js utils/officialConnect.test.js utils/locationPrivacy.test.js config/prismaLocationOmit.test.js controllers/profileRules.test.js",
-    "test:nearby": "node --test utils/nearbyPeople.test.js Routes/nearbyRoutes.test.js controllers/nearbySetting.test.js"
+    "test:nearby": "node --test utils/nearbyPeople.test.js Routes/nearbyRoutes.test.js controllers/nearbySetting.test.js Routes/bugReportRoutes.test.js"
   },
   "keywords": [],
   "author": "",
